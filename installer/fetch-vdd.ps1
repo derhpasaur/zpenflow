@@ -84,7 +84,7 @@ foreach ($pat in $want) {
 }
 
 if ($copied -eq 0) {
-    throw "[fetch-vdd] no driver files found under $Driver — release layout changed?"
+    throw "[fetch-vdd] no driver files found under $Driver - release layout changed?"
 }
 
 # devcon.exe ships in Dependencies/. We need it because the MttVDD INF
@@ -97,7 +97,7 @@ if ($null -ne $Devcon) {
     Copy-Item $Devcon.FullName -Destination $Out -Force
     Write-Host "[fetch-vdd] copied devcon.exe ($($Devcon.Length) bytes)"
 } else {
-    throw "[fetch-vdd] devcon.exe not found under $Temp — release layout changed?"
+    throw "[fetch-vdd] devcon.exe not found under $Temp - release layout changed?"
 }
 
 # Drop our pre-tuned settings XML alongside so install_vdd can copy it.

@@ -21,8 +21,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY;
 use windows::Win32::UI::Input::Pointer::{
     POINTER_FLAGS, POINTER_FLAG_DOWN, POINTER_FLAG_FIRSTBUTTON, POINTER_FLAG_INCONTACT,
-    POINTER_FLAG_INRANGE, POINTER_FLAG_NEW, POINTER_FLAG_PRIMARY, POINTER_FLAG_UP,
-    POINTER_FLAG_UPDATE,
+    POINTER_FLAG_INRANGE, POINTER_FLAG_NEW, POINTER_FLAG_PRIMARY, POINTER_FLAG_SECONDBUTTON,
+    POINTER_FLAG_UP, POINTER_FLAG_UPDATE,
 };
 
 use crate::error::EngineResult;
@@ -153,7 +153,6 @@ pub struct InputModel {
     // pen buttons
     pen_profile: PenButtonProfile,
     last_pen_buttons: u8,
-    pen_eraser_sticky: bool,
 
     /// Release held bindings when the pen leaves proximity. Only safe when
     /// the client's `leave` is a real leave (protocol version >= 1); older
@@ -187,7 +186,6 @@ impl InputModel {
             last_pen_sample: None,
             pen_profile: PenButtonProfile::default(),
             last_pen_buttons: 0,
-            pen_eraser_sticky: false,
             release_on_leave: false,
             last_touch_pos: BTreeMap::new(),
             touch_primary: None,
@@ -273,31 +271,75 @@ impl InputModel {
         let mut out = Vec::new();
         self.dispatch_pen_buttons(sample, &mut out);
 
-        let effective_eraser = sample.eraser || self.pen_eraser_sticky;
-        match self.backend {
-            PenBackendKind::VMulti => {
-                // HID reports are a continuous truth stream; the class
-                // driver handles eraser transitions itself.
-                out.push(OsAction::VMultiPen(vmulti_report(sample, effective_eraser)));
-            }
-            PenBackendKind::SyntheticPointer => {
-                // Flip-then-flush (HANDOFF §1.5): when the eraser state
-                // changes while in range, emit one out-of-range frame with
-                // the OLD eraser state first.
-                if effective_eraser != self.last_pen_eraser && self.last_pen_in_range {
-                    let mut flush = *sample;
-                    flush.in_range = false;
-                    flush.in_contact = false;
-                    flush.pressure = 0.0;
-                    self.push_synthetic_pen(&flush, self.last_pen_eraser, &mut out);
-                    // The flush retired the pointer, so the real frame must
-                    // re-introduce it (NEW, plus DOWN if in contact).
-                    self.last_pen_in_range = false;
-                    self.last_pen_in_contact = false;
-                }
-                self.push_synthetic_pen(sample, effective_eraser, &mut out);
-            }
-        }
+		let eraser_held = sample.in_range
+			&& (0u8..3).any(|slot| {
+				(self.last_pen_buttons & (1 << slot)) != 0
+					&& matches!(self.binding(slot), Binding::EraserToggle)
+			});
+		let effective_eraser = sample.eraser || eraser_held;
+
+		let barrel_held = sample.in_range
+			&& (0u8..3).any(|slot| {
+				(self.last_pen_buttons & (1 << slot)) != 0
+					&& matches!(self.binding(slot), Binding::Barrel)
+			});
+		let effective_barrel = !effective_eraser && barrel_held;
+
+		match self.backend {
+			PenBackendKind::VMulti => {
+				// Windows's HID digitizer stack latches TIP vs ERASER cursor
+				// type on proximity entry (InRange 0 -> 1). When the eraser
+				// state flips while already in range, emit an out-of-range
+				// flush frame with the old eraser state so Windows sees a
+				// clean proximity exit and re-entry with the new Invert bit.
+				if effective_eraser != self.last_pen_eraser
+					&& self.last_pen_in_range
+					&& sample.in_range
+				{
+					let mut flush = *sample;
+					flush.in_range = false;
+					flush.in_contact = false;
+					flush.pressure = 0.0;
+					out.push(OsAction::VMultiPen(vmulti_report(
+						&flush,
+						self.last_pen_eraser,
+						false,
+					)));
+					if sample.in_contact {
+						let mut hover = *sample;
+						hover.in_contact = false;
+						hover.pressure = 0.0;
+						out.push(OsAction::VMultiPen(vmulti_report(
+							&hover,
+							effective_eraser,
+							effective_barrel,
+						)));
+					}
+				}
+				out.push(OsAction::VMultiPen(vmulti_report(
+					sample,
+					effective_eraser,
+					effective_barrel,
+				)));
+			}
+			PenBackendKind::SyntheticPointer => {
+				// Flip-then-flush (HANDOFF §1.5): when the eraser state
+				// changes while in range, emit one out-of-range frame with
+				// the OLD eraser state first.
+				if effective_eraser != self.last_pen_eraser && self.last_pen_in_range {
+					let mut flush = *sample;
+					flush.in_range = false;
+					flush.in_contact = false;
+					flush.pressure = 0.0;
+					self.push_synthetic_pen(&flush, self.last_pen_eraser, false, &mut out);
+					// The flush retired the pointer, so the real frame must
+					// re-introduce it (NEW, plus DOWN if in contact).
+					self.last_pen_in_range = false;
+					self.last_pen_in_contact = false;
+				}
+				self.push_synthetic_pen(sample, effective_eraser, effective_barrel, &mut out);
+			}
+		}
 
         self.last_pen_eraser = effective_eraser;
         self.last_pen_in_range = sample.in_range;
@@ -440,7 +482,7 @@ impl InputModel {
             let mask = 1u8 << slot;
             if pressed_now & mask != 0 {
                 match self.binding(slot).clone() {
-                    Binding::None => {}
+                    Binding::None | Binding::EraserToggle | Binding::Barrel => {}
                     Binding::KeyTap(vk) => {
                         out.push(OsAction::Key { vk, down: true });
                         out.push(OsAction::Key { vk, down: false });
@@ -467,9 +509,6 @@ impl InputModel {
                     Binding::MouseButton(kind) => {
                         out.push(OsAction::MouseButton { kind, down: true })
                     }
-                    Binding::EraserToggle => {
-                        self.pen_eraser_sticky = !self.pen_eraser_sticky;
-                    }
                 }
             }
             if released_now & mask != 0 {
@@ -480,27 +519,37 @@ impl InputModel {
         self.last_pen_buttons = now_bits;
     }
 
-    fn push_synthetic_pen(&self, sample: &PenSample, eraser: bool, out: &mut Vec<OsAction>) {
-        // Neither previous nor new state in range → nothing to synthesise
-        // (the Win32 API rejects a frame with neither INRANGE nor UP/DOWN).
-        if !self.last_pen_in_range && !sample.in_range {
-            return;
-        }
-        out.push(OsAction::SyntheticPen(SyntheticPenFrame {
-            x: sample.x,
-            y: sample.y,
-            flags: pen_pointer_flags(
-                self.last_pen_in_range,
-                self.last_pen_in_contact,
-                sample.in_range,
-                sample.in_contact,
-            ),
-            pressure: (sample.pressure.clamp(0.0, 1.0) * 1024.0).round() as u32,
-            tilt_x: sample.tilt_x_deg.clamp(-90, 90),
-            tilt_y: sample.tilt_y_deg.clamp(-90, 90),
-            inverted: eraser,
-        }));
-    }
+	fn push_synthetic_pen(
+		&self,
+		sample: &PenSample,
+		eraser: bool,
+		barrel: bool,
+		out: &mut Vec<OsAction>,
+	) {
+		// Neither previous nor new state in range → nothing to synthesise
+		// (the Win32 API rejects a frame with neither INRANGE nor UP/DOWN).
+		if !self.last_pen_in_range && !sample.in_range {
+			return;
+		}
+		let mut flags = pen_pointer_flags(
+			self.last_pen_in_range,
+			self.last_pen_in_contact,
+			sample.in_range,
+			sample.in_contact,
+		);
+		if sample.in_range && barrel {
+			flags |= POINTER_FLAG_SECONDBUTTON;
+		}
+		out.push(OsAction::SyntheticPen(SyntheticPenFrame {
+			x: sample.x,
+			y: sample.y,
+			flags,
+			pressure: (sample.pressure.clamp(0.0, 1.0) * 1024.0).round() as u32,
+			tilt_x: sample.tilt_x_deg.clamp(-90, 90),
+			tilt_y: sample.tilt_y_deg.clamp(-90, 90),
+			inverted: eraser,
+		}));
+	}
 }
 
 fn release_binding(binding: &Binding, out: &mut Vec<OsAction>) {
@@ -522,18 +571,23 @@ fn release_binding(binding: &Binding, out: &mut Vec<OsAction>) {
     }
 }
 
-fn vmulti_report(sample: &PenSample, eraser: bool) -> VMultiPenSample {
+fn vmulti_report(sample: &PenSample, eraser: bool, barrel: bool) -> VMultiPenSample {
+    let in_contact = sample.in_range && sample.in_contact;
     VMultiPenSample {
         x: sample.x_logical,
         y: sample.y_logical,
-        pressure: (sample.pressure.clamp(0.0, 1.0) * 16383.0).round() as u16,
+        pressure: if in_contact {
+            (sample.pressure.clamp(0.0, 1.0) * 16383.0).round() as u16
+        } else {
+            0
+        },
         tilt_x_deg: sample.tilt_x_deg.clamp(-90, 90) as i8,
         tilt_y_deg: sample.tilt_y_deg.clamp(-90, 90) as i8,
-        tip_down: sample.in_contact,
-        // Barrel actions come only from the binding profile; forwarding the
-        // raw bit also fired the native HID barrel (right-click) on top.
-        barrel: false,
-        eraser,
+        tip_down: !eraser && in_contact,
+        // Barrel switch (HID Usage 0x44) is asserted only when a slot is
+        // explicitly bound to `Binding::Barrel`, never from raw wire bits.
+        barrel,
+        eraser: eraser && in_contact,
         inverted: eraser,
         in_range: sample.in_range,
     }

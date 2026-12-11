@@ -422,6 +422,7 @@ function bindingToState(binding) {
 function stateToBinding(s) {
     switch (s.kind) {
         case "none":          return { kind: "none" };
+        case "barrel":        return { kind: "barrel" };
         case "eraser_toggle": return { kind: "eraser_toggle" };
         case "key_tap":       return { kind: "key_tap", key: joinKeySpec(s.mods, s.key) };
         case "key_hold":      return { kind: "key_hold", key: joinKeySpec(s.mods, s.key) };
@@ -754,6 +755,7 @@ function BindingRow({ label, slot, onChange, t, styles }) {
         ["key_tap", t("kindTap")],
         ["key_hold", t("kindHold")],
         ["mouse_button", t("kindMouse")],
+        ["barrel", t("kindBarrel")],
         ["eraser_toggle", t("kindEraser")],
     ];
     const kindLabel = (kinds.find(([k]) => k === slot.kind) ?? [null, slot.kind])[1];
@@ -782,7 +784,9 @@ function BindingRow({ label, slot, onChange, t, styles }) {
     };
 
     let detail = null;
-    if (slot.kind === "eraser_toggle") {
+    if (slot.kind === "barrel") {
+        detail = <span className={styles.rowDesc}>{t("barrelDesc")}</span>;
+    } else if (slot.kind === "eraser_toggle") {
         detail = <span className={styles.rowDesc}>{t("eraserDesc")}</span>;
     } else if (slot.kind === "mouse_button") {
         detail = (

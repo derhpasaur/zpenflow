@@ -18,7 +18,7 @@ export default defineConfig({
     build: {
         target: "esnext",
         // Tauri's WebView2 supports modern ES; no transpile-down needed.
-        minify: "esbuild",
+        minify: "oxc",
         sourcemap: false,
         outDir: "dist",
         emptyOutDir: true,

@@ -518,6 +518,7 @@ fn convert_binding(b: &settings::Binding) -> CoreBinding {
     match b {
         settings::Binding::None => CoreBinding::None,
         settings::Binding::EraserToggle => CoreBinding::EraserToggle,
+        settings::Binding::Barrel => CoreBinding::Barrel,
         settings::Binding::MouseButton { button } => CoreBinding::MouseButton(match button {
             SettingsMouseButton::Left => MouseButtonKind::Left,
             SettingsMouseButton::Right => MouseButtonKind::Right,
@@ -749,5 +750,13 @@ mod tests {
             CoreBinding::MouseButton(MouseButtonKind::Right) => {}
             other => panic!("expected MouseButton(Right), got {other:?}"),
         }
+    }
+
+    #[test]
+    fn convert_barrel_passes_native_barrel() {
+        assert!(matches!(
+            convert_binding(&settings::Binding::Barrel),
+            CoreBinding::Barrel
+        ));
     }
 }

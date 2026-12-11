@@ -7,7 +7,7 @@
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_CONTROL, VK_E, VK_SHIFT, VK_SPACE};
 use windows::Win32::UI::Input::Pointer::{
     POINTER_FLAGS, POINTER_FLAG_DOWN, POINTER_FLAG_INCONTACT, POINTER_FLAG_INRANGE,
-    POINTER_FLAG_NEW, POINTER_FLAG_UP,
+    POINTER_FLAG_NEW, POINTER_FLAG_SECONDBUTTON, POINTER_FLAG_UP,
 };
 
 use super::*;
@@ -100,6 +100,16 @@ fn pen_frames(actions: &[OsAction]) -> Vec<SyntheticPenFrame> {
         .iter()
         .filter_map(|a| match a {
             OsAction::SyntheticPen(f) => Some(*f),
+            _ => None,
+        })
+        .collect()
+}
+
+fn vmulti_reports(actions: &[OsAction]) -> Vec<VMultiPenSample> {
+    actions
+        .iter()
+        .filter_map(|a| match a {
+            OsAction::VMultiPen(r) => Some(*r),
             _ => None,
         })
         .collect()
@@ -438,7 +448,7 @@ fn eraser_flush_reintroduces_pointer() {
         profile(Binding::EraserToggle, Binding::None, Binding::None),
     );
     run(&mut m, &[hover(0, 0, 0), down(0, 0, 0)]);
-    let f = pen_frames(&m.pen(&moved(1, 1, 1))); // toggle mid-stroke
+    let f = pen_frames(&m.pen(&moved(1, 1, 1))); // hold eraser mid-stroke
     assert_eq!(f.len(), 2, "flush + real frame");
     assert!(!has(f[0].flags, POINTER_FLAG_INRANGE) && !f[0].inverted);
     assert!(f[1].inverted);
@@ -594,4 +604,224 @@ fn rejected_touch_batch_is_retried_as_down() {
         [OsAction::SyntheticTouch(f)] => assert!(has(f[0].flags, POINTER_FLAG_DOWN)),
         other => panic!("{other:?}"),
     }
+}
+
+/// Hold-to-erase on VMulti: holding the barrel button advertises `inverted`
+/// on hover so Windows shows the eraser cursor, but `eraser` (physical
+/// eraser contact) is asserted only when the tip touches the screen, and
+/// releasing the button immediately returns to normal mode.
+#[test]
+fn vmulti_hold_to_erase_only_erases_on_tip_contact() {
+    let mut m = model_with(
+        PenBackendKind::VMulti,
+        profile(Binding::EraserToggle, Binding::None, Binding::None),
+    );
+
+    // 1. Hover with barrel_1 held: inverted only, no eraser or tip contact.
+    let r = vmulti_reports(&m.pen(&hover(0, 0, 1)));
+    assert_eq!(r.len(), 1);
+    assert!(r[0].in_range && r[0].inverted);
+    assert!(!r[0].eraser && !r[0].tip_down);
+    assert_eq!(r[0].pressure, 0);
+
+    // 2. Tip touches down and moves while held: erases with pressure, tip_down stays false.
+    let r = vmulti_reports(&run(&mut m, &[down(1, 1, 1), moved(2, 2, 1)]));
+    assert_eq!(r.len(), 2);
+    for frame in r {
+        assert!(frame.in_range && frame.inverted && frame.eraser);
+        assert!(!frame.tip_down);
+        assert!(frame.pressure > 0);
+    }
+
+    // 3. Tip lifts back to hover while button stays held: stops erasing immediately.
+    let r = vmulti_reports(&m.pen(&up(2, 2, 1)));
+    assert_eq!(r.len(), 1);
+    assert!(r[0].in_range && r[0].inverted);
+    assert!(!r[0].eraser && !r[0].tip_down);
+    assert_eq!(r[0].pressure, 0);
+
+    // 4. Button released while hovering: flushes proximity and returns to normal hover.
+    let r = vmulti_reports(&m.pen(&hover(3, 3, 0)));
+    assert_eq!(r.len(), 2);
+    assert!(!r[0].in_range && r[0].inverted && !r[0].eraser && !r[0].tip_down);
+    assert!(r[1].in_range && !r[1].inverted && !r[1].eraser && !r[1].tip_down);
+}
+
+/// Pressing or releasing the eraser button mid-stroke on VMulti emits a
+/// contact-up hover transition before switching between `tip_down` and `eraser`.
+#[test]
+fn vmulti_mid_stroke_eraser_press_and_release_emit_hover_transition() {
+    let mut m = model_with(
+        PenBackendKind::VMulti,
+        profile(Binding::EraserToggle, Binding::None, Binding::None),
+    );
+
+    // Begin a normal drawing stroke.
+    let draw = vmulti_reports(&run(&mut m, &[hover(0, 0, 0), down(1, 1, 0)]));
+    assert!(draw[1].tip_down && !draw[1].eraser && !draw[1].inverted);
+
+    // Press barrel_1 while tip stays down: proximity flush, hover re-entry, then active eraser.
+    let to_erase = vmulti_reports(&m.pen(&moved(2, 2, 1)));
+    assert_eq!(to_erase.len(), 3);
+    assert!(!to_erase[0].in_range && !to_erase[0].tip_down && !to_erase[0].eraser && !to_erase[0].inverted);
+    assert_eq!(to_erase[0].pressure, 0);
+    assert!(to_erase[1].in_range && !to_erase[1].tip_down && !to_erase[1].eraser && to_erase[1].inverted);
+    assert_eq!(to_erase[1].pressure, 0);
+    assert!(to_erase[2].in_range && !to_erase[2].tip_down && to_erase[2].eraser && to_erase[2].inverted);
+    assert!(to_erase[2].pressure > 0);
+
+    // Release barrel_1 while tip stays down: proximity flush, hover re-entry, then normal tip.
+    let to_draw = vmulti_reports(&m.pen(&moved(3, 3, 0)));
+    assert_eq!(to_draw.len(), 3);
+    assert!(!to_draw[0].in_range && !to_draw[0].tip_down && !to_draw[0].eraser && to_draw[0].inverted);
+    assert_eq!(to_draw[0].pressure, 0);
+    assert!(to_draw[1].in_range && !to_draw[1].tip_down && !to_draw[1].eraser && !to_draw[1].inverted);
+    assert_eq!(to_draw[1].pressure, 0);
+    assert!(to_draw[2].in_range && to_draw[2].tip_down && !to_draw[2].eraser && !to_draw[2].inverted);
+    assert!(to_draw[2].pressure > 0);
+}
+
+/// Synthetic-pointer path: holding the eraser button sets `inverted`, gates
+/// `INCONTACT` on actual tip contact, and clears `inverted` on release.
+#[test]
+fn synthetic_pointer_hold_to_erase_clears_on_release() {
+    let mut m = model_with(
+        PenBackendKind::SyntheticPointer,
+        profile(Binding::EraserToggle, Binding::None, Binding::None),
+    );
+
+    let f = pen_frames(&m.pen(&hover(0, 0, 1)));
+    assert_eq!(f.len(), 1);
+    assert!(f[0].inverted);
+    assert!(has(f[0].flags, POINTER_FLAG_INRANGE) && !has(f[0].flags, POINTER_FLAG_INCONTACT));
+
+    let f = pen_frames(&m.pen(&down(1, 1, 1)));
+    assert_eq!(f.len(), 1);
+    assert!(f[0].inverted && has(f[0].flags, POINTER_FLAG_INCONTACT));
+
+    let f = pen_frames(&m.pen(&up(1, 1, 1)));
+    assert_eq!(f.len(), 1);
+    assert!(f[0].inverted && !has(f[0].flags, POINTER_FLAG_INCONTACT));
+
+    // Releasing the button while in range emits a flush frame for the old
+    // inverted pointer followed by a new non-inverted hover frame.
+    let f = pen_frames(&m.pen(&hover(2, 2, 0)));
+    assert_eq!(f.len(), 2);
+    assert!(!has(f[0].flags, POINTER_FLAG_INRANGE) && f[0].inverted);
+    assert!(has(f[1].flags, POINTER_FLAG_NEW) && !f[1].inverted);
+}
+
+#[test]
+fn leaving_proximity_clears_held_eraser() {
+    let mut m = model_with_real_leave(
+        PenBackendKind::VMulti,
+        profile(Binding::EraserToggle, Binding::None, Binding::None),
+    );
+
+    let r = vmulti_reports(&run(&mut m, &[hover(0, 0, 1), leave(0, 0, 1)]));
+    let last = r.last().unwrap();
+    assert!(!last.in_range && !last.inverted && !last.eraser && !last.tip_down);
+}
+
+/// Windows Ink Barrel Switch (HID Usage 0x44): asserted while held in range
+/// during both hover and tip contact, without emitting legacy SendInput
+/// mouse/key actions, and cleared on release or proximity exit.
+#[test]
+fn vmulti_barrel_binding_asserts_hid_barrel_on_hover_and_contact() {
+    let mut m = model_with_real_leave(
+        PenBackendKind::VMulti,
+        profile(Binding::Barrel, Binding::EraserToggle, Binding::None),
+    );
+
+    // 1. Hover with barrel_1 held: barrel=true, no tip/eraser/invert, no SendInput actions.
+    let actions = m.pen(&hover(10, 10, 0b01));
+    assert!(input_actions(&actions).is_empty());
+    let r = vmulti_reports(&actions);
+    assert_eq!(r.len(), 1);
+    assert!(r[0].in_range && r[0].barrel);
+    assert!(!r[0].tip_down && !r[0].eraser && !r[0].inverted);
+
+    // 2. Tip contact with barrel_1 still held: both tip_down and barrel are set.
+    let r = vmulti_reports(&run(&mut m, &[down(11, 11, 0b01), moved(12, 12, 0b01)]));
+    assert_eq!(r.len(), 2);
+    for frame in r {
+        assert!(frame.in_range && frame.tip_down && frame.barrel);
+        assert!(!frame.eraser && !frame.inverted);
+    }
+
+    // 3. Releasing barrel_1 while still drawing clears barrel immediately.
+    let r = vmulti_reports(&m.pen(&moved(13, 13, 0)));
+    assert_eq!(r.len(), 1);
+    assert!(r[0].tip_down && !r[0].barrel);
+
+    // 4. Barrel switch is suppressed when inverted/erasing is active.
+    let r = vmulti_reports(&m.pen(&hover(14, 14, 0b11)));
+    assert_eq!(r.len(), 2);
+    assert!(!r[0].in_range && !r[0].inverted && !r[0].barrel);
+    assert!(r[1].in_range && r[1].inverted && !r[1].barrel);
+
+    // 5. Leaving proximity clears barrel.
+    let r = vmulti_reports(&run(&mut m, &[hover(14, 14, 0b01), leave(14, 14, 0b01)]));
+    let last = r.last().unwrap();
+    assert!(!last.in_range && !last.barrel);
+}
+
+#[test]
+fn synthetic_pointer_barrel_binding_sets_second_button_flag() {
+    let mut m = model_with(
+        PenBackendKind::SyntheticPointer,
+        profile(Binding::Barrel, Binding::None, Binding::None),
+    );
+
+    let f = pen_frames(&m.pen(&hover(0, 0, 1)));
+    assert_eq!(f.len(), 1);
+    assert!(has(f[0].flags, POINTER_FLAG_SECONDBUTTON));
+    assert!(!has(f[0].flags, POINTER_FLAG_INCONTACT));
+
+    let f = pen_frames(&m.pen(&down(1, 1, 1)));
+    assert_eq!(f.len(), 1);
+    assert!(has(f[0].flags, POINTER_FLAG_SECONDBUTTON | POINTER_FLAG_INCONTACT));
+
+    let f = pen_frames(&m.pen(&hover(2, 2, 0)));
+    assert_eq!(f.len(), 1);
+    assert!(!has(f[0].flags, POINTER_FLAG_SECONDBUTTON));
+}
+
+/// Pressing or releasing `EraserToggle` while already hovering on VMulti emits
+/// an out-of-range flush frame before re-entering proximity with the new
+/// `inverted` state so Windows Ink switches the cursor during hover.
+#[test]
+fn vmulti_hover_eraser_toggle_emits_proximity_flush_on_press_and_release() {
+    let mut m = model_with(
+        PenBackendKind::VMulti,
+        profile(Binding::EraserToggle, Binding::None, Binding::None),
+    );
+
+    // 1. Enter proximity in normal hover.
+    let r = vmulti_reports(&m.pen(&hover(0, 0, 0)));
+    assert_eq!(r.len(), 1);
+    assert!(r[0].in_range && !r[0].inverted && !r[0].eraser && !r[0].tip_down);
+
+    // 2. Hold eraser button while hovering: flushes old normal hover, then re-enters inverted.
+    let r = vmulti_reports(&m.pen(&hover(1, 1, 1)));
+    assert_eq!(r.len(), 2);
+    assert!(!r[0].in_range && !r[0].inverted && !r[0].eraser && !r[0].tip_down);
+    assert!(r[1].in_range && r[1].inverted && !r[1].eraser && !r[1].tip_down);
+
+    // 3. Touch down while holding: transitions directly to active eraser contact (no extra flush).
+    let r = vmulti_reports(&m.pen(&down(2, 2, 1)));
+    assert_eq!(r.len(), 1);
+    assert!(r[0].in_range && r[0].inverted && r[0].eraser && !r[0].tip_down);
+    assert!(r[0].pressure > 0);
+
+    // 4. Lift back to hover while still holding: stays inverted without contact.
+    let r = vmulti_reports(&m.pen(&up(2, 2, 1)));
+    assert_eq!(r.len(), 1);
+    assert!(r[0].in_range && r[0].inverted && !r[0].eraser && !r[0].tip_down);
+
+    // 5. Release eraser button while hovering: flushes inverted hover, then re-enters normal.
+    let r = vmulti_reports(&m.pen(&hover(3, 3, 0)));
+    assert_eq!(r.len(), 2);
+    assert!(!r[0].in_range && r[0].inverted && !r[0].eraser && !r[0].tip_down);
+    assert!(r[1].in_range && !r[1].inverted && !r[1].eraser && !r[1].tip_down);
 }
