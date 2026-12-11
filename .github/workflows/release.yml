@@ -262,7 +262,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: ${{ steps.apk.outputs.path }}
-          draft: true
+          draft: false
           # Don't regenerate notes — the MSI job already did. Setting
           # this to false keeps softprops from clobbering them.
           generate_release_notes: false

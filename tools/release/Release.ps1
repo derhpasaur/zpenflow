@@ -27,7 +27,7 @@ try {
 
     # Normalize: strip optional leading 'v' for manifests, re-add for the Git tag
     $cleanVersion = $Version.Trim() -replace '^[vV]', ''
-    if ($cleanVersion -notmatch '^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$') {
+    if ($cleanVersion -notmatch '^\d+\.\d+\.\d+(-([0-9]|[1-9]\d{0,3}|[1-5]\d{4}|6[0-4]\d{3}|65[0-4]\d{2}|655[0-2]\d|6553[0-5]))?$') {
         throw "Invalid SemVer '$cleanVersion'. Expected format like 0.3.2 or 0.3.1-a."
     }
     $tag = "v$cleanVersion"
