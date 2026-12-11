@@ -175,8 +175,8 @@ class PenInputCapture(
         val tiltRad = ev.tilt(penIndex)
         val orient = ev.orientation(penIndex)
         val tiltDeg = Math.toDegrees(tiltRad.toDouble())
-        val tiltX = (Math.sin(orient.toDouble()) * tiltDeg).toFloat()
-        val tiltY = (-Math.cos(orient.toDouble()) * tiltDeg).toFloat()
+        val tiltX = (-Math.sin(orient.toDouble()) * tiltDeg).toFloat()
+        val tiltY = (Math.cos(orient.toDouble()) * tiltDeg).toFloat()
 
         val rawButtons = ev.buttonState
         val newPrimary = (rawButtons and MotionEvent.BUTTON_STYLUS_PRIMARY) != 0

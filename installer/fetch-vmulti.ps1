@@ -98,7 +98,7 @@ foreach ($name in $want) {
         Copy-Item $src -Destination $Out -Force
         $copied++
     } else {
-        throw "[fetch-vmulti] missing $name in $Temp — release layout changed?"
+        throw "[fetch-vmulti] missing $name in $Temp - release layout changed?"
     }
 }
 

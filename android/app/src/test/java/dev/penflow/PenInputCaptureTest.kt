@@ -20,6 +20,8 @@ class PenInputCaptureTest {
         val p: Float = 0f,
         val tools: IntArray = intArrayOf(MotionEvent.TOOL_TYPE_STYLUS),
         override val actionIndex: Int = 0,
+        val tiltRad: Float = 0f,
+        val orientRad: Float = 0f,
     ) : PenMotion {
         override val pointerCount get() = tools.size
         override val historySize get() = 0
@@ -27,8 +29,8 @@ class PenInputCaptureTest {
         override fun x(i: Int) = px
         override fun y(i: Int) = py
         override fun pressure(i: Int) = p
-        override fun tilt(i: Int) = 0f
-        override fun orientation(i: Int) = 0f
+        override fun tilt(i: Int) = tiltRad
+        override fun orientation(i: Int) = orientRad
         override fun historicalX(i: Int, h: Int) = px
         override fun historicalY(i: Int, h: Int) = py
         override fun historicalPressure(i: Int, h: Int) = p
@@ -56,10 +58,18 @@ class PenInputCaptureTest {
     private val cap = PenInputCapture({ rect }, { out.add(it) }, scheduler)
 
     private var t = 1000L
-    private fun send(action: Int, x: Float = 500f, y: Float = 500f, buttons: Int = 0, p: Float = 0f) {
+    private fun send(
+        action: Int,
+        x: Float = 500f,
+        y: Float = 500f,
+        buttons: Int = 0,
+        p: Float = 0f,
+        tiltRad: Float = 0f,
+        orientRad: Float = 0f,
+    ) {
         t += 8
         scheduler.advance(8)
-        cap.consume(Ev(action, x, y, t, buttons, p))
+        cap.consume(Ev(action, x, y, t, buttons, p, tiltRad = tiltRad, orientRad = orientRad))
     }
 
     private fun phases() = out.map { it.phase }
@@ -201,5 +211,37 @@ class PenInputCaptureTest {
         send(MotionEvent.ACTION_DOWN, y = 400f, p = 0.5f)
         send(MotionEvent.ACTION_UP, y = 50f, buttons = MotionEvent.BUTTON_STYLUS_PRIMARY)
         assertEquals(listOf(0, 0), out.map { it.buttons })
+    }
+
+    /**
+     * Android's AXIS_ORIENTATION points in the direction of the pen *tip*
+     * (0 = up/-Y, +pi/2 = right/+X), whereas Windows tiltX/tiltY measure the
+     * direction the pen *barrel* leans (+tiltX = right, +tiltY = down/+Y).
+     */
+    @Test
+    fun tiltDecomposesToWindowsSignConvention() {
+        val tilt30 = Math.toRadians(30.0).toFloat()
+        val halfPi = (Math.PI / 2.0).toFloat()
+        val pi = Math.PI.toFloat()
+
+        // 1. Barrel leans left (-X) -> tip points right (+pi/2)
+        send(MotionEvent.ACTION_HOVER_MOVE, tiltRad = tilt30, orientRad = halfPi)
+        assertEquals(-30f, out[0].tiltX, 1e-3f)
+        assertEquals(0f, out[0].tiltY, 1e-3f)
+
+        // 2. Barrel leans right (+X) -> tip points left (-pi/2)
+        send(MotionEvent.ACTION_HOVER_MOVE, tiltRad = tilt30, orientRad = -halfPi)
+        assertEquals(30f, out[1].tiltX, 1e-3f)
+        assertEquals(0f, out[1].tiltY, 1e-3f)
+
+        // 3. Barrel leans down / toward user (+Y) -> tip points up (0)
+        send(MotionEvent.ACTION_HOVER_MOVE, tiltRad = tilt30, orientRad = 0f)
+        assertEquals(0f, out[2].tiltX, 1e-3f)
+        assertEquals(30f, out[2].tiltY, 1e-3f)
+
+        // 4. Barrel leans up / away from user (-Y) -> tip points down (pi)
+        send(MotionEvent.ACTION_HOVER_MOVE, tiltRad = tilt30, orientRad = pi)
+        assertEquals(0f, out[3].tiltX, 1e-3f)
+        assertEquals(-30f, out[3].tiltY, 1e-3f)
     }
 }

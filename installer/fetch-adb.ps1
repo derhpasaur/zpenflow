@@ -77,14 +77,14 @@ Expand-Archive -Path $ZipPath -DestinationPath $Temp -Force
 #   platform-tools/<misc tools>
 $Src = Join-Path $Temp "platform-tools"
 if (-not (Test-Path $Src)) {
-    throw "[fetch-adb] platform-tools dir missing in extracted zip — Google changed layout?"
+    throw "[fetch-adb] platform-tools dir missing in extracted zip - Google changed layout?"
 }
 
 $want = @("adb.exe", "AdbWinApi.dll", "AdbWinUsbApi.dll")
 foreach ($name in $want) {
     $file = Join-Path $Src $name
     if (-not (Test-Path $file)) {
-        throw "[fetch-adb] required file '$name' missing in platform-tools — Google changed layout?"
+        throw "[fetch-adb] required file '$name' missing in platform-tools - Google changed layout?"
     }
     Copy-Item $file -Destination $Out -Force
 }

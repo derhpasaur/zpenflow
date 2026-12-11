@@ -258,8 +258,10 @@ pub enum Binding {
     KeyChord { keys: Vec<String> },
     /// Synthesize a mouse button press while pressed.
     MouseButton { button: MouseButton },
-    /// Toggle the pen's eraser tool flag for the lifetime of the press.
+    /// Hold the pen's eraser state for the lifetime of the press.
     EraserToggle,
+    /// Assert the native Windows Ink barrel switch while pressed.
+    Barrel,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -621,5 +623,20 @@ mod tests {
         assert!(!p.clean);
         assert!(p.reset.is_empty());
         assert_eq!(p.settings.fps, Settings::default().fps);
+    }
+
+    #[test]
+    fn barrel_binding_round_trips_as_snake_case_kind() {
+        let mut s = Settings::default();
+        s.bindings.button_0 = Binding::Barrel;
+        let json = serde_json::to_vec(&s).unwrap();
+        assert!(
+            String::from_utf8_lossy(&json).contains(r#""kind":"barrel""#),
+            "unexpected serialized JSON: {}",
+            String::from_utf8_lossy(&json)
+        );
+        let p = parse_lenient(&json);
+        assert!(p.clean, "reset fields: {:?}", p.reset);
+        assert!(matches!(p.settings.bindings.button_0, Binding::Barrel));
     }
 }
