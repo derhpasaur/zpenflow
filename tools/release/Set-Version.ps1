@@ -20,7 +20,7 @@
 [CmdletBinding(DefaultParameterSetName = 'Set')]
 param(
     [Parameter(ParameterSetName = 'Set', Mandatory, Position = 0)]
-    [ValidatePattern('^\d+\.\d+\.\d+$')][string]$Version,
+    [ValidatePattern('^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$')][string]$Version,
     [Parameter(ParameterSetName = 'Check')][switch]$Check
 )
 $ErrorActionPreference = 'Stop'

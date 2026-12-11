@@ -663,21 +663,39 @@ fn vmulti_mid_stroke_eraser_press_and_release_emit_hover_transition() {
     // Press barrel_1 while tip stays down: proximity flush, hover re-entry, then active eraser.
     let to_erase = vmulti_reports(&m.pen(&moved(2, 2, 1)));
     assert_eq!(to_erase.len(), 3);
-    assert!(!to_erase[0].in_range && !to_erase[0].tip_down && !to_erase[0].eraser && !to_erase[0].inverted);
+    assert!(
+        !to_erase[0].in_range
+            && !to_erase[0].tip_down
+            && !to_erase[0].eraser
+            && !to_erase[0].inverted
+    );
     assert_eq!(to_erase[0].pressure, 0);
-    assert!(to_erase[1].in_range && !to_erase[1].tip_down && !to_erase[1].eraser && to_erase[1].inverted);
+    assert!(
+        to_erase[1].in_range
+            && !to_erase[1].tip_down
+            && !to_erase[1].eraser
+            && to_erase[1].inverted
+    );
     assert_eq!(to_erase[1].pressure, 0);
-    assert!(to_erase[2].in_range && !to_erase[2].tip_down && to_erase[2].eraser && to_erase[2].inverted);
+    assert!(
+        to_erase[2].in_range && !to_erase[2].tip_down && to_erase[2].eraser && to_erase[2].inverted
+    );
     assert!(to_erase[2].pressure > 0);
 
     // Release barrel_1 while tip stays down: proximity flush, hover re-entry, then normal tip.
     let to_draw = vmulti_reports(&m.pen(&moved(3, 3, 0)));
     assert_eq!(to_draw.len(), 3);
-    assert!(!to_draw[0].in_range && !to_draw[0].tip_down && !to_draw[0].eraser && to_draw[0].inverted);
+    assert!(
+        !to_draw[0].in_range && !to_draw[0].tip_down && !to_draw[0].eraser && to_draw[0].inverted
+    );
     assert_eq!(to_draw[0].pressure, 0);
-    assert!(to_draw[1].in_range && !to_draw[1].tip_down && !to_draw[1].eraser && !to_draw[1].inverted);
+    assert!(
+        to_draw[1].in_range && !to_draw[1].tip_down && !to_draw[1].eraser && !to_draw[1].inverted
+    );
     assert_eq!(to_draw[1].pressure, 0);
-    assert!(to_draw[2].in_range && to_draw[2].tip_down && !to_draw[2].eraser && !to_draw[2].inverted);
+    assert!(
+        to_draw[2].in_range && to_draw[2].tip_down && !to_draw[2].eraser && !to_draw[2].inverted
+    );
     assert!(to_draw[2].pressure > 0);
 }
 
@@ -780,7 +798,10 @@ fn synthetic_pointer_barrel_binding_sets_second_button_flag() {
 
     let f = pen_frames(&m.pen(&down(1, 1, 1)));
     assert_eq!(f.len(), 1);
-    assert!(has(f[0].flags, POINTER_FLAG_SECONDBUTTON | POINTER_FLAG_INCONTACT));
+    assert!(has(
+        f[0].flags,
+        POINTER_FLAG_SECONDBUTTON | POINTER_FLAG_INCONTACT
+    ));
 
     let f = pen_frames(&m.pen(&hover(2, 2, 0)));
     assert_eq!(f.len(), 1);
