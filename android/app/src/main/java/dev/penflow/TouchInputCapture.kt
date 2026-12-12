@@ -5,7 +5,7 @@ import android.util.Log
 import android.view.MotionEvent
 
 /**
- * Translates Android multi-finger touch [MotionEvent]s into wire-format
+ * Translates Android multi-finger touch `MotionEvent`s into wire-format
  * touch snapshots.
  *
  * Each consumed event emits a *snapshot* of all currently active fingers.
@@ -14,12 +14,18 @@ import android.view.MotionEvent
  * Android's per-event action semantics (ACTION_POINTER_DOWN, _UP, etc.) into
  * the wire — server only cares about "what fingers are currently down".
  *
+ * Fingers that initially touch down inside `activeRect` are tracked until
+ * they lift, clamping their coordinates to `activeRect` if a drag briefly
+ * crosses into the top status bar or letterbox bars. Fingers that touch down
+ * outside `activeRect` are ignored for their entire lifetime so status-bar
+ * touches do not trigger accidental clicks at the top edge.
+ *
  * On `ACTION_POINTER_UP` / `ACTION_UP`, the lifted pointer is **excluded**
  * from the snapshot (Android keeps it in the pointer list of that single
  * event for the action-index lookup). On `ACTION_CANCEL` we emit an empty
  * snapshot so the server lifts everything.
  *
- * Stylus / pen events are handled exclusively by [PenInputCapture] — the
+ * Stylus / pen events are handled exclusively by `PenInputCapture` — the
  * activity dispatches to it first, so by the time we run the event has no
  * stylus pointers in it. As cheap defence-in-depth we still filter the
  * per-contact loop to `TOOL_TYPE_FINGER`, in case an event slips through
@@ -28,8 +34,9 @@ import android.view.MotionEvent
  * coordinate as a touch contact on the PC.
  */
 class TouchInputCapture(
-    /** Same semantics as [PenInputCapture.activeRect] — fingers landing in
-     *  the letterbox bars are excluded from snapshots. */
+    /** Same semantics as `PenInputCapture.activeBounds` — fingers landing in
+     *  the status bar or letterbox bars are ignored on initial touchdown,
+     *  while active drags clamp to the rect edges. */
     private val activeRect: () -> Rect,
     private val onSnapshot: (TouchSnapshot) -> Unit,
 ) {
@@ -38,13 +45,26 @@ class TouchInputCapture(
         val contacts: List<Protocol.TouchContact>,
     )
 
+    /** Pointer IDs whose initial touchdown landed inside `activeRect`. */
+    private val trackedPointers = HashSet<Int>()
+
     fun consume(ev: MotionEvent): Boolean {
-        // Diagnostic: log every event reaching us so we can verify finger
-        // events are actually arriving and have the expected toolType.
-        Log.d(TAG, "ev action=${ev.actionMasked} pointers=${ev.pointerCount} " +
-            "tool0=${ev.getToolType(0)} (FINGER=${MotionEvent.TOOL_TYPE_FINGER} " +
-            "STYLUS=${MotionEvent.TOOL_TYPE_STYLUS})")
-        if (ev.getToolType(0) != MotionEvent.TOOL_TYPE_FINGER) return false
+        val hasFinger = (0 until ev.pointerCount).any {
+            ev.getToolType(it) == MotionEvent.TOOL_TYPE_FINGER
+        }
+        Log.d(
+            TAG,
+            "ev action=${ev.actionMasked} pointers=${ev.pointerCount} " +
+                    "tool0=${ev.getToolType(0)} hasFinger=$hasFinger"
+        )
+        if (!hasFinger) {
+            if (ev.actionMasked == MotionEvent.ACTION_CANCEL ||
+                ev.actionMasked == MotionEvent.ACTION_UP
+            ) {
+                trackedPointers.clear()
+            }
+            return false
+        }
 
         val rect = activeRect()
         val rectW = rect.width().coerceAtLeast(1).toFloat()
@@ -53,9 +73,35 @@ class TouchInputCapture(
         val rectT = rect.top.toFloat()
         val haveRect = rect.width() > 0 && rect.height() > 0
 
+        fun isInsideActiveRect(x: Float, y: Float): Boolean {
+            return !haveRect || x >= rectL && x <= rectL + rectW && y >= rectT && y <= rectT + rectH
+        }
+
         val contacts: List<Protocol.TouchContact> = when (ev.actionMasked) {
-            MotionEvent.ACTION_CANCEL -> emptyList()
+            MotionEvent.ACTION_CANCEL -> {
+                trackedPointers.clear()
+                emptyList()
+            }
             else -> {
+                when (ev.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        trackedPointers.clear()
+                        if (ev.getToolType(0) == MotionEvent.TOOL_TYPE_FINGER &&
+                            isInsideActiveRect(ev.getX(0), ev.getY(0))
+                        ) {
+                            trackedPointers.add(ev.getPointerId(0))
+                        }
+                    }
+                    MotionEvent.ACTION_POINTER_DOWN -> {
+                        val idx = ev.actionIndex
+                        if (ev.getToolType(idx) == MotionEvent.TOOL_TYPE_FINGER &&
+                            isInsideActiveRect(ev.getX(idx), ev.getY(idx))
+                        ) {
+                            trackedPointers.add(ev.getPointerId(idx))
+                        }
+                    }
+                }
+
                 // The pointer at actionIndex is lifted on POINTER_UP / UP and
                 // must not appear in the next "currently active" snapshot.
                 val liftedIndex = when (ev.actionMasked) {
@@ -65,27 +111,34 @@ class TouchInputCapture(
                 val n = ev.pointerCount
                 val list = ArrayList<Protocol.TouchContact>(n)
                 for (i in 0 until n) {
-                    if (i == liftedIndex) continue
+                    val pointerId = ev.getPointerId(i)
+                    if (i == liftedIndex) {
+                        trackedPointers.remove(pointerId)
+                        continue
+                    }
                     // Only forward genuine finger contacts — drops any
                     // stylus/eraser/palm pointer that managed to coexist
                     // with fingers in this event so we never inject a
                     // non-finger position as a touch on the PC side.
-                    if (ev.getToolType(i) != MotionEvent.TOOL_TYPE_FINGER) continue
+                    if (ev.getToolType(i) != MotionEvent.TOOL_TYPE_FINGER) {
+                        trackedPointers.remove(pointerId)
+                        continue
+                    }
+                    if (pointerId !in trackedPointers) continue
+
                     val fx = ev.getX(i)
                     val fy = ev.getY(i)
-                    if (haveRect) {
-                        if (fx < rectL || fx > rectL + rectW
-                            || fy < rectT || fy > rectT + rectH
-                        ) continue
-                    }
                     list.add(
                         Protocol.TouchContact(
-                            pointerId = ev.getPointerId(i),
+                            pointerId = pointerId,
                             xNorm = ((fx - rectL) / rectW).coerceIn(0f, 1f),
                             yNorm = ((fy - rectT) / rectH).coerceIn(0f, 1f),
                             pressure = ev.getPressure(i).coerceIn(0f, 1f),
                         )
                     )
+                }
+                if (ev.actionMasked == MotionEvent.ACTION_UP) {
+                    trackedPointers.clear()
                 }
                 list
             }

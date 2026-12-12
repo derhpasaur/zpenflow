@@ -32,6 +32,7 @@ import android.widget.TextView
 import android.widget.Toast
 import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
+import androidx.core.content.edit
 
 /**
  * Top-level entry. Wires the Surface, the network client, and the pen
@@ -297,8 +298,7 @@ class MainActivity : Activity() {
 
     override fun dispatchGenericMotionEvent(ev: MotionEvent): Boolean {
         // Hover events from the pen go through here while not contacting.
-        if (penCapture.consume(ev)) return true
-        return super.dispatchGenericMotionEvent(ev)
+        return penCapture.consume(ev) || super.dispatchGenericMotionEvent(ev)
     }
 
     private fun renderState(st: PenflowClient.State) {
@@ -439,9 +439,9 @@ class MainActivity : Activity() {
 
     private fun setAutoLockEnabled(enabled: Boolean) {
         getPreferences(MODE_PRIVATE)
-            .edit()
-            .putBoolean(PREF_AUTO_LOCK, enabled)
-            .apply()
+            .edit {
+                putBoolean(PREF_AUTO_LOCK, enabled)
+            }
     }
 
     private fun enterKioskLock(owner: Boolean = isDeviceOwner()) {
@@ -634,7 +634,7 @@ class MainActivity : Activity() {
 
         val prefs = getPreferences(MODE_PRIVATE)
         if (prefs.getBoolean(PREF_DND_PROMPTED, false)) return
-        prefs.edit().putBoolean(PREF_DND_PROMPTED, true).apply()
+        prefs.edit { putBoolean(PREF_DND_PROMPTED, true)}
 
         activeDialog = AlertDialog.Builder(this)
             .setTitle("Hide notifications while drawing?")
@@ -730,8 +730,8 @@ class MainActivity : Activity() {
             windowManager.defaultDisplay.getRealSize(size)
             displayWidth = size.x
             displayHeight = size.y
-            val resId = resources.getIdentifier("status_bar_height", "dimen", "android")
-            topInsetPx = if (resId > 0) resources.getDimensionPixelSize(resId) else 0
+            @Suppress("DEPRECATION")
+            topInsetPx = window.decorView.rootWindowInsets?.stableInsetTop ?: statusBarInsetTop
         }
 
         // Defaults match Wacom Pro Pen 3 specs. Android InputDevice
@@ -764,6 +764,7 @@ class MainActivity : Activity() {
             penTiltMaxDeg = tiltMax,
             penButtonsCount = buttons,
             codecCaps = MediaCodecCaps.queryHardwareDecodeBitmask(),
+            topInsetPx = topInsetPx,
         )
     }
 

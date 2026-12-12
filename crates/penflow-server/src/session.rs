@@ -188,6 +188,9 @@ pub struct SessionConfig {
     /// follows the new xml while resolution stays pinned. `None` skips the
     /// override (legacy behaviour).
     pub vdd_target_resolution: Option<(u32, u32)>,
+    /// Optional callback that writes `vdd_settings.xml` with the final
+    /// resolved `(width, height)` right before the VDD PnP device is enabled.
+    pub vdd_prepare_settings: Option<VddSettingsWriter>,
     /// Whether the Android HUD overlay should be enabled. Forwarded to
     /// the client via `MSG_CLIENT_CONFIG` immediately after the handshake.
     pub hud_enabled: bool,
@@ -223,6 +226,19 @@ pub struct InjectorFactory(
 impl std::fmt::Debug for InjectorFactory {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("InjectorFactory(..)")
+    }
+}
+
+/// Writes `vdd_settings.xml` for the resolved `(width, height)` before enabling the VDD.
+#[derive(Clone)]
+pub struct VddSettingsWriter(
+    /// The writer callback.
+    pub Arc<dyn Fn(u32, u32) -> Result<(), String> + Send + Sync>,
+);
+
+impl std::fmt::Debug for VddSettingsWriter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("VddSettingsWriter(..)")
     }
 }
 
@@ -274,6 +290,7 @@ impl Default for SessionConfig {
             motion_idr_min_interval: Duration::from_millis(250),
             vdd: None,
             vdd_target_resolution: None,
+            vdd_prepare_settings: None,
             hud_enabled: true,
             screen_off: false,
             disable_touch: false,
@@ -514,10 +531,11 @@ impl Session {
         }
         let android = HelloAndroid::decode(&payload)?;
         eprintln!(
-            "[session] HELLO_ANDROID from {}: {}x{} pen_max_pressure={} caps=0b{:08b} protocol={}{}",
+            "[session] HELLO_ANDROID from {}: {}x{} (top_inset={}px) pen_max_pressure={} caps=0b{:08b} protocol={}{}",
             link.peer,
             android.display_width,
             android.display_height,
+            android.top_inset_px,
             android.pen_max_pressure,
             android.codec_caps,
             android.protocol_version,
@@ -556,7 +574,25 @@ impl Session {
     async fn bring_up_vdd(
         &self,
         vdd: &mut Option<VddController>,
+        android: &HelloAndroid,
     ) -> Result<MonitorInfo, SessionError> {
+        let target_res = self.cfg.vdd_target_resolution.map(|(req_w, req_h)| {
+            let (adj_w, adj_h) = adjust_resolution_for_top_inset(
+                req_w,
+                req_h,
+                android.display_width,
+                android.display_height,
+                android.top_inset_px,
+            );
+            if (adj_w, adj_h) != (req_w, req_h) {
+                eprintln!(
+                    "[session] adjusted VDD target {req_w}x{req_h} -> {adj_w}x{adj_h}                      (tablet {}x{}, top_inset={}px)",
+                    android.display_width, android.display_height, android.top_inset_px
+                );
+            }
+            (adj_w, adj_h)
+        });
+
         let mut v = vdd.take().expect("bring_up_vdd without a VDD");
         eprintln!(
             "[session] enabling VDD device '{}' ({})",
@@ -564,7 +600,13 @@ impl Session {
             v.instance_id()
         );
         let instance_id = v.instance_id().to_string();
+        let prepare = self.cfg.vdd_prepare_settings.clone();
         let (v, enabled) = tokio::task::spawn_blocking(move || {
+            if let (Some(prepare), Some((w, h))) = (prepare, target_res) {
+                if let Err(e) = (prepare.0)(w, h) {
+                    eprintln!("[session] VDD settings update failed for {w}x{h}: {e}");
+                }
+            }
             let enabled = snapshot_attached_monitor_keys().and_then(|baseline| {
                 v.enable()?;
                 Ok(baseline)
@@ -591,7 +633,7 @@ impl Session {
 
         // Windows replays the last saved extend topology, which can pin a
         // stale resolution: force the configured mode when they differ.
-        if let Some((target_w, target_h)) = self.cfg.vdd_target_resolution {
+        if let Some((target_w, target_h)) = target_res {
             if virt.width != target_w || virt.height != target_h {
                 eprintln!(
                     "[session] VDD resolution mismatch — actual {}x{}, target {}x{}; forcing via ChangeDisplaySettingsEx",
@@ -642,7 +684,7 @@ impl Session {
         vdd: &mut Option<VddController>,
     ) -> Result<(), SessionError> {
         let capture_monitor = if vdd.is_some() {
-            match finish.unless(self.bring_up_vdd(vdd)).await {
+            match finish.unless(self.bring_up_vdd(vdd, &android)).await {
                 None => return Ok(()),
                 Some(m) => m?,
             }
@@ -1255,6 +1297,35 @@ impl Finish {
     }
 }
 
+/// Trim a requested virtual-display height proportionally to the tablet's
+/// reserved top strip (`top_inset_px`), aligned down to mod-8 for hardware
+/// encoders/decoders.
+///
+/// Leaves the resolution unchanged when `top_inset_px == 0`, panel dimensions
+/// are invalid, or the requested aspect ratio is already wide enough to fit
+/// below the top strip without sidebars (e.g. 16:9 on a 3:2 tablet).
+fn adjust_resolution_for_top_inset(
+    req_w: u32,
+    req_h: u32,
+    panel_w: u16,
+    panel_h: u16,
+    top_inset_px: u16,
+) -> (u32, u32) {
+    if top_inset_px == 0 || panel_w == 0 || panel_h <= top_inset_px {
+        return (req_w, req_h);
+    }
+    let usable_h = (panel_h - top_inset_px) as u64;
+    let max_h = ((req_w as u64 * usable_h) + (panel_w as u64 / 2)) / panel_w as u64;
+    if (req_h as u64) <= max_h {
+        return (req_w, req_h);
+    }
+    let aligned = ((max_h & !7) as u32).min(req_h);
+    if aligned < 240 {
+        return (req_w, req_h);
+    }
+    (req_w, aligned)
+}
+
 /// Codecs to try, best first: the configured one, then the other if the
 /// tablet decodes it. A tablet that decodes only the other codec gets only
 /// that one; caps of 0 (unknown) keep the configured codec.
@@ -1708,6 +1779,26 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn trims_native_and_scaled_modes_for_top_inset() {
+        assert_eq!(
+            adjust_resolution_for_top_inset(2200, 1440, 2200, 1440, 54),
+            (2200, 1384)
+        );
+        assert_eq!(
+            adjust_resolution_for_top_inset(1650, 1080, 2200, 1440, 54),
+            (1650, 1040)
+        );
+        assert_eq!(
+            adjust_resolution_for_top_inset(1920, 1080, 2200, 1440, 54),
+            (1920, 1080)
+        );
+        assert_eq!(
+            adjust_resolution_for_top_inset(2200, 1440, 2200, 1440, 0),
+            (2200, 1440)
+        );
+    }
 
     /// Moving the display (or the primary) moves only the target's corner
     /// and the virtual screen; size and rotation stay with the stream.

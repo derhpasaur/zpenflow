@@ -122,9 +122,9 @@ class PenInputCaptureTest {
     }
 
     /**
-     * Lifting the pen while it is over a letterbox bar used to drop the UP
-     * entirely: the PC kept the tip down until the next stroke, which then
-     * continued the old stroke instead of starting a new one.
+     * Dragging into a letterbox or status bar clamps the active stroke to the
+     * edge (`yNorm = 0f`) without lifting, and lifting while out of bounds
+     * still delivers UP at that clamped edge so the PC never gets stuck down.
      */
     @Test
     fun upInLetterboxStillReachesPc() {
@@ -132,21 +132,39 @@ class PenInputCaptureTest {
         send(MotionEvent.ACTION_HOVER_MOVE, y = 400f)
         send(MotionEvent.ACTION_DOWN, y = 400f, p = 0.5f)
         send(MotionEvent.ACTION_MOVE, y = 120f, p = 0.5f)
-        send(MotionEvent.ACTION_MOVE, y = 50f, p = 0.5f)   // into the bar: dropped
+        send(MotionEvent.ACTION_MOVE, y = 50f, p = 0.5f)   // into the bar: clamped to top edge
         send(MotionEvent.ACTION_UP, y = 50f)               // lift in the bar
-        assertEquals(listOf(0, 1, 2, 3), phases())
-        // UP lands where the stroke last was, not teleported.
-        assertEquals(out[2].yNorm, out[3].yNorm, 1e-6f)
+        assertEquals(listOf(0, 1, 2, 2, 3), phases())
+        assertEquals(0f, out[3].yNorm, 1e-6f)
+        // UP lands where the clamped stroke last was, not teleported.
+        assertEquals(out[3].yNorm, out[4].yNorm, 1e-6f)
     }
 
     @Test
     fun leaveInLetterboxStillReachesPc() {
         rect = PenInputCapture.ActiveRect(0, 100, 1000, 700)
         send(MotionEvent.ACTION_HOVER_MOVE, y = 400f)
-        send(MotionEvent.ACTION_HOVER_MOVE, y = 50f)       // dropped
+        send(MotionEvent.ACTION_HOVER_MOVE, y = 50f)       // clamped to top edge
         send(MotionEvent.ACTION_HOVER_EXIT, y = 50f)
         scheduler.advance(1000)
-        assertEquals(listOf(0, 4), phases())
+        assertEquals(listOf(0, 0, 4), phases())
+        assertEquals(0f, out[1].yNorm, 1e-6f)
+        assertEquals(0f, out[2].yNorm, 1e-6f)
+    }
+
+    /** Sliding into the top status bar and back down keeps the stroke held. */
+    @Test
+    fun dragIntoBarAndBackResumesTracking() {
+        rect = PenInputCapture.ActiveRect(0, 100, 1000, 700)
+        send(MotionEvent.ACTION_DOWN, x = 200f, y = 300f, p = 0.5f)
+        send(MotionEvent.ACTION_MOVE, x = 400f, y = 40f, p = 0.5f)
+        send(MotionEvent.ACTION_MOVE, x = 600f, y = 250f, p = 0.5f)
+        send(MotionEvent.ACTION_UP, x = 600f, y = 250f)
+        assertEquals(listOf(1, 2, 2, 3), phases())
+        assertEquals(0.4f, out[1].xNorm, 1e-6f)
+        assertEquals(0f, out[1].yNorm, 1e-6f)
+        assertEquals(0.6f, out[2].xNorm, 1e-6f)
+        assertEquals(0.25f, out[2].yNorm, 1e-6f)
     }
 
     /** Pressing both stylus buttons together must not flap 0b100 → 0b011. */

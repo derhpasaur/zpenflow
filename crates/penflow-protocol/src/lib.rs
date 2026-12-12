@@ -241,11 +241,16 @@ pub struct HelloAndroid {
     pub pen_buttons_count: u8,
     /// `CODEC_CAPS_*` bitmask.
     pub codec_caps: u8,
+    /// Top inset reserved by the client (e.g. a permanent status bar) in
+    /// physical pixels. `0` for full-panel clients or legacy 13-byte payloads.
+    pub top_inset_px: u16,
 }
 
 impl HelloAndroid {
-    /// Wire size in bytes.
-    pub const SIZE: usize = 1 + 2 + 2 + 2 + 2 + 2 + 1 + 1; // 13
+    /// Minimum wire size in bytes (legacy clients without `top_inset_px`).
+    pub const MIN_SIZE: usize = 1 + 2 + 2 + 2 + 2 + 2 + 1 + 1; // 13
+    /// Wire size in bytes (including `top_inset_px`).
+    pub const SIZE: usize = Self::MIN_SIZE + 2; // 15
 
     /// Encode to bytes matching `Protocol.kt::encodeHelloAndroid`.
     pub fn encode(&self) -> Vec<u8> {
@@ -258,17 +263,24 @@ impl HelloAndroid {
         buf.extend_from_slice(&self.pen_tilt_max_deg.to_be_bytes());
         buf.push(self.pen_buttons_count);
         buf.push(self.codec_caps);
+        buf.extend_from_slice(&self.top_inset_px.to_be_bytes());
         buf
     }
 
-    /// Decode the payload of a `MSG_HELLO_ANDROID` frame.
+    /// Decode the payload of a `MSG_HELLO_ANDROID` frame. Accepts both legacy
+    /// 13-byte payloads (`top_inset_px = 0`) and 15+-byte payloads.
     pub fn decode(payload: &[u8]) -> Result<Self, ProtocolError> {
-        if payload.len() != Self::SIZE {
+        if payload.len() < Self::MIN_SIZE {
             return Err(ProtocolError::Malformed {
                 msg: MSG_HELLO_ANDROID,
-                detail: "HELLO_ANDROID must be 13 bytes",
+                detail: "HELLO_ANDROID must be at least 13 bytes",
             });
         }
+        let top_inset_px = if payload.len() >= Self::SIZE {
+            u16::from_be_bytes([payload[13], payload[14]])
+        } else {
+            0
+        };
         Ok(Self {
             protocol_version: payload[0],
             display_width: u16::from_be_bytes([payload[1], payload[2]]),
@@ -278,6 +290,7 @@ impl HelloAndroid {
             pen_tilt_max_deg: i16::from_be_bytes([payload[9], payload[10]]),
             pen_buttons_count: payload[11],
             codec_caps: payload[12],
+            top_inset_px,
         })
     }
 }
@@ -882,10 +895,31 @@ mod tests {
             pen_tilt_max_deg: 60,
             pen_buttons_count: 3,
             codec_caps: CODEC_CAPS_HEVC,
+            top_inset_px: 54,
         };
         let bytes = h.encode();
         assert_eq!(bytes.len(), HelloAndroid::SIZE);
         assert_eq!(HelloAndroid::decode(&bytes).unwrap(), h);
+    }
+
+    #[test]
+    fn hello_android_decodes_legacy_13_byte_payload() {
+        let h = HelloAndroid {
+            protocol_version: 2,
+            display_width: 2200,
+            display_height: 1440,
+            pen_max_pressure: 8191,
+            pen_tilt_min_deg: -90,
+            pen_tilt_max_deg: 90,
+            pen_buttons_count: 3,
+            codec_caps: CODEC_CAPS_HEVC,
+            top_inset_px: 54,
+        };
+        let bytes = h.encode();
+        let decoded = HelloAndroid::decode(&bytes[..HelloAndroid::MIN_SIZE]).unwrap();
+        assert_eq!(decoded.top_inset_px, 0);
+        assert_eq!(decoded.display_width, 2200);
+        assert_eq!(decoded.display_height, 1440);
     }
 
     #[test]

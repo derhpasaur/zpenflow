@@ -178,6 +178,7 @@ async fn run_session_main() -> Result<(), Box<dyn std::error::Error>> {
         // saved topology alone. The GUI's `service.rs` populates this
         // from `Settings::vdd_resolution` for the production path.
         vdd_target_resolution: None,
+        vdd_prepare_settings: None,
         hud_enabled: true,
         screen_off: false,
         disable_touch: false,

@@ -77,7 +77,6 @@ object Protocol {
     }
 
     /** Encodes the HELLO_ANDROID payload reporting device capabilities. */
-    /** Encodes the HELLO_ANDROID payload reporting device capabilities. */
     fun encodeHelloAndroid(
         protocolVersion: Int,
         displayWidth: Int,

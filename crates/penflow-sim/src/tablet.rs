@@ -42,6 +42,7 @@ pub fn movink_hello_version(protocol_version: u8) -> HelloAndroid {
         pen_tilt_max_deg: 60,
         pen_buttons_count: 3,
         codec_caps: 0b11,
+        top_inset_px: 0,
     }
 }
 

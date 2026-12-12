@@ -18,7 +18,9 @@ pub mod trace;
 pub mod vdd;
 
 #[cfg(windows)]
-pub use session::{InjectorFactory, Session, SessionConfig, SessionError, SessionEvent};
+pub use session::{
+    InjectorFactory, Session, SessionConfig, SessionError, SessionEvent, VddSettingsWriter,
+};
 #[cfg(windows)]
 pub use vdd::{install_driver, uninstall_driver, VddController, VddError};
 

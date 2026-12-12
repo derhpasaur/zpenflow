@@ -22,7 +22,9 @@ use penflow_core::inject::binding::{
     key_combo, key_from_name, Binding as CoreBinding, MouseButtonKind, PenButtonProfile,
 };
 use penflow_core::Engine;
-use penflow_server::{Session, SessionConfig, SessionError, SessionEvent, VddController};
+use penflow_server::{
+    Session, SessionConfig, SessionError, SessionEvent, VddController, VddSettingsWriter,
+};
 use penflow_transport::adb::AdbLocalAbstractTransport;
 use penflow_transport::Transport;
 
@@ -464,15 +466,17 @@ fn build_session_config(settings: &SharedSettings) -> SessionConfig {
         }
         found
     };
-    if vdd.is_some() {
-        match write_installed_vdd_settings(&s) {
-            Ok(()) => eprintln!(
-                "[service] VDD settings updated: {}x{}",
-                s.vdd_resolution.width, s.vdd_resolution.height
-            ),
-            Err(e) => eprintln!("[service] VDD settings update failed: {e}"),
-        }
-    }
+    let vdd_prepare_settings: Option<VddSettingsWriter> = vdd.as_ref().map(|_| {
+        let base = s.clone();
+        VddSettingsWriter(Arc::new(move |w: u32, h: u32| {
+            let mut adjusted = base.clone();
+            adjusted.vdd_resolution.width = w;
+            adjusted.vdd_resolution.height = h;
+            write_installed_vdd_settings(&adjusted)
+                .map(|()| eprintln!("[service] VDD settings updated: {w}x{h}"))
+                .map_err(|e| e.to_string())
+        }))
+    });
 
     let vdd_target_resolution = vdd
         .as_ref()
@@ -488,6 +492,7 @@ fn build_session_config(settings: &SharedSettings) -> SessionConfig {
         motion_idr_min_interval: Duration::from_millis(250),
         vdd,
         vdd_target_resolution,
+        vdd_prepare_settings,
         hud_enabled: s.hud_enabled,
         // Screen-off requires Duplicate — blanking the tablet in Extend
         // mode would leave the user with no view of the VDD desktop.

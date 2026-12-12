@@ -134,8 +134,9 @@ class PenInputCapture(
             lastUpTimeMs = ev.eventTime
         }
 
-        // Drop events in the letterbox bars; normalize against activeRect.
-        // Empty rect = pre-handshake; fall through to root-view bounds.
+        // Gate new gestures on activeRect so touches/hovers starting inside the
+        // status bar or letterbox bars are ignored, while any active hover or
+        // contact that started inside activeRect clamps smoothly to its edges.
         val rect = activeBounds()
         val rectW = rect.width().coerceAtLeast(1).toFloat()
         val rectH = rect.height().coerceAtLeast(1).toFloat()
@@ -143,18 +144,20 @@ class PenInputCapture(
         val rectT = rect.top.toFloat()
         val haveRect = rect.width() > 0 && rect.height() > 0
         val inBar = haveRect && (penX < rectL || penX > rectL + rectW
-            || penY < rectT || penY > rectT + rectH)
-        // Hover / down / move over a letterbox bar are dropped, but UP and
-        // LEAVE must always reach the PC or it keeps the tip down (or the pen
-        // in range) until the next stroke. They land at the last sent
-        // position so the stroke doesn't jump.
+                || penY < rectT || penY > rectT + rectH)
+
+        val allowOutside = when (phase) {
+            0 -> pcInRange      // HOVER_ENTER / HOVER_MOVE: clamp if already hovering in-bounds
+            1 -> false          // DOWN: must originate inside activeRect
+            2 -> pcInContact    // MOVE: clamp while tip is down; drop if DOWN started in a bar
+            3 -> pcInContact    // UP: release at clamped edge if tip was down
+            4 -> pcInRange      // HOVER_EXIT / CANCEL: leave if PC thinks pen is in range
+            else -> pcInContact
+        }
+        if (inBar && !allowOutside) return true
+
         val terminal = phase == 3 || phase == 4
-        if (inBar && !terminal) return true
-        // ...but only if the PC actually has something to end: a tap made
-        // entirely inside a bar must not surface as an UP at a stale spot.
-        if (inBar && phase == 3 && !pcInContact) return true
-        if (inBar && phase == 4 && !pcInRange) return true
-        val (outX, outY) = if (inBar && !lastSentX.isNaN()) {
+        val (outX, outY) = if (terminal && inBar && !lastSentX.isNaN()) {
             lastSentX to lastSentY
         } else {
             ((penX - rectL) / rectW).coerceIn(0f, 1f) to ((penY - rectT) / rectH).coerceIn(0f, 1f)
@@ -195,14 +198,12 @@ class PenInputCapture(
         lastButtonsRaw = rawButtons
 
         // Emit historical samples first (Android batches at high rates),
-        // each rect-clipped so a brief excursion produces a gap, not a teleport.
+        // clamping coordinates to activeRect so strokes crossing into the
+        // status bar or letterbox edge reach 0.0 / 1.0 cleanly.
         val historySize = if (isHoverExit) 0 else ev.historySize
         for (i in 0 until historySize) {
             val hx = ev.historicalX(penIndex, i)
             val hy = ev.historicalY(penIndex, i)
-            if (rect.width() > 0 && rect.height() > 0) {
-                if (hx < rectL || hx > rectL + rectW || hy < rectT || hy > rectT + rectH) continue
-            }
             emit(
                 PenSample(
                     tsNs = ev.historicalEventTime(i) * 1_000_000L,
@@ -212,7 +213,7 @@ class PenInputCapture(
                     pressure = ev.historicalPressure(penIndex, i).coerceIn(0f, 1f),
                     tiltX = tiltX,
                     tiltY = tiltY,
-                    buttons = decodedButtons,
+                    buttons = if (inBar) (decodedButtons and lastSentButtons) else decodedButtons,
                     tool = tool
                 )
             )
@@ -226,9 +227,9 @@ class PenInputCapture(
             pressure = pressure,
             tiltX = tiltX,
             tiltY = tiltY,
-            // A terminal sample from inside a bar keeps the buttons the PC
-            // already knows, so it can't start a binding at a stale position.
-            buttons = if (inBar) lastSentButtons else decodedButtons,
+            // While clamped in a bar, keep already-held buttons active (and allow
+            // releases) without starting new button bindings out of bounds.
+            buttons = if (inBar) (decodedButtons and lastSentButtons) else decodedButtons,
             tool = tool
         )
         if (isHoverExit) {

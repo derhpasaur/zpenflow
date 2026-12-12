@@ -636,7 +636,6 @@ class PenflowClient(
     }
 
     /** Static info about this device, sent in HELLO_ANDROID. */
-    /** Static info about this device, sent in HELLO_ANDROID. */
     data class DeviceCaps(
         val displayWidth: Int,
         val displayHeight: Int,
