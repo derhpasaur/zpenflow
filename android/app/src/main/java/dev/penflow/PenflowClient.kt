@@ -219,6 +219,7 @@ class PenflowClient(
                         penTiltMaxDeg = deviceCaps.penTiltMaxDeg,
                         penButtonsCount = deviceCaps.penButtonsCount,
                         codecCaps = deviceCaps.codecCaps,
+                        topInsetPx = deviceCaps.topInsetPx,
                     )
                 )
 
@@ -635,6 +636,7 @@ class PenflowClient(
     }
 
     /** Static info about this device, sent in HELLO_ANDROID. */
+    /** Static info about this device, sent in HELLO_ANDROID. */
     data class DeviceCaps(
         val displayWidth: Int,
         val displayHeight: Int,
@@ -643,6 +645,7 @@ class PenflowClient(
         val penTiltMaxDeg: Int,
         val penButtonsCount: Int,
         val codecCaps: Int,
+        val topInsetPx: Int = 0,
     )
 
     companion object {

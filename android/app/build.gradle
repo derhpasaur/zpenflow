@@ -15,33 +15,37 @@ android {
         versionName '0.3.1-1'
     }
 
-    // Release signing key, from the environment (the release workflow sets
-    // these from repository secrets). Every published APK must be signed
-    // with the same key, or Android refuses to install it over the
-    // previous version (INSTALL_FAILED_UPDATE_INCOMPATIBLE). Without the
-    // variables, release builds stay unsigned and local builds are as
-    // before.
-    def releaseKeystore = System.getenv('PENFLOW_KEYSTORE_FILE')
+    // Release signing key from env vars (GitHub Actions) or ~/.gradle/gradle.properties (local).
+    // Every published APK must be signed with the same key, or Android refuses in-place updates
+    // (INSTALL_FAILED_UPDATE_INCOMPATIBLE).
+    def ksFile = System.getenv('PENFLOW_KEYSTORE_FILE') ?: project.findProperty('PENFLOW_KEYSTORE_FILE')
+    def ksPassword = System.getenv('PENFLOW_KEYSTORE_PASSWORD') ?: project.findProperty('PENFLOW_KEYSTORE_PASSWORD')
+    def ksAlias = System.getenv('PENFLOW_KEY_ALIAS') ?: project.findProperty('PENFLOW_KEY_ALIAS')
+    def ksKeyPassword = System.getenv('PENFLOW_KEY_PASSWORD') ?: project.findProperty('PENFLOW_KEY_PASSWORD')
+
     signingConfigs {
         release {
-            if (releaseKeystore) {
-                storeFile file(releaseKeystore)
-                storePassword System.getenv('PENFLOW_KEYSTORE_PASSWORD')
-                keyAlias System.getenv('PENFLOW_KEY_ALIAS')
-                keyPassword System.getenv('PENFLOW_KEY_PASSWORD')
+            if (ksFile) {
+                storeFile file(ksFile)
+                storePassword ksPassword
+                keyAlias ksAlias
+                keyPassword ksKeyPassword
             }
         }
     }
 
     buildTypes {
-        release {
-            minifyEnabled false
-            if (releaseKeystore) {
+        debug {
+            if (ksFile) {
                 signingConfig signingConfigs.release
             }
         }
-        // Local test builds: installs next to the user's app (different
-        // application id) instead of replacing it.
+        release {
+            minifyEnabled false
+            if (ksFile) {
+                signingConfig signingConfigs.release
+            }
+        }
         dev {
             initWith debug
             applicationIdSuffix '.dev'

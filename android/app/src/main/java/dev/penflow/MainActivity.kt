@@ -1,18 +1,26 @@
 package dev.penflow
 
 import android.app.Activity
-import android.app.NotificationManager
+import android.app.ActivityManager
 import android.app.AlertDialog
+import android.app.NotificationManager
+import android.app.admin.DevicePolicyManager
+import android.content.DialogInterface
 import android.content.Intent
-import android.provider.Settings
-import android.content.Context
+import android.graphics.Color
+import android.graphics.Point
 import android.graphics.Rect
+import android.media.AudioManager
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
+import android.provider.Settings
 import android.util.Log
 import android.view.Gravity
 import android.view.InputDevice
+import android.view.KeyEvent
 import android.view.MotionEvent
+import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
@@ -21,6 +29,9 @@ import android.view.WindowInsetsController
 import android.view.WindowManager
 import android.widget.FrameLayout
 import android.widget.TextView
+import android.widget.Toast
+import android.window.OnBackInvokedCallback
+import android.window.OnBackInvokedDispatcher
 
 /**
  * Top-level entry. Wires the Surface, the network client, and the pen
@@ -29,17 +40,34 @@ import android.widget.TextView
  */
 class MainActivity : Activity() {
 
+    private lateinit var rootView: View
     private lateinit var surfaceView: SurfaceView
     private lateinit var statusView: TextView
     private lateinit var client: PenflowClient
     private lateinit var penCapture: PenInputCapture
     private lateinit var touchCapture: TouchInputCapture
 
-    @Volatile
-    private var currentSurface: android.view.Surface? = null
+    private val activityManager by lazy(LazyThreadSafetyMode.NONE) {
+        getSystemService(ACTIVITY_SERVICE) as ActivityManager
+    }
+    private val dpm by lazy(LazyThreadSafetyMode.NONE) {
+        getSystemService(DEVICE_POLICY_SERVICE) as DevicePolicyManager
+    }
+    private val notificationManager by lazy(LazyThreadSafetyMode.NONE) {
+        getSystemService(NOTIFICATION_SERVICE) as NotificationManager
+    }
+    private val audioManager by lazy(LazyThreadSafetyMode.NONE) {
+        getSystemService(AUDIO_SERVICE) as AudioManager
+    }
+    private val adminComponent by lazy(LazyThreadSafetyMode.NONE) {
+        PenflowAdminReceiver.componentName(this)
+    }
 
-    /** Rect (root-view pixels) the SurfaceView covers; smaller than the
-     *  root when source aspect ≠ panel. Recomputed on each Connected. */
+    @Volatile
+    private var currentSurface: Surface? = null
+
+    /** Rect (window pixels) the SurfaceView covers; smaller than the
+     *  window when inset below the status bar or source aspect ≠ panel. */
     @Volatile
     private var activeRect: Rect = Rect()
 
@@ -48,21 +76,38 @@ class MainActivity : Activity() {
     @Volatile
     private var screenOff: Boolean = false
 
+    private var statusBarInsetTop = 0
+    private var lastSourceWidth = 0
+    private var lastSourceHeight = 0
+
     private var previousInterruptionFilter: Int? = null
+    private val mutedStreams = mutableListOf<Int>()
+    private var backCallback: OnBackInvokedCallback? = null
+    private var activeDialog: AlertDialog? = null
+    private var volDownPresses = 0
+    private var lastVolDownMs = 0L
+
+    private val reapplyImmersiveRunnable = Runnable {
+        if (!isFinishing && !isDestroyed) applyImmersiveMode()
+    }
+
+    private val consumeVolumeKeysListener =
+        DialogInterface.OnKeyListener { _, keyCode, _ ->
+            keyCode == KeyEvent.KEYCODE_VOLUME_DOWN ||
+                keyCode == KeyEvent.KEYCODE_VOLUME_UP ||
+                keyCode == KeyEvent.KEYCODE_VOLUME_MUTE
+        }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
         setContentView(R.layout.activity_main)
+        rootView = findViewById(android.R.id.content)
+        rootView.setBackgroundColor(Color.BLACK)
         surfaceView = findViewById(R.id.video_surface)
         statusView = findViewById(R.id.status)
 
-        // Keep the display awake whenever Penflow is open.
-        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-
-        // Hide system UI for fullscreen pen-display experience.
-        applyImmersiveMode()
-
+        configureWindow()
         maybePromptForDndAccess()
 
         surfaceView.holder.addCallback(object : SurfaceHolder.Callback {
@@ -82,14 +127,24 @@ class MainActivity : Activity() {
             }
         })
 
-        // Capture pen events anywhere on the root view.
-        val root = findViewById<View>(android.R.id.content)
-        root.isFocusable = true
-        root.isFocusableInTouchMode = true
+        // Exclude left & right edges below the status bar from Android's Back
+        // gesture, and recompute canvas framing if decor dimensions change.
+        window.decorView.addOnLayoutChangeListener { v, l, t, r, b, oldL, oldT, oldR, oldB ->
+            if (r - l != oldR - oldL || b - t != oldB - oldT) {
+                applyGestureExclusions(v)
+                if (lastSourceWidth > 0 && lastSourceHeight > 0) {
+                    applyContainLayout(lastSourceWidth, lastSourceHeight)
+                }
+            }
+        }
+        registerBackBlocker()
+
+        rootView.isFocusable = true
+        rootView.isFocusableInTouchMode = true
         // Deliver pen (and touch) events as they arrive instead of batched to the
         // next vsync: up to a frame less pen latency (Android 11+).
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            root.requestUnbufferedDispatch(InputDevice.SOURCE_CLASS_POINTER)
+            rootView.requestUnbufferedDispatch(InputDevice.SOURCE_CLASS_POINTER)
         }
 
         penCapture = PenInputCapture(
@@ -106,10 +161,6 @@ class MainActivity : Activity() {
             }
         )
 
-        // Both touch and hover events go through dispatchGenericMotionEvent /
-        // dispatchTouchEvent. Subclassing the root view would be cleaner;
-        // for now we override the activity-level hooks below.
-
         val hud = findViewById<HudView>(R.id.hud)
 
         client = PenflowClient(
@@ -119,8 +170,7 @@ class MainActivity : Activity() {
             hud = hud,
             onClientConfig = { cfg ->
                 runOnUiThread {
-                    val vis = if (cfg.hudEnabled) android.view.View.VISIBLE
-                              else android.view.View.GONE
+                    val vis = if (cfg.hudEnabled) View.VISIBLE else View.GONE
                     // The HUD toggle hides BOTH overlays the user sees on the
                     // tablet: the right-side latency panel (HudView) and the
                     // top-left status / resolution readout. They're separate
@@ -132,8 +182,7 @@ class MainActivity : Activity() {
                     // (no video will arrive). Pen + touch input still flow.
                     screenOff = cfg.screenOff
                     surfaceView.visibility =
-                        if (cfg.screenOff) android.view.View.GONE
-                        else android.view.View.VISIBLE
+                        if (cfg.screenOff) View.GONE else View.VISIBLE
                     applyScreenBrightness(cfg.screenOff)
                 }
             },
@@ -149,18 +198,65 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
-        applyImmersiveMode()
         setSuppressNotifications(true)
+        setAudioMuted(true)
+        val owner = isDeviceOwner()
+        if (owner && isAutoLockEnabled() && !isScreenPinned()) {
+            enterKioskLock(true)
+        } else {
+            applyImmersiveMode()
+        }
     }
 
     override fun onPause() {
         setSuppressNotifications(false)
+        setAudioMuted(false)
         super.onPause()
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         if (hasFocus) applyImmersiveMode()
+    }
+
+    @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
+    override fun onBackPressed() {
+        // Intentionally ignored so stray edge swipes cannot exit Penflow.
+        // Use triple-press Volume Down to open the exit menu.
+    }
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
+        when (keyCode) {
+            KeyEvent.KEYCODE_VOLUME_DOWN -> {
+                if (event.repeatCount == 0) {
+                    val now = SystemClock.uptimeMillis()
+                    volDownPresses = if (now - lastVolDownMs <= EXIT_TAP_WINDOW_MS) {
+                        volDownPresses + 1
+                    } else {
+                        1
+                    }
+                    lastVolDownMs = now
+
+                    if (volDownPresses >= 3) {
+                        volDownPresses = 0
+                        showExitMenu()
+                    }
+                }
+                return true
+            }
+            KeyEvent.KEYCODE_VOLUME_UP,
+            KeyEvent.KEYCODE_VOLUME_MUTE -> return true
+        }
+        return super.onKeyDown(keyCode, event)
+    }
+
+    override fun onKeyUp(keyCode: Int, event: KeyEvent): Boolean {
+        return when (keyCode) {
+            KeyEvent.KEYCODE_VOLUME_DOWN,
+            KeyEvent.KEYCODE_VOLUME_UP,
+            KeyEvent.KEYCODE_VOLUME_MUTE -> true
+            else -> super.onKeyUp(keyCode, event)
+        }
     }
 
     override fun onStop() {
@@ -174,6 +270,18 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        window.decorView.removeCallbacks(reapplyImmersiveRunnable)
+        activeDialog?.dismiss()
+        activeDialog = null
+        if (isDeviceOwner()) {
+            runCatching {
+                dpm.setStatusBarDisabled(adminComponent, false)
+            }
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            backCallback?.let { onBackInvokedDispatcher.unregisterOnBackInvokedCallback(it) }
+            backCallback = null
+        }
         client.close()
         super.onDestroy()
     }
@@ -195,9 +303,8 @@ class MainActivity : Activity() {
 
     private fun renderState(st: PenflowClient.State) {
         if (st !is PenflowClient.State.Connected) {
-            // Session over: hand the display back to the system timeout,
-            // and undo the screen-off dimming so the status is readable
-            // (it used to stay black until the next session).
+            // Undo screen-off dimming when disconnected so the status is
+            // readable (it used to stay black until the next session).
             if (screenOff) applyScreenBrightness(false)
         }
         statusView.text = when (st) {
@@ -220,27 +327,253 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun applyImmersiveMode() {
+    /** One-time static window flags, black status bar, and inset listener. */
+    @Suppress("DEPRECATION")
+    private fun configureWindow() {
+        window.addFlags(
+            WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON or
+                WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS
+        )
+        window.clearFlags(
+            WindowManager.LayoutParams.FLAG_TRANSLUCENT_STATUS or
+                WindowManager.LayoutParams.FLAG_TRANSLUCENT_NAVIGATION
+        )
+        window.statusBarColor = Color.BLACK
+        window.navigationBarColor = Color.TRANSPARENT
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            window.isStatusBarContrastEnforced = false
+            window.isNavigationBarContrastEnforced = false
+        }
+        window.attributes = window.attributes.apply {
+            layoutInDisplayCutoutMode =
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             window.setDecorFitsSystemWindows(false)
+        }
+        window.decorView.setOnApplyWindowInsetsListener { v, insets ->
+            val topInset = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                insets.getInsetsIgnoringVisibility(WindowInsets.Type.statusBars()).top
+            } else {
+                insets.stableInsetTop
+            }
+            updateStatusBarInset(topInset)
+            v.onApplyWindowInsets(insets)
+        }
+        window.decorView.requestApplyInsets()
+    }
+
+    private fun updateStatusBarInset(topInset: Int) {
+        if (topInset < 0 || topInset == statusBarInsetTop) return
+        statusBarInsetTop = topInset
+        rootView.setPadding(0, topInset, 0, 0)
+        applyGestureExclusions(window.decorView)
+        if (lastSourceWidth > 0 && lastSourceHeight > 0) {
+            applyContainLayout(lastSourceWidth, lastSourceHeight)
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun applyImmersiveMode() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             window.insetsController?.let { controller ->
-                controller.hide(
-                    WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars()
-                )
                 controller.systemBarsBehavior =
                     WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                // Keep statusBars shown permanently so top-edge swipes never trigger
+                // transient-bar overlays or stuck auto-hide states. In Kiosk Mode,
+                // LOCK_TASK_FEATURE_NONE + setStatusBarDisabled(true) keep it blank
+                // and un-pullable, while rootView padding keeps the canvas below it.
+                controller.show(WindowInsets.Type.statusBars())
+                controller.hide(WindowInsets.Type.navigationBars())
+                controller.setSystemBarsAppearance(
+                    0,
+                    WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS,
+                )
             }
         } else {
-            @Suppress("DEPRECATION")
             window.decorView.systemUiVisibility = (
-                    View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
-                            View.SYSTEM_UI_FLAG_FULLSCREEN or
-                            View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or
-                            View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
-                            View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION or
-                            View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
-                    )
+                View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
+                    View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or
+                    View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
+                    View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION or
+                    View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                )
         }
+    }
+
+    private fun applyGestureExclusions(target: View) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+        if (!target.isAttachedToWindow) return
+        val w = target.width
+        val h = target.height
+        if (w <= 0 || h <= 0) return
+
+        val edgePx = (48f * resources.displayMetrics.density).toInt().coerceAtMost(w / 4)
+        val top = statusBarInsetTop.coerceIn(0, h)
+        target.systemGestureExclusionRects = listOf(
+            Rect(0, top, edgePx, h),
+            Rect(w - edgePx, top, w, h),
+        )
+    }
+
+    private fun registerBackBlocker() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+        val cb = OnBackInvokedCallback {
+            // Swallow predictive back gestures while Penflow is open.
+        }
+        backCallback = cb
+        onBackInvokedDispatcher.registerOnBackInvokedCallback(
+            OnBackInvokedDispatcher.PRIORITY_DEFAULT,
+            cb,
+        )
+    }
+
+    private fun isScreenPinned(): Boolean =
+        activityManager.lockTaskModeState != ActivityManager.LOCK_TASK_MODE_NONE
+
+    private fun isDeviceOwner(): Boolean =
+        dpm.isDeviceOwnerApp(packageName)
+
+    private fun isAutoLockEnabled(): Boolean =
+        getPreferences(MODE_PRIVATE).getBoolean(PREF_AUTO_LOCK, false)
+
+    private fun setAutoLockEnabled(enabled: Boolean) {
+        getPreferences(MODE_PRIVATE)
+            .edit()
+            .putBoolean(PREF_AUTO_LOCK, enabled)
+            .apply()
+    }
+
+    private fun enterKioskLock(owner: Boolean = isDeviceOwner()) {
+        if (owner) {
+            runCatching {
+                if (!dpm.isLockTaskPermitted(packageName)) {
+                    dpm.setLockTaskPackages(adminComponent, arrayOf(packageName))
+                }
+                if (dpm.getLockTaskFeatures(adminComponent) != DevicePolicyManager.LOCK_TASK_FEATURE_NONE) {
+                    dpm.setLockTaskFeatures(adminComponent, DevicePolicyManager.LOCK_TASK_FEATURE_NONE)
+                }
+            }.onFailure {
+                Log.w(TAG, "Unable to configure lock task policies", it)
+            }
+        }
+        runCatching { startLockTask() }
+            .onFailure { Log.w(TAG, "Unable to start lock task mode", it) }
+
+        if (owner) {
+            runCatching {
+                dpm.setStatusBarDisabled(adminComponent, true)
+            }.onFailure {
+                Log.w(TAG, "Unable to disable status bar", it)
+            }
+        }
+        applyImmersiveMode()
+        window.decorView.removeCallbacks(reapplyImmersiveRunnable)
+        window.decorView.postDelayed(reapplyImmersiveRunnable, 300L)
+    }
+
+    private fun exitKioskLock(reapplyUi: Boolean = true) {
+        window.decorView.removeCallbacks(reapplyImmersiveRunnable)
+        if (isScreenPinned()) {
+            runCatching { stopLockTask() }
+                .onFailure { Log.w(TAG, "Unable to stop lock task mode", it) }
+        }
+        if (isDeviceOwner()) {
+            runCatching {
+                dpm.setStatusBarDisabled(adminComponent, false)
+            }.onFailure {
+                Log.w(TAG, "Unable to re-enable status bar", it)
+            }
+        }
+        if (reapplyUi && !isFinishing && !isDestroyed) {
+            applyImmersiveMode()
+            window.decorView.postDelayed(reapplyImmersiveRunnable, 300L)
+        }
+    }
+
+    private fun showExitMenu() {
+        if (activeDialog?.isShowing == true) return
+        val locked = isScreenPinned()
+        val owner = isDeviceOwner()
+
+        val items = mutableListOf<Pair<String, () -> Unit>>()
+
+        val lockLabel = when {
+            owner && locked -> "Unlock Kiosk Mode"
+            owner -> "Enter Kiosk Mode (Lock All Edges)"
+            locked -> "Unpin Screen"
+            else -> "Pin Screen"
+        }
+        items += lockLabel to {
+            if (locked) {
+                exitKioskLock()
+            } else {
+                window.decorView.post { enterKioskLock() }
+            }
+        }
+
+        if (owner) {
+            val autoLock = isAutoLockEnabled()
+            items += "Auto-lock on open: ${if (autoLock) "ON" else "OFF"}" to {
+                val next = !autoLock
+                setAutoLockEnabled(next)
+                if (next && !isScreenPinned()) {
+                    window.decorView.post { enterKioskLock() }
+                }
+            }
+        }
+
+        items += "Exit App" to {
+            exitKioskLock(reapplyUi = false)
+            finish()
+        }
+
+        if (owner) {
+            items += "Remove Device Owner…" to {
+                confirmRemoveDeviceOwner()
+            }
+        }
+
+        val labels = items.map { it.first }.toTypedArray()
+        activeDialog = AlertDialog.Builder(this)
+            .setTitle(if (owner) "Penflow (Device Owner)" else "Penflow")
+            .setItems(labels) { _, which ->
+                items[which].second.invoke()
+            }
+            .setNegativeButton("Cancel", null)
+            .setOnKeyListener(consumeVolumeKeysListener)
+            .setOnDismissListener { d ->
+                if (activeDialog === d) activeDialog = null
+            }
+            .show()
+    }
+
+    private fun confirmRemoveDeviceOwner() {
+        activeDialog = AlertDialog.Builder(this)
+            .setTitle("Remove Device Owner?")
+            .setMessage(
+                "Penflow will give up Device Owner control so it can be uninstalled normally. " +
+                    "Re-enabling it later requires running ADB again with accounts removed."
+            )
+            .setPositiveButton("Remove") { _, _ ->
+                exitKioskLock(reapplyUi = false)
+                runCatching {
+                    dpm.setLockTaskPackages(adminComponent, emptyArray())
+                    @Suppress("DEPRECATION")
+                    dpm.clearDeviceOwnerApp(packageName)
+                    setAutoLockEnabled(false)
+                    Toast.makeText(this, "Device Owner removed", Toast.LENGTH_LONG).show()
+                }.onFailure {
+                    Log.w(TAG, "Unable to clear Device Owner", it)
+                    Toast.makeText(this, "Failed to remove Device Owner", Toast.LENGTH_LONG).show()
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .setOnKeyListener(consumeVolumeKeysListener)
+            .setOnDismissListener { d ->
+                if (activeDialog === d) activeDialog = null
+            }
+            .show()
     }
 
     /**
@@ -249,36 +582,61 @@ class MainActivity : Activity() {
      * Settings). Leaves DND untouched if the user already enabled it manually.
      */
     private fun setSuppressNotifications(suppress: Boolean) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return
-        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        if (!nm.isNotificationPolicyAccessGranted) return
+        if (!notificationManager.isNotificationPolicyAccessGranted) return
 
         if (suppress) {
-            val current = nm.currentInterruptionFilter
+            val current = notificationManager.currentInterruptionFilter
             if (current == NotificationManager.INTERRUPTION_FILTER_ALL) {
                 previousInterruptionFilter = current
                 // Blocks all notification banners/chimes while still allowing alarms.
                 // Change to INTERRUPTION_FILTER_NONE to silence alarms too.
-                nm.setInterruptionFilter(NotificationManager.INTERRUPTION_FILTER_ALARMS)
+                notificationManager.setInterruptionFilter(NotificationManager.INTERRUPTION_FILTER_ALARMS)
             }
         } else {
             previousInterruptionFilter?.let { saved ->
-                nm.setInterruptionFilter(saved)
+                notificationManager.setInterruptionFilter(saved)
                 previousInterruptionFilter = null
             }
         }
     }
 
-    private fun maybePromptForDndAccess() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return
-        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        if (nm.isNotificationPolicyAccessGranted) return
+    /**
+     * Mutes media and system audio while Penflow is in the foreground (without
+     * showing the volume UI) and restores the previous state on pause.
+     * Notifications and ringtones are handled separately by DND.
+     */
+    private fun setAudioMuted(mute: Boolean) {
+        if (mute) {
+            for (stream in AUDIO_STREAMS_TO_MUTE) {
+                if (stream !in mutedStreams && !audioManager.isStreamMute(stream)) {
+                    runCatching {
+                        audioManager.adjustStreamVolume(stream, AudioManager.ADJUST_MUTE, 0)
+                        mutedStreams.add(stream)
+                    }.onFailure {
+                        Log.w(TAG, "Unable to mute audio stream $stream", it)
+                    }
+                }
+            }
+        } else {
+            for (stream in mutedStreams) {
+                runCatching {
+                    audioManager.adjustStreamVolume(stream, AudioManager.ADJUST_UNMUTE, 0)
+                }.onFailure {
+                    Log.w(TAG, "Unable to unmute audio stream $stream", it)
+                }
+            }
+            mutedStreams.clear()
+        }
+    }
 
-        val prefs = getPreferences(Context.MODE_PRIVATE)
+    private fun maybePromptForDndAccess() {
+        if (notificationManager.isNotificationPolicyAccessGranted) return
+
+        val prefs = getPreferences(MODE_PRIVATE)
         if (prefs.getBoolean(PREF_DND_PROMPTED, false)) return
         prefs.edit().putBoolean(PREF_DND_PROMPTED, true).apply()
 
-        AlertDialog.Builder(this)
+        activeDialog = AlertDialog.Builder(this)
             .setTitle("Hide notifications while drawing?")
             .setMessage(
                 "Grant Penflow Do Not Disturb access so notification popups stay hidden while the app is open."
@@ -291,6 +649,10 @@ class MainActivity : Activity() {
                 }
             }
             .setNegativeButton("Not now", null)
+            .setOnKeyListener(consumeVolumeKeysListener)
+            .setOnDismissListener { d ->
+                if (activeDialog === d) activeDialog = null
+            }
             .show()
     }
 
@@ -309,24 +671,31 @@ class MainActivity : Activity() {
         }
     }
 
-    /** Contain-fit the SurfaceView to source dimensions. Posted to root
-     *  so layout has finished — `Connected` can fire before `onLayout`. */
+    /** Contain-fit the SurfaceView inside the usable area below the status bar.
+     *  Posted to root so layout has finished — `Connected` can fire before `onLayout`. */
     private fun applyContainLayout(sourceWidth: Int, sourceHeight: Int) {
         if (sourceWidth <= 0 || sourceHeight <= 0) return
-        val root = findViewById<View>(android.R.id.content)
-        root.post {
-            val pw = root.width
-            val ph = root.height
-            if (pw <= 0 || ph <= 0) return@post
+        lastSourceWidth = sourceWidth
+        lastSourceHeight = sourceHeight
+        rootView.post {
+            val padLeft = rootView.paddingLeft
+            val padTop = rootView.paddingTop
+            val padRight = rootView.paddingRight
+            val padBottom = rootView.paddingBottom
+            val usableW = rootView.width - padLeft - padRight
+            val usableH = rootView.height - padTop - padBottom
+            if (usableW <= 0 || usableH <= 0) return@post
 
-            // contain: smaller scale fits both axes; other axis = bars.
-            val scale = minOf(pw.toFloat() / sourceWidth, ph.toFloat() / sourceHeight)
+            // contain: smaller scale fits both axes inside the non-status-bar area.
+            val scale = minOf(usableW.toFloat() / sourceWidth, usableH.toFloat() / sourceHeight)
             val rectW = (sourceWidth * scale).toInt().coerceAtLeast(1)
             val rectH = (sourceHeight * scale).toInt().coerceAtLeast(1)
-            val left = (pw - rectW) / 2
-            val top = (ph - rectH) / 2
+            val left = rootView.left + padLeft + (usableW - rectW) / 2
+            val top = rootView.top + padTop + (usableH - rectH) / 2
 
-            activeRect = Rect(left, top, left + rectW, top + rectH)
+            val newRect = Rect(left, top, left + rectW, top + rectH)
+            if (newRect == activeRect) return@post
+            activeRect = newRect
 
             val lp = surfaceView.layoutParams as? FrameLayout.LayoutParams
                 ?: FrameLayout.LayoutParams(rectW, rectH)
@@ -335,7 +704,7 @@ class MainActivity : Activity() {
             lp.gravity = Gravity.CENTER
             surfaceView.layoutParams = lp
 
-            Log.i(TAG, "contain layout: panel=${pw}x${ph} source=${sourceWidth}x${sourceHeight} active=$activeRect")
+            Log.i(TAG, "contain layout: usable=${usableW}x${usableH} topInset=$padTop source=${sourceWidth}x${sourceHeight} active=$activeRect")
         }
     }
 
@@ -345,10 +714,25 @@ class MainActivity : Activity() {
      * the Wacom Pro Pen 3 if no device is enumerated yet.
      */
     private fun detectDeviceCaps(): PenflowClient.DeviceCaps {
-        val display = windowManager.defaultDisplay
-        val size = android.graphics.Point()
-        @Suppress("DEPRECATION")
-        display.getRealSize(size)
+        val displayWidth: Int
+        val displayHeight: Int
+        val topInsetPx: Int
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val bounds = windowManager.maximumWindowMetrics.bounds
+            displayWidth = bounds.width()
+            displayHeight = bounds.height()
+            topInsetPx = windowManager.currentWindowMetrics.windowInsets
+                .getInsetsIgnoringVisibility(WindowInsets.Type.statusBars())
+                .top
+        } else {
+            val size = Point()
+            @Suppress("DEPRECATION")
+            windowManager.defaultDisplay.getRealSize(size)
+            displayWidth = size.x
+            displayHeight = size.y
+            val resId = resources.getIdentifier("status_bar_height", "dimen", "android")
+            topInsetPx = if (resId > 0) resources.getDimensionPixelSize(resId) else 0
+        }
 
         // Defaults match Wacom Pro Pen 3 specs. Android InputDevice
         // normalizes pressure to 0..1, so reading getMotionRange().max
@@ -361,9 +745,9 @@ class MainActivity : Activity() {
         val buttons = 3
 
         // Read real tilt range from any present stylus InputDevice.
-        for (id in android.view.InputDevice.getDeviceIds()) {
-            val dev = android.view.InputDevice.getDevice(id) ?: continue
-            if (dev.sources and android.view.InputDevice.SOURCE_STYLUS == 0) continue
+        for (id in InputDevice.getDeviceIds()) {
+            val dev = InputDevice.getDevice(id) ?: continue
+            if (dev.sources and InputDevice.SOURCE_STYLUS == 0) continue
             dev.getMotionRange(MotionEvent.AXIS_TILT)?.let {
                 // AXIS_TILT in Android is reported in radians.
                 tiltMin = Math.toDegrees(it.min.toDouble()).toInt()
@@ -373,8 +757,8 @@ class MainActivity : Activity() {
         }
 
         return PenflowClient.DeviceCaps(
-            displayWidth = size.x,
-            displayHeight = size.y,
+            displayWidth = displayWidth,
+            displayHeight = displayHeight,
             penMaxPressure = pressureMax,
             penTiltMinDeg = tiltMin,
             penTiltMaxDeg = tiltMax,
@@ -386,7 +770,13 @@ class MainActivity : Activity() {
     companion object {
         private const val TAG = "MainActivity"
         private const val PREF_DND_PROMPTED = "dnd_access_prompted"
+        private const val PREF_AUTO_LOCK = "auto_lock_on_open"
+        private const val EXIT_TAP_WINDOW_MS = 800L
         /** How long the session survives the screen being off. */
         private const val SLEEP_GRACE_MS = 5 * 60_000L
+        private val AUDIO_STREAMS_TO_MUTE = intArrayOf(
+            AudioManager.STREAM_MUSIC,
+            AudioManager.STREAM_SYSTEM,
+        )
     }
 }

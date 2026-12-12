@@ -77,6 +77,7 @@ object Protocol {
     }
 
     /** Encodes the HELLO_ANDROID payload reporting device capabilities. */
+    /** Encodes the HELLO_ANDROID payload reporting device capabilities. */
     fun encodeHelloAndroid(
         protocolVersion: Int,
         displayWidth: Int,
@@ -86,8 +87,9 @@ object Protocol {
         penTiltMaxDeg: Int,
         penButtonsCount: Int,
         codecCaps: Int,
+        topInsetPx: Int = 0,
     ): ByteArray {
-        val buf = ByteBuffer.allocate(13).order(ByteOrder.BIG_ENDIAN)
+        val buf = ByteBuffer.allocate(15).order(ByteOrder.BIG_ENDIAN)
         buf.put(protocolVersion.toByte())
         buf.putShort(displayWidth.toShort())
         buf.putShort(displayHeight.toShort())
@@ -96,6 +98,7 @@ object Protocol {
         buf.putShort(penTiltMaxDeg.toShort())
         buf.put(penButtonsCount.toByte())
         buf.put(codecCaps.toByte())
+        buf.putShort(topInsetPx.coerceIn(0, 0xFFFF).toShort())
         return buf.array()
     }
 
