@@ -1,6 +1,11 @@
 package dev.penflow
 
 import android.app.Activity
+import android.app.NotificationManager
+import android.app.AlertDialog
+import android.content.Intent
+import android.provider.Settings
+import android.content.Context
 import android.graphics.Rect
 import android.os.Build
 import android.os.Bundle
@@ -11,6 +16,8 @@ import android.view.MotionEvent
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
+import android.view.WindowInsets
+import android.view.WindowInsetsController
 import android.view.WindowManager
 import android.widget.FrameLayout
 import android.widget.TextView
@@ -41,6 +48,8 @@ class MainActivity : Activity() {
     @Volatile
     private var screenOff: Boolean = false
 
+    private var previousInterruptionFilter: Int? = null
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
@@ -48,15 +57,13 @@ class MainActivity : Activity() {
         surfaceView = findViewById(R.id.video_surface)
         statusView = findViewById(R.id.status)
 
+        // Keep the display awake whenever Penflow is open.
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+
         // Hide system UI for fullscreen pen-display experience.
-        window.decorView.systemUiVisibility = (
-            View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
-            View.SYSTEM_UI_FLAG_FULLSCREEN or
-            View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or
-            View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
-            View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION or
-            View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
-        )
+        applyImmersiveMode()
+
+        maybePromptForDndAccess()
 
         surfaceView.holder.addCallback(object : SurfaceHolder.Callback {
             override fun surfaceCreated(holder: SurfaceHolder) {
@@ -128,7 +135,6 @@ class MainActivity : Activity() {
                         if (cfg.screenOff) android.view.View.GONE
                         else android.view.View.VISIBLE
                     applyScreenBrightness(cfg.screenOff)
-                    applyKeepScreenOn(cfg.screenOff)
                 }
             },
         )
@@ -139,6 +145,22 @@ class MainActivity : Activity() {
         // Back within the grace period: the session never ended.
         client.cancelPendingDisconnect()
         if (!client.isRunning) client.connect(detectDeviceCaps())
+    }
+
+    override fun onResume() {
+        super.onResume()
+        applyImmersiveMode()
+        setSuppressNotifications(true)
+    }
+
+    override fun onPause() {
+        setSuppressNotifications(false)
+        super.onPause()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) applyImmersiveMode()
     }
 
     override fun onStop() {
@@ -176,7 +198,6 @@ class MainActivity : Activity() {
             // Session over: hand the display back to the system timeout,
             // and undo the screen-off dimming so the status is readable
             // (it used to stay black until the next session).
-            applyKeepScreenOn(false)
             if (screenOff) applyScreenBrightness(false)
         }
         statusView.text = when (st) {
@@ -199,22 +220,78 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun applyImmersiveMode() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            window.setDecorFitsSystemWindows(false)
+            window.insetsController?.let { controller ->
+                controller.hide(
+                    WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars()
+                )
+                controller.systemBarsBehavior =
+                    WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            }
+        } else {
+            @Suppress("DEPRECATION")
+            window.decorView.systemUiVisibility = (
+                    View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
+                            View.SYSTEM_UI_FLAG_FULLSCREEN or
+                            View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or
+                            View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
+                            View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION or
+                            View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                    )
+        }
+    }
+
     /**
-     * Keep the display on during an input-only (screen_off) session.
-     *
-     * Android stops the activity when the display times out, and onStop
-     * ends the session. In input-only mode the panel is already dimmed to
-     * the minimum, so a pause in drawing longer than the timeout used to
-     * drop the connection until the user pressed the power button. Mirror
-     * and extend sessions keep following the system timeout, as decided in
-     * 93ea1d2.
+     * Suppresses floating heads-up notification popups while Penflow is in
+     * the foreground (requires one-time Do Not Disturb access in Android
+     * Settings). Leaves DND untouched if the user already enabled it manually.
      */
-    private fun applyKeepScreenOn(on: Boolean) {
-        val flag = WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
-        val isOn = (window.attributes.flags and flag) != 0
-        if (on == isOn) return
-        if (on) window.addFlags(flag) else window.clearFlags(flag)
-        Log.i(TAG, "keep screen on = $on")
+    private fun setSuppressNotifications(suppress: Boolean) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        if (!nm.isNotificationPolicyAccessGranted) return
+
+        if (suppress) {
+            val current = nm.currentInterruptionFilter
+            if (current == NotificationManager.INTERRUPTION_FILTER_ALL) {
+                previousInterruptionFilter = current
+                // Blocks all notification banners/chimes while still allowing alarms.
+                // Change to INTERRUPTION_FILTER_NONE to silence alarms too.
+                nm.setInterruptionFilter(NotificationManager.INTERRUPTION_FILTER_ALARMS)
+            }
+        } else {
+            previousInterruptionFilter?.let { saved ->
+                nm.setInterruptionFilter(saved)
+                previousInterruptionFilter = null
+            }
+        }
+    }
+
+    private fun maybePromptForDndAccess() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        if (nm.isNotificationPolicyAccessGranted) return
+
+        val prefs = getPreferences(Context.MODE_PRIVATE)
+        if (prefs.getBoolean(PREF_DND_PROMPTED, false)) return
+        prefs.edit().putBoolean(PREF_DND_PROMPTED, true).apply()
+
+        AlertDialog.Builder(this)
+            .setTitle("Hide notifications while drawing?")
+            .setMessage(
+                "Grant Penflow Do Not Disturb access so notification popups stay hidden while the app is open."
+            )
+            .setPositiveButton("Open Settings") { _, _ ->
+                runCatching {
+                    startActivity(Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS))
+                }.onFailure {
+                    Log.w(TAG, "Unable to open notification policy settings", it)
+                }
+            }
+            .setNegativeButton("Not now", null)
+            .show()
     }
 
     /** Per-window brightness override; no WRITE_SETTINGS needed. */
@@ -308,6 +385,7 @@ class MainActivity : Activity() {
 
     companion object {
         private const val TAG = "MainActivity"
+        private const val PREF_DND_PROMPTED = "dnd_access_prompted"
         /** How long the session survives the screen being off. */
         private const val SLEEP_GRACE_MS = 5 * 60_000L
     }
