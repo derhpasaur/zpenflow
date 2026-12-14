@@ -26,6 +26,7 @@ let settings = {
         button_1: { kind: "shortcut", keys: ["Shift"], mode: "hold" },
         button_2: { kind: "shortcut", keys: ["E"], mode: "tap" },
     },
+    macros: [],
     pressure_curve: {
         x1: 0.25,
         y1: 0.25,

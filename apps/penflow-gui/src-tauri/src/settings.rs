@@ -33,6 +33,9 @@ pub struct Settings {
     /// button 2, slot 2 = tertiary). Mirrors `Binding` in design.md §6.6.
     #[serde(default)]
     pub bindings: PenBindings,
+    /// User-created named macros referenced by `Binding::Macro`.
+    #[serde(default)]
+    pub macros: Vec<MacroDefinition>,
     /// Pen pressure response curve and input/output deadzones. Applied live
     /// to active sessions as well as persisted across restarts.
     #[serde(default)]
@@ -91,6 +94,7 @@ impl Default for Settings {
             fps: default_fps(),
             codec: default_codec(),
             bindings: PenBindings::default(),
+            macros: Vec::new(),
             pressure_curve: PressureCurveSettings::default(),
             tilt_sensitivity: default_tilt_sensitivity(),
             autostart: false,
@@ -321,6 +325,17 @@ pub fn validate(s: &Settings) -> Result<(), String> {
     if !s.tilt_sensitivity.is_finite() || !(0.0..=2.5).contains(&s.tilt_sensitivity) {
         return Err("tilt_sensitivity must be between 0.0 and 2.5".into());
     }
+    let mut seen_ids = std::collections::HashSet::with_capacity(s.macros.len());
+    for m in &s.macros {
+        let id = m.id.trim();
+        if id.is_empty() {
+            return Err("macro id must not be empty".into());
+        }
+        if !seen_ids.insert(id) {
+            return Err(format!("duplicate macro id '{id}'"));
+        }
+        validate_macro_steps(&format!("macros.{id}"), &m.steps)?;
+    }
     s.bindings.validate()
 }
 
@@ -394,13 +409,53 @@ pub enum TriggerMode {
     Hold,
 }
 
+/// A named, reusable macro sequence managed on the Macros pane and
+/// referenced by ID from `Binding::Macro`.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MacroDefinition {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub steps: Vec<MacroStepSetting>,
+}
+
+fn validate_macro_steps(label: &str, steps: &[MacroStepSetting]) -> Result<(), String> {
+    let max_steps = penflow_core::inject::binding::MAX_MACRO_STEPS;
+    let max_delay = penflow_core::inject::binding::MAX_MACRO_DELAY_MS;
+    if steps.len() > max_steps {
+        return Err(format!("{label} exceeds {max_steps} steps"));
+    }
+    for step in steps {
+        if let MacroStepSetting::DelayMs { ms } = step {
+            if *ms > max_delay {
+                return Err(format!("{label} delay {ms} ms exceeds {max_delay} ms"));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// One atomic step inside a persisted `Binding::Macro`.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum MacroStepSetting {
-    KeyTap { keys: Vec<String> },
-    KeyDown { key: String },
-    KeyUp { key: String },
+    KeyTap {
+        #[serde(default)]
+        keys: Vec<String>,
+    },
+    KeyDown {
+        #[serde(default)]
+        keys: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
+    },
+    KeyUp {
+        #[serde(default)]
+        keys: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
+    },
     MouseTap { button: MouseButton },
     MouseDown { button: MouseButton },
     MouseUp { button: MouseButton },
@@ -429,7 +484,14 @@ pub enum Binding {
         mode: TriggerMode,
     },
     /// Finite action sequence executed to completion on button press.
-    Macro { steps: Vec<MacroStepSetting> },
+    /// References a saved macro in `Settings::macros` by `macro_id`, or
+    /// carries inline `steps` for backward compatibility.
+    Macro {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        macro_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        steps: Vec<MacroStepSetting>,
+    },
     /// Hold the pen's eraser state for the lifetime of the press.
     EraserToggle,
     /// Assert the native Windows Ink barrel switch while pressed.
@@ -438,23 +500,8 @@ pub enum Binding {
 
 impl Binding {
     fn validate(&self, slot: &str) -> Result<(), String> {
-        if let Binding::Macro { steps } = self {
-            let max_steps = penflow_core::inject::binding::MAX_MACRO_STEPS;
-            let max_delay = penflow_core::inject::binding::MAX_MACRO_DELAY_MS;
-            if steps.len() > max_steps {
-                return Err(format!(
-                    "bindings.{slot} macro exceeds {max_steps} steps"
-                ));
-            }
-            for step in steps {
-                if let MacroStepSetting::DelayMs { ms } = step {
-                    if *ms > max_delay {
-                        return Err(format!(
-                            "bindings.{slot} macro delay {ms} ms exceeds {max_delay} ms"
-                        ));
-                    }
-                }
-            }
+        if let Binding::Macro { steps, .. } = self {
+            validate_macro_steps(&format!("bindings.{slot} macro"), steps)?;
         }
         Ok(())
     }
@@ -485,6 +532,8 @@ enum RawBinding {
     },
     Macro {
         #[serde(default)]
+        macro_id: Option<String>,
+        #[serde(default)]
         steps: Vec<MacroStepSetting>,
     },
     EraserToggle,
@@ -514,7 +563,7 @@ impl<'de> Deserialize<'de> for Binding {
             RawBinding::None => Binding::None,
             RawBinding::Shortcut { keys, mode } => Binding::Shortcut { keys, mode },
             RawBinding::Mouse { button, mode } => Binding::Mouse { button, mode },
-            RawBinding::Macro { steps } => Binding::Macro { steps },
+            RawBinding::Macro { macro_id, steps } => Binding::Macro { macro_id, steps },
             RawBinding::EraserToggle => Binding::EraserToggle,
             RawBinding::Barrel => Binding::Barrel,
             RawBinding::KeyTap { key } => Binding::Shortcut {
@@ -996,7 +1045,9 @@ mod tests {
             button: MouseButton::X1,
             mode: TriggerMode::Tap,
         };
-        s.bindings.button_1 = Binding::Macro {
+        s.macros = vec![MacroDefinition {
+            id: "macro_undo".into(),
+            name: "Undo".into(),
             steps: vec![
                 MacroStepSetting::KeyTap {
                     keys: vec!["Ctrl".into(), "Z".into()],
@@ -1006,12 +1057,17 @@ mod tests {
                     button: MouseButton::X2,
                 },
             ],
+        }];
+        s.bindings.button_1 = Binding::Macro {
+            macro_id: Some("macro_undo".into()),
+            steps: Vec::new(),
         };
         validate(&s).expect("custom bindings and tilt should validate");
         let json = serde_json::to_vec(&s).unwrap();
         let p2 = parse_lenient(&json);
         assert!(p2.clean, "reset fields: {:?}", p2.reset);
         assert_eq!(p2.settings.bindings, s.bindings);
+        assert_eq!(p2.settings.macros, s.macros);
         assert!((p2.settings.tilt_sensitivity - 1.65).abs() < 1e-6);
     }
 

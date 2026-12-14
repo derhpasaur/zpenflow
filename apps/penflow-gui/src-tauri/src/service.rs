@@ -550,9 +550,9 @@ fn build_session_config(
 /// wants `VIRTUAL_KEY` constants.
 pub(crate) fn build_pen_profile(s: &settings::Settings) -> PenButtonProfile {
     PenButtonProfile {
-        barrel_1: convert_binding(&s.bindings.button_0),
-        barrel_2: convert_binding(&s.bindings.button_1),
-        tertiary: convert_binding(&s.bindings.button_2),
+        barrel_1: convert_binding(&s.bindings.button_0, &s.macros),
+        barrel_2: convert_binding(&s.bindings.button_1, &s.macros),
+        tertiary: convert_binding(&s.bindings.button_2, &s.macros),
         tip_threshold: 0.0,
         tilt_sensitivity: s.tilt_sensitivity.clamp(0.0, 2.5),
     }
@@ -588,36 +588,57 @@ fn resolve_key_tokens(keys: &[String]) -> Vec<windows::Win32::UI::Input::Keyboar
     out
 }
 
-fn convert_macro_step(step: &MacroStepSetting) -> Option<CoreMacroStep> {
+fn resolve_step_keys(
+    keys: &[String],
+    legacy_key: Option<&str>,
+) -> Vec<windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY> {
+    if !keys.is_empty() {
+        resolve_key_tokens(keys)
+    } else if let Some(k) = legacy_key {
+        key_combo(k)
+            .filter(|v| !v.is_empty())
+            .or_else(|| key_from_name(k).map(|vk| vec![vk]))
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    }
+}
+
+fn convert_macro_step(step: &MacroStepSetting) -> Vec<CoreMacroStep> {
     match step {
         MacroStepSetting::KeyTap { keys } => {
             let vks = resolve_key_tokens(keys);
-            (!vks.is_empty()).then_some(CoreMacroStep::KeyTap(vks))
+            if vks.is_empty() {
+                Vec::new()
+            } else {
+                vec![CoreMacroStep::KeyTap(vks)]
+            }
         }
-        MacroStepSetting::KeyDown { key } => {
-            let vk = key_from_name(key)?;
-            Some(CoreMacroStep::KeyDown(vk))
-        }
-        MacroStepSetting::KeyUp { key } => {
-            let vk = key_from_name(key)?;
-            Some(CoreMacroStep::KeyUp(vk))
-        }
+        MacroStepSetting::KeyDown { keys, key } => resolve_step_keys(keys, key.as_deref())
+            .into_iter()
+            .map(CoreMacroStep::KeyDown)
+            .collect(),
+        MacroStepSetting::KeyUp { keys, key } => resolve_step_keys(keys, key.as_deref())
+            .into_iter()
+            .rev()
+            .map(CoreMacroStep::KeyUp)
+            .collect(),
         MacroStepSetting::MouseTap { button } => {
-            Some(CoreMacroStep::MouseTap(convert_mouse_button(*button)))
+            vec![CoreMacroStep::MouseTap(convert_mouse_button(*button))]
         }
         MacroStepSetting::MouseDown { button } => {
-            Some(CoreMacroStep::MouseDown(convert_mouse_button(*button)))
+            vec![CoreMacroStep::MouseDown(convert_mouse_button(*button))]
         }
         MacroStepSetting::MouseUp { button } => {
-            Some(CoreMacroStep::MouseUp(convert_mouse_button(*button)))
+            vec![CoreMacroStep::MouseUp(convert_mouse_button(*button))]
         }
         MacroStepSetting::DelayMs { ms } => {
-            Some(CoreMacroStep::DelayMs((*ms).min(MAX_MACRO_DELAY_MS)))
+            vec![CoreMacroStep::DelayMs((*ms).min(MAX_MACRO_DELAY_MS))]
         }
     }
 }
 
-fn convert_binding(b: &settings::Binding) -> CoreBinding {
+fn convert_binding(b: &settings::Binding, macros: &[settings::MacroDefinition]) -> CoreBinding {
     match b {
         settings::Binding::None => CoreBinding::None,
         settings::Binding::EraserToggle => CoreBinding::EraserToggle,
@@ -637,11 +658,17 @@ fn convert_binding(b: &settings::Binding) -> CoreBinding {
                 }
             }
         }
-        settings::Binding::Macro { steps } => {
-            let out: Vec<CoreMacroStep> = steps
+        settings::Binding::Macro { macro_id, steps } => {
+            let resolved_steps: &[MacroStepSetting] = macro_id
+                .as_deref()
+                .and_then(|id| macros.iter().find(|m| m.id == id))
+                .map(|m| m.steps.as_slice())
+                .unwrap_or(steps.as_slice());
+            let out: Vec<CoreMacroStep> = resolved_steps
                 .iter()
                 .take(MAX_MACRO_STEPS)
-                .filter_map(convert_macro_step)
+                .flat_map(convert_macro_step)
+                .take(MAX_MACRO_STEPS)
                 .collect();
             if out.is_empty() {
                 CoreBinding::None
@@ -805,7 +832,7 @@ mod tests {
             keys: vec!["Ctrl".into()],
             mode: SettingsTriggerMode::Hold,
         };
-        match convert_binding(&b) {
+        match convert_binding(&b, &[]) {
             CoreBinding::Shortcut { keys, mode } => {
                 assert_eq!(keys.as_slice(), &[VK_CONTROL]);
                 assert_eq!(mode, CoreTriggerMode::Hold);
@@ -817,7 +844,7 @@ mod tests {
             keys: vec!["Ctrl".into(), "Shift".into()],
             mode: SettingsTriggerMode::Hold,
         };
-        match convert_binding(&b2) {
+        match convert_binding(&b2, &[]) {
             CoreBinding::Shortcut { keys, mode } => {
                 assert_eq!(keys.as_slice(), &[VK_CONTROL, VK_SHIFT]);
                 assert_eq!(mode, CoreTriggerMode::Hold);
@@ -832,7 +859,7 @@ mod tests {
             keys: vec!["Ctrl".into(), "S".into()],
             mode: SettingsTriggerMode::Tap,
         };
-        match convert_binding(&b) {
+        match convert_binding(&b, &[]) {
             CoreBinding::Shortcut { keys, mode } => {
                 assert_eq!(keys.len(), 2);
                 assert_eq!(keys[0], VK_CONTROL);
@@ -848,7 +875,7 @@ mod tests {
             button: SettingsMouseButton::X1,
             mode: SettingsTriggerMode::Tap,
         };
-        match convert_binding(&b) {
+        match convert_binding(&b, &[]) {
             CoreBinding::Mouse {
                 button: MouseButtonKind::X1,
                 mode: CoreTriggerMode::Tap,
@@ -861,7 +888,9 @@ mod tests {
     fn convert_macro_and_profile_tilt_sensitivity() {
         let mut s = settings::Settings::default();
         s.tilt_sensitivity = 1.8;
-        s.bindings.button_0 = settings::Binding::Macro {
+        s.macros = vec![settings::MacroDefinition {
+            id: "m1".into(),
+            name: "Quick Erase".into(),
             steps: vec![
                 MacroStepSetting::KeyTap {
                     keys: vec!["Ctrl".into(), "E".into()],
@@ -871,6 +900,10 @@ mod tests {
                     button: SettingsMouseButton::X2,
                 },
             ],
+        }];
+        s.bindings.button_0 = settings::Binding::Macro {
+            macro_id: Some("m1".into()),
+            steps: Vec::new(),
         };
         let prof = build_pen_profile(&s);
         assert!((prof.tilt_sensitivity - 1.8).abs() < 1e-6);
@@ -888,8 +921,45 @@ mod tests {
     #[test]
     fn convert_barrel_passes_native_barrel() {
         assert!(matches!(
-            convert_binding(&settings::Binding::Barrel),
+            convert_binding(&settings::Binding::Barrel, &[]),
             CoreBinding::Barrel
         ));
+    }
+
+    #[test]
+    fn convert_macro_shortcut_down_and_up_expand_chords() {
+        let mut s = settings::Settings::default();
+        s.macros = vec![settings::MacroDefinition {
+            id: "m_chord".into(),
+            name: "Hold chord".into(),
+            steps: vec![
+                MacroStepSetting::KeyDown {
+                    keys: vec!["Ctrl".into(), "Shift".into()],
+                    key: None,
+                },
+                MacroStepSetting::KeyUp {
+                    keys: vec!["Ctrl".into(), "Shift".into()],
+                    key: None,
+                },
+            ],
+        }];
+        s.bindings.button_0 = settings::Binding::Macro {
+            macro_id: Some("m_chord".into()),
+            steps: Vec::new(),
+        };
+        match build_pen_profile(&s).barrel_1 {
+            CoreBinding::Macro(steps) => {
+                assert_eq!(
+                    steps,
+                    vec![
+                        CoreMacroStep::KeyDown(VK_CONTROL),
+                        CoreMacroStep::KeyDown(VK_SHIFT),
+                        CoreMacroStep::KeyUp(VK_SHIFT),
+                        CoreMacroStep::KeyUp(VK_CONTROL),
+                    ]
+                );
+            }
+            other => panic!("expected Macro, got {other:?}"),
+        }
     }
 }

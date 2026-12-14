@@ -5,7 +5,7 @@
 //! the **default profile**, and the GUI's bindings replace it per session.
 
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    VIRTUAL_KEY, VK_ADD, VK_BACK, VK_CAPITAL, VK_CONTROL, VK_DECIMAL, VK_DELETE, VK_DIVIDE,
+    VIRTUAL_KEY, VK_ADD, VK_APPS, VK_BACK, VK_CAPITAL, VK_CONTROL, VK_DECIMAL, VK_DELETE, VK_DIVIDE,
     VK_DOWN, VK_E, VK_END, VK_ESCAPE, VK_HOME, VK_INSERT, VK_LCONTROL, VK_LEFT, VK_LMENU,
     VK_LSHIFT, VK_LWIN, VK_MENU, VK_MULTIPLY, VK_NEXT, VK_NUMLOCK, VK_NUMPAD0, VK_OEM_1,
     VK_OEM_2, VK_OEM_3, VK_OEM_4, VK_OEM_5, VK_OEM_6, VK_OEM_7, VK_OEM_COMMA, VK_OEM_MINUS,
@@ -232,7 +232,7 @@ pub fn key_from_name(name: &str) -> Option<VIRTUAL_KEY> {
         "SHIFT" => Some(VK_SHIFT),
         "LALT" | "LEFTALT" | "ALTLEFT" | "LMENU" => Some(VK_LMENU),
         "RALT" | "RIGHTALT" | "ALTRIGHT" | "RMENU" | "ALTGR" => Some(VK_RMENU),
-        "ALT" | "MENU" | "OPTION" => Some(VK_MENU),
+        "ALT" | "OPTION" => Some(VK_MENU),
         "LWIN" | "LEFTWIN" | "WIN" | "META" | "CMD" | "COMMAND" | "SUPER" | "METALEFT"
         | "OSLEFT" => Some(VK_LWIN),
         "RWIN" | "RIGHTWIN" | "METARIGHT" | "OSRIGHT" => Some(VK_RWIN),
@@ -248,6 +248,7 @@ pub fn key_from_name(name: &str) -> Option<VIRTUAL_KEY> {
         "END" => Some(VK_END),
         "PAGEUP" | "PGUP" | "PRIOR" => Some(VK_PRIOR),
         "PAGEDOWN" | "PGDN" | "NEXT" => Some(VK_NEXT),
+        "CONTEXTMENU" | "APPS" | "MENU" => Some(VK_APPS),
         // Lock & system keys.
         "CAPSLOCK" | "CAPS" | "CAPITAL" => Some(VK_CAPITAL),
         "PRINTSCREEN" | "PRTSC" | "SNAPSHOT" => Some(VK_SNAPSHOT),
@@ -347,5 +348,8 @@ mod tests {
         assert_eq!(key_from_name("NumpadAdd"), Some(VK_ADD));
         assert_eq!(key_from_name("CapsLock"), Some(VK_CAPITAL));
         assert_eq!(key_from_name("PrintScreen"), Some(VK_SNAPSHOT));
+        assert_eq!(key_from_name("Menu"), Some(VK_APPS));
+        assert_eq!(key_from_name("ContextMenu"), Some(VK_APPS));
+        assert_eq!(key_from_name("Apps"), Some(VK_APPS));
     }
 }
