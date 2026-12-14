@@ -22,9 +22,9 @@ let settings = {
     fps: 60,
     codec: "hevc",
     bindings: {
-        button_0: { kind: "key_hold", key: "Ctrl" },
-        button_1: { kind: "key_hold", key: "Shift" },
-        button_2: { kind: "key_tap", key: "E" },
+        button_0: { kind: "shortcut", keys: ["Ctrl"], mode: "hold" },
+        button_1: { kind: "shortcut", keys: ["Shift"], mode: "hold" },
+        button_2: { kind: "shortcut", keys: ["E"], mode: "tap" },
     },
     pressure_curve: {
         x1: 0.25,
@@ -36,6 +36,7 @@ let settings = {
         output_min: 0.0,
         output_max: 1.0,
     },
+    tilt_sensitivity: 1.0,
     autostart: true,
     run_as_admin: false,
     hud_enabled: true,
@@ -56,6 +57,7 @@ const handlers = {
     get_settings: () => settings,
     save_settings: ({ new: next }) => { settings = next; },
     preview_pressure_curve: ({ curve }) => { settings = { ...settings, pressure_curve: curve }; },
+    preview_tilt_sensitivity: ({ tiltSensitivity, tilt_sensitivity }) => { const v = tiltSensitivity ?? tilt_sensitivity; settings = { ...settings, tilt_sensitivity: v }; },
     get_status: () => status,
     start_service: () => { status = STATES.listening; emit("service-state", status); },
     stop_service: () => { status = STATES.stopped; emit("service-state", status); },

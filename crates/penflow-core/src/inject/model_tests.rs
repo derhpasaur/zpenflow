@@ -12,7 +12,7 @@ use windows::Win32::UI::Input::Pointer::{
 
 use super::*;
 use crate::error::EngineError;
-use crate::inject::binding::{Binding, MouseButtonKind, PenButtonProfile};
+use crate::inject::binding::{Binding, MacroStep, MouseButtonKind, PenButtonProfile, TriggerMode};
 use crate::inject::win_ink::InputInjector;
 use crate::inject::{PenSample, TouchPoint, TouchState};
 
@@ -58,6 +58,7 @@ fn profile(b1: Binding, b2: Binding, b3: Binding) -> PenButtonProfile {
         barrel_2: b2,
         tertiary: b3,
         tip_threshold: 0.0,
+        tilt_sensitivity: 1.0,
     }
 }
 
@@ -158,7 +159,7 @@ fn key_hold_presses_on_rising_edge_and_releases_in_reverse() {
     let mut m = model_with(
         PenBackendKind::VMulti,
         profile(
-            Binding::KeyHold(vec![VK_CONTROL, VK_SHIFT]),
+            Binding::Shortcut { keys: vec![VK_CONTROL, VK_SHIFT], mode: TriggerMode::Hold },
             Binding::None,
             Binding::None,
         ),
@@ -182,7 +183,7 @@ fn key_hold_presses_on_rising_edge_and_releases_in_reverse() {
 fn key_tap_fires_once_per_press() {
     let mut m = model_with(
         PenBackendKind::VMulti,
-        profile(Binding::None, Binding::None, Binding::KeyTap(VK_E)),
+        profile(Binding::None, Binding::None, Binding::Shortcut { keys: vec![VK_E], mode: TriggerMode::Tap }),
     );
     let a = run(
         &mut m,
@@ -196,7 +197,7 @@ fn mouse_button_binding_moves_cursor_to_pen_then_clicks() {
     let mut m = model_with(
         PenBackendKind::VMulti,
         profile(
-            Binding::MouseButton(MouseButtonKind::Middle),
+            Binding::Mouse { button: MouseButtonKind::Middle, mode: TriggerMode::Hold },
             Binding::None,
             Binding::None,
         ),
@@ -340,8 +341,8 @@ fn touch_batches_are_capped_at_the_device_size() {
 #[test]
 fn issue49_session_end_releases_held_bindings() {
     for binding in [
-        Binding::KeyHold(vec![VK_CONTROL]),
-        Binding::MouseButton(MouseButtonKind::Middle),
+        Binding::Shortcut { keys: vec![VK_CONTROL], mode: TriggerMode::Hold },
+        Binding::Mouse { button: MouseButtonKind::Middle, mode: TriggerMode::Hold },
     ] {
         let rec = RecordingSink::new();
         let mut inj = InputInjector::with_sink(PenBackendKind::VMulti, Box::new(rec.clone()));
@@ -366,8 +367,8 @@ fn issue49_leaving_proximity_releases_held_bindings() {
     let mut m = model_with_real_leave(
         PenBackendKind::VMulti,
         profile(
-            Binding::MouseButton(MouseButtonKind::Middle),
-            Binding::KeyHold(vec![VK_SPACE]),
+            Binding::Mouse { button: MouseButtonKind::Middle, mode: TriggerMode::Hold },
+            Binding::Shortcut { keys: vec![VK_SPACE], mode: TriggerMode::Hold },
             Binding::None,
         ),
     );
@@ -412,7 +413,7 @@ fn sink_failure_does_not_desync_button_state() {
         }),
     );
     inj.set_pen_profile(profile(
-        Binding::MouseButton(MouseButtonKind::Right),
+        Binding::Mouse { button: MouseButtonKind::Right, mode: TriggerMode::Hold },
         Binding::None,
         Binding::None,
     ));
@@ -464,7 +465,7 @@ fn release_all_lifts_pen_and_touch() {
     let mut m = model_with(
         PenBackendKind::SyntheticPointer,
         profile(
-            Binding::KeyHold(vec![VK_CONTROL]),
+            Binding::Shortcut { keys: vec![VK_CONTROL], mode: TriggerMode::Hold },
             Binding::None,
             Binding::None,
         ),
@@ -496,7 +497,7 @@ fn release_all_lifts_pen_and_touch() {
 fn old_client_leave_before_down_does_not_refire_bindings() {
     let mut m = model_with(
         PenBackendKind::VMulti,
-        profile(Binding::None, Binding::None, Binding::KeyTap(VK_E)),
+        profile(Binding::None, Binding::None, Binding::Shortcut { keys: vec![VK_E], mode: TriggerMode::Tap }),
     );
     let a = run(
         &mut m,
@@ -957,4 +958,82 @@ fn input_injector_set_pressure_curve_updates_mid_stroke() {
     assert!(after[0].in_range && after[0].tip_down);
     assert_eq!(after[0].pressure, (soft.eval(0.5) * 16383.0).round() as u16);
     assert!(after[0].pressure > before[0].pressure);
+}
+
+#[test]
+fn tilt_sensitivity_scales_and_clamps_tilt_on_both_backends() {
+    let mut p = PenButtonProfile::default();
+    p.tilt_sensitivity = 2.0;
+
+    let mut s = hover(100, 100, 0);
+    s.tilt_x_deg = 30;
+    s.tilt_y_deg = -60;
+
+    // VMulti backend: 30 * 2.0 = 60, -60 * 2.0 = -120 -> clamped to -90
+    let mut vm = model_with(PenBackendKind::VMulti, p.clone());
+    let vr = vmulti_reports(&vm.pen(&s));
+    assert_eq!(vr.len(), 1);
+    assert_eq!(vr[0].tilt_x_deg, 60);
+    assert_eq!(vr[0].tilt_y_deg, -90);
+
+    // SyntheticPointer backend
+    let mut sp = model_with(PenBackendKind::SyntheticPointer, p);
+    let sf = pen_frames(&sp.pen(&s));
+    assert_eq!(sf.len(), 1);
+    assert_eq!(sf[0].tilt_x, 60);
+    assert_eq!(sf[0].tilt_y, -90);
+}
+
+#[test]
+fn mouse_tap_and_xbuttons_dispatch_cleanly() {
+    let p = profile(
+        Binding::Mouse {
+            button: MouseButtonKind::X1,
+            mode: TriggerMode::Tap,
+        },
+        Binding::Mouse {
+            button: MouseButtonKind::X2,
+            mode: TriggerMode::Hold,
+        },
+        Binding::Macro(vec![
+            MacroStep::KeyTap(vec![VK_CONTROL, VK_E]),
+            MacroStep::DelayMs(25),
+        ]),
+    );
+    let mut m = model_with(PenBackendKind::VMulti, p);
+
+    // Press barrel 1 (X1 tap): moves mouse, presses & releases X1 immediately
+    let a1 = m.pen(&hover(40, 50, 1));
+    assert_eq!(
+        input_actions(&a1),
+        vec![
+            OsAction::MouseMove { x: 40, y: 50 },
+            mbtn(MouseButtonKind::X1, true),
+            mbtn(MouseButtonKind::X1, false),
+        ]
+    );
+    // Releasing barrel 1 does not emit a duplicate mouse up
+    assert!(input_actions(&m.pen(&hover(40, 50, 0))).is_empty());
+
+    // Press barrel 2 (X2 hold): presses X2 down, releases on button up
+    let a2 = m.pen(&hover(60, 70, 2));
+    assert_eq!(
+        input_actions(&a2),
+        vec![
+            OsAction::MouseMove { x: 60, y: 70 },
+            mbtn(MouseButtonKind::X2, true),
+        ]
+    );
+    let a3 = m.pen(&hover(65, 75, 0));
+    assert_eq!(
+        input_actions(&a3),
+        vec![
+            OsAction::MouseMove { x: 65, y: 75 },
+            mbtn(MouseButtonKind::X2, false),
+        ]
+    );
+
+    // Press tertiary (Macro): emits RunMacro once on press
+    let a4 = m.pen(&hover(65, 75, 4));
+    assert!(a4.iter().any(|a| matches!(a, OsAction::RunMacro(steps) if steps.len() == 2)));
 }

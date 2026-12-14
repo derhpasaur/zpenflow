@@ -34,6 +34,7 @@ pub fn describe(a: &penflow_core::inject::model::OsAction) -> String {
         OsAction::MouseButton { kind, down } => {
             format!("mouse {kind:?} {}", if *down { "down" } else { "up" })
         }
+        OsAction::RunMacro(steps) => format!("macro ({} steps)", steps.len()),
         OsAction::SyntheticPen(f) => format!(
             "pen ({},{}) p={} flags={:#07x}{}",
             f.x,

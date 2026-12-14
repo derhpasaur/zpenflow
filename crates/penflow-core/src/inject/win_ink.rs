@@ -38,11 +38,16 @@ use windows::Win32::UI::Controls::{
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
+use std::sync::{mpsc, OnceLock};
+use std::thread;
+use std::time::Duration;
+
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYBD_EVENT_FLAGS,
     KEYEVENTF_KEYUP, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
     MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
-    MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT, MOUSE_EVENT_FLAGS, VIRTUAL_KEY,
+    MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT,
+    MOUSE_EVENT_FLAGS, VIRTUAL_KEY,
 };
 use windows::Win32::UI::Input::Pointer::{
     InjectSyntheticPointerInput, POINTER_FLAGS, POINTER_INFO, POINTER_PEN_INFO, POINTER_TOUCH_INFO,
@@ -55,7 +60,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::error::{EngineError, EngineResult};
 
-use super::binding::{MouseButtonKind, PenButtonProfile};
+use super::binding::{MacroStep, MouseButtonKind, PenButtonProfile, MAX_MACRO_DELAY_MS, MAX_MACRO_STEPS};
 use super::model::{
     InputModel, InputSink, OsAction, PenBackendKind, SyntheticPenFrame, TouchFrame,
 };
@@ -328,6 +333,10 @@ impl InputSink for Win32Sink {
             OsAction::Key { vk, down } => send_key(*vk, *down),
             OsAction::MouseMove { x, y } => send_mouse_move_to(*x, *y),
             OsAction::MouseButton { kind, down } => send_mouse_button(*kind, *down),
+            OsAction::RunMacro(steps) => {
+                let _ = host_macro_sender().send(steps.clone());
+                Ok(())
+            }
             OsAction::SyntheticPen(frame) => inject_pen_frame(self.pen_device()?, frame),
             OsAction::SyntheticTouch(frames) => inject_touch_frames(self.touch_device, frames),
             OsAction::VMultiPen(report) => self.write_vmulti(report),
@@ -519,13 +528,17 @@ fn send_key(vk: VIRTUAL_KEY, down: bool) -> EngineResult<()> {
 /// Ink during in-stroke pen contact — it's still useful for off-stroke
 /// barrel-button → right-click style mappings (Wacom Cintiq convention).
 fn send_mouse_button(kind: MouseButtonKind, down: bool) -> EngineResult<()> {
-    let flags: MOUSE_EVENT_FLAGS = match (kind, down) {
-        (MouseButtonKind::Left, true) => MOUSEEVENTF_LEFTDOWN,
-        (MouseButtonKind::Left, false) => MOUSEEVENTF_LEFTUP,
-        (MouseButtonKind::Right, true) => MOUSEEVENTF_RIGHTDOWN,
-        (MouseButtonKind::Right, false) => MOUSEEVENTF_RIGHTUP,
-        (MouseButtonKind::Middle, true) => MOUSEEVENTF_MIDDLEDOWN,
-        (MouseButtonKind::Middle, false) => MOUSEEVENTF_MIDDLEUP,
+    let (flags, mouse_data): (MOUSE_EVENT_FLAGS, u32) = match (kind, down) {
+        (MouseButtonKind::Left, true) => (MOUSEEVENTF_LEFTDOWN, 0),
+        (MouseButtonKind::Left, false) => (MOUSEEVENTF_LEFTUP, 0),
+        (MouseButtonKind::Right, true) => (MOUSEEVENTF_RIGHTDOWN, 0),
+        (MouseButtonKind::Right, false) => (MOUSEEVENTF_RIGHTUP, 0),
+        (MouseButtonKind::Middle, true) => (MOUSEEVENTF_MIDDLEDOWN, 0),
+        (MouseButtonKind::Middle, false) => (MOUSEEVENTF_MIDDLEUP, 0),
+        (MouseButtonKind::X1, true) => (MOUSEEVENTF_XDOWN, 1),
+        (MouseButtonKind::X1, false) => (MOUSEEVENTF_XUP, 1),
+        (MouseButtonKind::X2, true) => (MOUSEEVENTF_XDOWN, 2),
+        (MouseButtonKind::X2, false) => (MOUSEEVENTF_XUP, 2),
     };
     let input = INPUT {
         r#type: INPUT_MOUSE,
@@ -533,7 +546,7 @@ fn send_mouse_button(kind: MouseButtonKind, down: bool) -> EngineResult<()> {
             mi: MOUSEINPUT {
                 dx: 0,
                 dy: 0,
-                mouseData: 0,
+                mouseData: mouse_data,
                 dwFlags: flags,
                 time: 0,
                 dwExtraInfo: 0,
@@ -546,6 +559,83 @@ fn send_mouse_button(kind: MouseButtonKind, down: bool) -> EngineResult<()> {
         return Err(EngineError::Win32(windows::core::Error::from_thread()));
     }
     Ok(())
+}
+
+/// Detached host-owned worker thread executing [`OsAction::RunMacro`] to
+/// completion so queued macros outlive proximity leave, profile swaps, and
+/// session teardown without blocking the 120 Hz pen hot path.
+fn host_macro_sender() -> &'static mpsc::Sender<Vec<MacroStep>> {
+    static TX: OnceLock<mpsc::Sender<Vec<MacroStep>>> = OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<Vec<MacroStep>>();
+        thread::Builder::new()
+            .name("penflow-macro-runner".into())
+            .spawn(move || {
+                while let Ok(steps) = rx.recv() {
+                    run_macro_to_completion(&steps);
+                }
+            })
+            .expect("spawn penflow macro worker");
+        tx
+    })
+}
+
+fn run_macro_to_completion(steps: &[MacroStep]) {
+    let mut open_keys: Vec<VIRTUAL_KEY> = Vec::new();
+    let mut open_buttons: Vec<MouseButtonKind> = Vec::new();
+
+    for step in steps.iter().take(MAX_MACRO_STEPS) {
+        match step {
+            MacroStep::KeyTap(keys) => {
+                for vk in keys {
+                    let _ = send_key(*vk, true);
+                }
+                for vk in keys.iter().rev() {
+                    let _ = send_key(*vk, false);
+                }
+            }
+            MacroStep::KeyDown(vk) => {
+                if send_key(*vk, true).is_ok() {
+                    open_keys.push(*vk);
+                }
+            }
+            MacroStep::KeyUp(vk) => {
+                let _ = send_key(*vk, false);
+                if let Some(pos) = open_keys.iter().rposition(|k| k == vk) {
+                    open_keys.remove(pos);
+                }
+            }
+            MacroStep::MouseTap(kind) => {
+                let _ = send_mouse_button(*kind, true);
+                let _ = send_mouse_button(*kind, false);
+            }
+            MacroStep::MouseDown(kind) => {
+                if send_mouse_button(*kind, true).is_ok() {
+                    open_buttons.push(*kind);
+                }
+            }
+            MacroStep::MouseUp(kind) => {
+                let _ = send_mouse_button(*kind, false);
+                if let Some(pos) = open_buttons.iter().rposition(|b| b == kind) {
+                    open_buttons.remove(pos);
+                }
+            }
+            MacroStep::DelayMs(ms) => {
+                let clamped = (*ms).min(MAX_MACRO_DELAY_MS);
+                if clamped > 0 {
+                    thread::sleep(Duration::from_millis(u64::from(clamped)));
+                }
+            }
+        }
+    }
+
+    // Auto-release any unbalanced down steps in reverse order on completion.
+    for kind in open_buttons.into_iter().rev() {
+        let _ = send_mouse_button(kind, false);
+    }
+    for vk in open_keys.into_iter().rev() {
+        let _ = send_key(vk, false);
+    }
 }
 
 /// Move the legacy mouse cursor to a pen-tip pixel before/while a synthetic

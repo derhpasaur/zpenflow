@@ -4,7 +4,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use penflow_core::inject::binding::{Binding, MouseButtonKind, PenButtonProfile};
+use penflow_core::inject::binding::{Binding, MouseButtonKind, PenButtonProfile, TriggerMode};
 use penflow_core::inject::model::{InputSink, OsAction, PenBackendKind, RecordingSink};
 use penflow_protocol::{MSG_CLIENT_CONFIG, MSG_HELLO_PC};
 use penflow_sim::headless::{self, fake_monitor, HeadlessOptions, InjectorChoice};
@@ -13,10 +13,14 @@ use penflow_sim::{replay, script, still_held, trace};
 
 fn profile_middle() -> PenButtonProfile {
     PenButtonProfile {
-        barrel_1: Binding::MouseButton(MouseButtonKind::Middle),
+        barrel_1: Binding::Mouse {
+            button: MouseButtonKind::Middle,
+            mode: TriggerMode::Hold,
+        },
         barrel_2: Binding::None,
         tertiary: Binding::None,
         tip_threshold: 0.0,
+        tilt_sensitivity: 1.0,
     }
 }
 
@@ -162,8 +166,12 @@ async fn leave_release_is_gated_on_client_version() {
         let tap_e = PenButtonProfile {
             barrel_1: Binding::None,
             barrel_2: Binding::None,
-            tertiary: Binding::KeyTap(VK_E),
+            tertiary: Binding::Shortcut {
+                keys: vec![VK_E],
+                mode: TriggerMode::Tap,
+            },
             tip_threshold: 0.0,
+            tilt_sensitivity: 1.0,
         };
         let (h, rec) = start(PenBackendKind::VMulti, tap_e, None).await;
         let mut tab = FakeTablet::connect(h.addr, movink_hello_version(version))

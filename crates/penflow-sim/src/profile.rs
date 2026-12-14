@@ -4,17 +4,20 @@
 //! SPEC is one of:
 //!
 //! - `none`
-//! - `tap:KEY[+KEY…]`   (one key = tap, several = chord)
+//! - `tap:KEY[+KEY…]`
 //! - `hold:KEY[+KEY…]`
-//! - `mouse:left|right|middle`
+//! - `mouse:left|right|middle|x1|x2[:tap|hold]` (default `hold`)
 //! - `eraser`
+//! - `barrel`
 //!
 //! KEY: any name the GUI accepts (`ctrl`, `shift`, `alt`, `win`, `space`,
 //! `tab`, `esc`, `enter`, arrows, `f1`..`f24`, a letter or a digit; see
 //! `penflow_core::inject::binding::key_from_name`). Unspecified slots keep
 //! the engine default (hold Ctrl, hold Shift, tap E).
 
-use penflow_core::inject::binding::{key_from_name, Binding, MouseButtonKind, PenButtonProfile};
+use penflow_core::inject::binding::{
+    key_from_name, Binding, MouseButtonKind, PenButtonProfile, TriggerMode,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     VIRTUAL_KEY, VK_CONTROL, VK_ESCAPE, VK_MENU, VK_RETURN, VK_SHIFT, VK_SPACE, VK_TAB,
 };
@@ -49,21 +52,32 @@ pub fn parse_binding(spec: &str) -> Result<Binding, String> {
     Ok(match kind.to_ascii_lowercase().as_str() {
         "none" => Binding::None,
         "eraser" => Binding::EraserToggle,
-        "hold" => Binding::KeyHold(keys()?),
-        "tap" => {
-            let k = keys()?;
-            if k.len() == 1 {
-                Binding::KeyTap(k[0])
-            } else {
-                Binding::KeyChord(k)
-            }
+        "barrel" => Binding::Barrel,
+        "hold" => Binding::Shortcut {
+            keys: keys()?,
+            mode: TriggerMode::Hold,
+        },
+        "tap" => Binding::Shortcut {
+            keys: keys()?,
+            mode: TriggerMode::Tap,
+        },
+        "mouse" => {
+            let (btn_str, mode_str) = arg.split_once(':').unwrap_or((arg, "hold"));
+            let button = match btn_str.trim().to_ascii_lowercase().as_str() {
+                "left" => MouseButtonKind::Left,
+                "right" => MouseButtonKind::Right,
+                "middle" => MouseButtonKind::Middle,
+                "x1" | "back" => MouseButtonKind::X1,
+                "x2" | "forward" => MouseButtonKind::X2,
+                other => return Err(format!("unknown mouse button '{other}'")),
+            };
+            let mode = match mode_str.trim().to_ascii_lowercase().as_str() {
+                "hold" => TriggerMode::Hold,
+                "tap" => TriggerMode::Tap,
+                other => return Err(format!("unknown mouse trigger mode '{other}'")),
+            };
+            Binding::Mouse { button, mode }
         }
-        "mouse" => Binding::MouseButton(match arg.to_ascii_lowercase().as_str() {
-            "left" => MouseButtonKind::Left,
-            "right" => MouseButtonKind::Right,
-            "middle" => MouseButtonKind::Middle,
-            other => return Err(format!("unknown mouse button '{other}'")),
-        }),
         other => return Err(format!("unknown binding kind '{other}'")),
     })
 }
@@ -95,16 +109,41 @@ mod tests {
     #[test]
     fn parses_every_kind() {
         let p = parse_profile(["1=mouse:middle", "2=hold:ctrl+shift", "3=tap:ctrl+z"]).unwrap();
-        assert!(matches!(
+        assert_eq!(
             p.barrel_1,
-            Binding::MouseButton(MouseButtonKind::Middle)
-        ));
-        assert!(matches!(&p.barrel_2, Binding::KeyHold(k) if k == &[VK_CONTROL, VK_SHIFT]));
-        assert!(matches!(&p.tertiary, Binding::KeyChord(k) if k.len() == 2));
-        assert!(matches!(
+            Binding::Mouse {
+                button: MouseButtonKind::Middle,
+                mode: TriggerMode::Hold,
+            }
+        );
+        assert_eq!(
+            p.barrel_2,
+            Binding::Shortcut {
+                keys: vec![VK_CONTROL, VK_SHIFT],
+                mode: TriggerMode::Hold,
+            }
+        );
+        assert_eq!(
+            p.tertiary,
+            Binding::Shortcut {
+                keys: vec![VK_CONTROL, VIRTUAL_KEY(0x5A)],
+                mode: TriggerMode::Tap,
+            }
+        );
+        assert_eq!(
             parse_binding("tap:e").unwrap(),
-            Binding::KeyTap(VIRTUAL_KEY(0x45))
-        ));
+            Binding::Shortcut {
+                keys: vec![VIRTUAL_KEY(0x45)],
+                mode: TriggerMode::Tap,
+            }
+        );
+        assert_eq!(
+            parse_binding("mouse:x1:tap").unwrap(),
+            Binding::Mouse {
+                button: MouseButtonKind::X1,
+                mode: TriggerMode::Tap,
+            }
+        );
         assert!(parse_binding("mouse:x").is_err());
         assert_eq!(key_name(parse_key("space").unwrap()), "Space");
     }

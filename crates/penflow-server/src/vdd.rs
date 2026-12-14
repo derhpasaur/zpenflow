@@ -42,6 +42,7 @@
 //!   heuristic doesn't match.
 
 use penflow_core::win::wide_z;
+use std::collections::HashSet;
 use std::env;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -57,10 +58,16 @@ use windows::Win32::Devices::DeviceAndDriverInstallation::{
     SETUP_DI_REGISTRY_PROPERTY, SPDRP_DEVICEDESC, SPDRP_FRIENDLYNAME, SP_DEVINFO_DATA,
 };
 use windows::Win32::Devices::Display::{
-    SetDisplayConfig, SDC_ALLOW_CHANGES, SDC_APPLY, SDC_TOPOLOGY_EXTEND, SDC_VIRTUAL_MODE_AWARE,
+    DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QueryDisplayConfig, SetDisplayConfig,
+    DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME, DISPLAYCONFIG_DEVICE_INFO_HEADER,
+    DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_TARGET_DEVICE_NAME,
+    QDC_ALL_PATHS, QDC_ONLY_ACTIVE_PATHS, SDC_ALLOW_CHANGES, SDC_APPLY, SDC_SAVE_TO_DATABASE,
+    SDC_TOPOLOGY_EXTEND, SDC_USE_SUPPLIED_DISPLAY_CONFIG, SDC_VIRTUAL_MODE_AWARE,
     SDC_VIRTUAL_REFRESH_RATE_AWARE, SET_DISPLAY_CONFIG_FLAGS,
 };
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, HANDLE, HWND, LUID,
+};
 use windows::Win32::Graphics::Gdi::{
     ChangeDisplaySettingsExW, CDS_UPDATEREGISTRY, DEVMODEW, DISP_CHANGE_SUCCESSFUL,
     DM_DISPLAYFREQUENCY, DM_PELSHEIGHT, DM_PELSWIDTH,
@@ -70,17 +77,23 @@ use windows::Win32::System::Threading::{
     CreateEventW, GetCurrentProcess, GetCurrentProcessId, OpenEventW, OpenProcessToken, SetEvent,
     SYNCHRONIZATION_ACCESS_RIGHTS,
 };
+use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
+use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
+
+use penflow_core::d3d11::create_dxgi_factory;
+use penflow_core::monitors::{self, MonitorInfo};
+
+/// `DISPLAYCONFIG_PATH_ACTIVE` from `wingdi.h` (`0x00000001`).
+const DISPLAYCONFIG_PATH_ACTIVE: u32 = 0x0000_0001;
+/// `DISPLAYCONFIG_PATH_MODE_IDX_INVALID` from `wingdi.h` (`0xffffffff`).
+const DISPLAYCONFIG_PATH_MODE_IDX_INVALID: u32 = u32::MAX;
+
 /// Standard SYNCHRONIZE access right (winnt.h `STANDARD_RIGHTS_REQUIRED`
 /// adjacent), required for OpenEventW so the helper can WaitForSingleObject.
 const SYNCHRONIZE: SYNCHRONIZATION_ACCESS_RIGHTS = SYNCHRONIZATION_ACCESS_RIGHTS(0x0010_0000);
 /// `EVENT_MODIFY_STATE = 0x0002`. Required for `SetEvent` / `ResetEvent`
 /// on a handle obtained via `OpenEventW`.
 const EVENT_MODIFY_STATE: SYNCHRONIZATION_ACCESS_RIGHTS = SYNCHRONIZATION_ACCESS_RIGHTS(0x0002);
-use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
-use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
-
-use penflow_core::d3d11::create_dxgi_factory;
-use penflow_core::monitors::{self, MonitorInfo};
 
 /// Errors from the VDD lifecycle path.
 #[derive(Debug, Error)]
@@ -192,7 +205,7 @@ pub enum VddError {
          Monitors seen during the wait: {monitors_seen:?}\n\
          Device status timeline: {status_timeline:?}\n\
          If the timeline shows the device stayed healthy (no DN_HAS_PROBLEM bit, problem=0)\n\
-         but no virtual monitor appeared, check whether DisplayConfig topology extension\n\
+         but no virtual monitor appeared, check whether DisplayConfig path activation\n\
          succeeded. This VDD publishes a generic DXGI output name such as \\\\.\\DISPLAY27,\n\
          so Penflow detects it as the new attached output that was not present before\n\
          PnP enable. If no new output appears, check recent Application/System events for\n\
@@ -225,6 +238,10 @@ pub struct VddController {
     instance_id: String,
     friendly_name: String,
     enabled: bool,
+    /// Attached non-software DXGI monitor keys (`"<adapter_luid>:<device_name>"`)
+    /// captured right before enabling VDD, used by `disable()` to wait until
+    /// DXGI and CCD finish detaching the virtual output before returning.
+    pre_enable_monitor_keys: Option<Vec<String>>,
     /// In unelevated mode: a long-lived elevated helper that did the
     /// initial `devcon enable` and now waits on a named event OR the
     /// parent's process handle. We signal the event on
@@ -339,6 +356,7 @@ impl VddController {
             instance_id: id.clone(),
             friendly_name: id,
             enabled: false,
+            pre_enable_monitor_keys: None,
             resident: None,
         }
     }
@@ -387,6 +405,7 @@ impl VddController {
             instance_id: c.instance_id,
             friendly_name: c.friendly_name,
             enabled: false,
+            pre_enable_monitor_keys: None,
             resident: None,
         }))
     }
@@ -398,6 +417,9 @@ impl VddController {
     /// later signal it on `Drop`/`disable()` — keeping us at one UAC
     /// prompt total instead of one for enable + one for disable.
     pub fn enable(&mut self) -> Result<(), VddError> {
+        if self.pre_enable_monitor_keys.is_none() {
+            self.pre_enable_monitor_keys = snapshot_attached_monitor_keys().ok();
+        }
         if is_process_elevated() {
             devcon_action("enable", &self.instance_id)?;
             verify_devnode_started(&self.instance_id)?;
@@ -422,11 +444,16 @@ impl VddController {
     /// UAC). Otherwise fall back to a direct devcon call (if elevated)
     /// or a one-shot elevated helper.
     ///
+    /// After the PnP disable completes, waits until DXGI and CCD finish
+    /// detaching the virtual monitor so a quick reconnect or topology
+    /// switch doesn't observe a dying output.
+    ///
     /// If the resident helper is alive but doesn't acknowledge the stop
     /// signal cleanly (timed out, crashed, or exited non-zero), fall
     /// through to the direct/one-shot path so VDD doesn't get stranded
     /// in the enabled state.
     pub fn disable(&mut self) -> Result<(), VddError> {
+        let pre_enable_keys = self.pre_enable_monitor_keys.take();
         let needs_fallback = if let Some(mut helper) = self.resident.take() {
             match helper.shutdown() {
                 ShutdownOutcome::Clean => false,
@@ -453,6 +480,7 @@ impl VddController {
                 run_helper_elevated("disable", &self.instance_id)?;
             }
         }
+        settle_after_disable(pre_enable_keys.as_deref());
         self.enabled = false;
         Ok(())
     }
@@ -467,8 +495,9 @@ impl Drop for VddController {
 }
 
 /// After enabling the VDD, Windows takes a moment to publish the new
-/// monitor through DXGI. Poll the factory until a `looks_virtual`
-/// attached output appears.
+/// monitor through DXGI. Poll the factory until a `looks_virtual` or
+/// newly-attached output appears, activating any newly-available inactive
+/// CCD paths via `QueryDisplayConfig(QDC_ALL_PATHS)`.
 ///
 /// On timeout, report:
 /// - all monitors that DID appear in DXGI during the wait (heuristic
@@ -494,22 +523,47 @@ pub async fn wait_for_virtual_monitor(
     while Instant::now().duration_since(start) < timeout {
         // PnP enable starts the IddCx device and publishes monitor targets.
         // Windows still has to attach the newly-available target to the
-        // desktop topology. DisplaySwitch.exe /extend proved this is the
-        // missing step on the target machine; SetDisplayConfig is the native
-        // equivalent and avoids spawning another helper process.
+        // desktop topology. Query `QDC_ALL_PATHS` to explicitly activate any
+        // inactive `targetAvailable` path without relying solely on Windows'
+        // saved extend database (which often leaves new targets detached).
         if baseline_attached_keys.is_some()
             && last_topology_t
-                .map(|t| t.elapsed() >= Duration::from_secs(1))
+                .map(|t| t.elapsed() >= Duration::from_millis(500))
                 .unwrap_or(true)
         {
             let elapsed_ms = start.elapsed().as_millis();
-            match extend_desktop_to_available_displays() {
-                Ok(flags) => status_timeline.push(format!(
-                    "+{elapsed_ms:>5}ms display topology: requested extend ({flags})"
+            match activate_available_display_paths() {
+                Ok(Some(summary)) => status_timeline.push(format!(
+                    "+{elapsed_ms:>5}ms display topology: activated path ({summary})"
                 )),
-                Err(e) => status_timeline.push(format!(
-                    "+{elapsed_ms:>5}ms display topology: extend failed: {e}"
-                )),
+                Ok(None) => {
+                    // No inactive targetAvailable path in QDC_ALL_PATHS yet; once
+                    // IddCxMonitorArrival has had time to run, also try topology extend
+                    // as a fallback.
+                    if start.elapsed() >= Duration::from_secs(1) {
+                        match extend_desktop_to_available_displays() {
+                            Ok(flags) => status_timeline.push(format!(
+                                "+{elapsed_ms:>5}ms display topology: requested extend ({flags})"
+                            )),
+                            Err(e) => status_timeline.push(format!(
+                                "+{elapsed_ms:>5}ms display topology: extend failed: {e}"
+                            )),
+                        }
+                    }
+                }
+                Err(e) => {
+                    status_timeline.push(format!(
+                        "+{elapsed_ms:>5}ms display topology: QDC_ALL_PATHS activate failed ({e}); trying extend"
+                    ));
+                    match extend_desktop_to_available_displays() {
+                        Ok(flags) => status_timeline.push(format!(
+                            "+{elapsed_ms:>5}ms display topology: requested extend ({flags})"
+                        )),
+                        Err(ext_err) => status_timeline.push(format!(
+                            "+{elapsed_ms:>5}ms display topology: extend failed: {ext_err}"
+                        )),
+                    }
+                }
             }
             last_topology_t = Some(Instant::now());
         }
@@ -592,6 +646,342 @@ pub fn snapshot_attached_monitor_keys() -> Result<Vec<String>, VddError> {
 
 fn monitor_key(m: &MonitorInfo) -> String {
     format!("{}:{}", m.adapter_luid, m.device_name)
+}
+
+/// Flag sets for `SetDisplayConfig` when activating paths returned by
+/// `QueryDisplayConfig(QDC_ALL_PATHS)`. `SDC_USE_SUPPLIED_DISPLAY_CONFIG`
+/// combined with `SDC_ALLOW_CHANGES` is valid on both Windows 10 and 11;
+/// only `SDC_VIRTUAL_REFRESH_RATE_AWARE` is Windows 11-specific.
+const SUPPLIED_CONFIG_FLAG_SETS: [(SET_DISPLAY_CONFIG_FLAGS, &str); 3] = [
+    (
+        SET_DISPLAY_CONFIG_FLAGS(
+            SDC_APPLY.0
+                | SDC_USE_SUPPLIED_DISPLAY_CONFIG.0
+                | SDC_ALLOW_CHANGES.0
+                | SDC_SAVE_TO_DATABASE.0
+                | SDC_VIRTUAL_MODE_AWARE.0
+                | SDC_VIRTUAL_REFRESH_RATE_AWARE.0,
+        ),
+        "APPLY|USE_SUPPLIED_DISPLAY_CONFIG|ALLOW_CHANGES|SAVE_TO_DATABASE|VIRTUAL_MODE_AWARE|VIRTUAL_REFRESH_RATE_AWARE",
+    ),
+    (
+        SET_DISPLAY_CONFIG_FLAGS(
+            SDC_APPLY.0
+                | SDC_USE_SUPPLIED_DISPLAY_CONFIG.0
+                | SDC_ALLOW_CHANGES.0
+                | SDC_SAVE_TO_DATABASE.0
+                | SDC_VIRTUAL_MODE_AWARE.0,
+        ),
+        "APPLY|USE_SUPPLIED_DISPLAY_CONFIG|ALLOW_CHANGES|SAVE_TO_DATABASE|VIRTUAL_MODE_AWARE",
+    ),
+    (
+        SET_DISPLAY_CONFIG_FLAGS(
+            SDC_APPLY.0
+                | SDC_USE_SUPPLIED_DISPLAY_CONFIG.0
+                | SDC_ALLOW_CHANGES.0
+                | SDC_SAVE_TO_DATABASE.0,
+        ),
+        "APPLY|USE_SUPPLIED_DISPLAY_CONFIG|ALLOW_CHANGES|SAVE_TO_DATABASE",
+    ),
+];
+
+/// Index into [`SUPPLIED_CONFIG_FLAG_SETS`] of the first flag set accepted by
+/// this Windows build.
+static SUPPLIED_CONFIG_FLAG_SET: AtomicUsize = AtomicUsize::new(0);
+
+/// Query `QueryDisplayConfig(QDC_ALL_PATHS)` and explicitly activate any
+/// inactive path whose `targetInfo.targetAvailable` is true, pairing each new
+/// target with an unused VidPn source on its adapter so existing active
+/// displays keep their exact desktop layout.
+///
+/// Returns `Ok(Some(description))` if one or more inactive paths were
+/// activated and applied via `SetDisplayConfig`, or `Ok(None)` if no inactive
+/// available target exists in CCD yet.
+fn activate_available_display_paths() -> Result<Option<String>, VddError> {
+    let (all_paths, modes) = query_all_display_paths()?;
+    let target_names: Vec<(String, String)> = all_paths
+        .iter()
+        .map(|p| {
+            if (p.flags & DISPLAYCONFIG_PATH_ACTIVE) == 0 && p.targetInfo.targetAvailable.as_bool()
+            {
+                query_target_names(p)
+            } else {
+                (String::new(), String::new())
+            }
+        })
+        .collect();
+
+    let (chosen_paths, activated_labels) = select_paths_to_activate(&all_paths, &target_names);
+    if activated_labels.is_empty() {
+        return Ok(None);
+    }
+
+    let flags_name = apply_supplied_display_config(&chosen_paths, &modes)?;
+    Ok(Some(format!(
+        "{} via {flags_name}",
+        activated_labels.join(", ")
+    )))
+}
+
+fn query_all_display_paths(
+) -> Result<(Vec<DISPLAYCONFIG_PATH_INFO>, Vec<DISPLAYCONFIG_MODE_INFO>), VddError> {
+    loop {
+        let mut path_count = 0u32;
+        let mut mode_count = 0u32;
+        let sz_err =
+            unsafe { GetDisplayConfigBufferSizes(QDC_ALL_PATHS, &mut path_count, &mut mode_count) };
+        if sz_err != ERROR_SUCCESS {
+            return Err(VddError::DisplayConfig(format!(
+                "GetDisplayConfigBufferSizes(QDC_ALL_PATHS) returned {}: {}",
+                sz_err.0,
+                std::io::Error::from_raw_os_error(sz_err.0 as i32)
+            )));
+        }
+
+        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); path_count as usize];
+        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); mode_count as usize];
+        let q_err = unsafe {
+            QueryDisplayConfig(
+                QDC_ALL_PATHS,
+                &mut path_count,
+                paths.as_mut_ptr(),
+                &mut mode_count,
+                modes.as_mut_ptr(),
+                None,
+            )
+        };
+        if q_err == ERROR_INSUFFICIENT_BUFFER {
+            continue;
+        }
+        if q_err != ERROR_SUCCESS {
+            return Err(VddError::DisplayConfig(format!(
+                "QueryDisplayConfig(QDC_ALL_PATHS) returned {}: {}",
+                q_err.0,
+                std::io::Error::from_raw_os_error(q_err.0 as i32)
+            )));
+        }
+        paths.truncate(path_count as usize);
+        modes.truncate(mode_count as usize);
+        return Ok((paths, modes));
+    }
+}
+
+fn apply_supplied_display_config(
+    paths: &[DISPLAYCONFIG_PATH_INFO],
+    modes: &[DISPLAYCONFIG_MODE_INFO],
+) -> Result<&'static str, VddError> {
+    const ERROR_INVALID_PARAMETER: i32 = 87;
+    let mut i = SUPPLIED_CONFIG_FLAG_SET.load(Ordering::Relaxed);
+    loop {
+        let (flags, name) = SUPPLIED_CONFIG_FLAG_SETS[i];
+        let code = unsafe { SetDisplayConfig(Some(paths), Some(modes), flags) };
+        if code == 0 {
+            SUPPLIED_CONFIG_FLAG_SET.store(i, Ordering::Relaxed);
+            return Ok(name);
+        }
+        if code == ERROR_INVALID_PARAMETER && i + 1 < SUPPLIED_CONFIG_FLAG_SETS.len() {
+            i += 1;
+            continue;
+        }
+        return Err(VddError::DisplayConfig(format!(
+            "SetDisplayConfig({name}) returned {code}: {}",
+            std::io::Error::from_raw_os_error(code)
+        )));
+    }
+}
+
+/// Pure path-selection step for `QDC_ALL_PATHS`: preserves all currently
+/// active paths verbatim, then activates at most one path per unattached
+/// `targetAvailable` target using an unused `(adapterId, sourceInfo.id)`.
+fn select_paths_to_activate(
+    all_paths: &[DISPLAYCONFIG_PATH_INFO],
+    target_names: &[(String, String)],
+) -> (Vec<DISPLAYCONFIG_PATH_INFO>, Vec<String>) {
+    let mut chosen_paths = Vec::new();
+    let mut active_targets: HashSet<(i64, u32)> = HashSet::new();
+    let mut used_sources: HashSet<(i64, u32)> = HashSet::new();
+
+    for p in all_paths {
+        if (p.flags & DISPLAYCONFIG_PATH_ACTIVE) != 0 {
+            chosen_paths.push(*p);
+            active_targets.insert((luid_to_i64(p.targetInfo.adapterId), p.targetInfo.id));
+            used_sources.insert((luid_to_i64(p.sourceInfo.adapterId), p.sourceInfo.id));
+        }
+    }
+
+    let mut candidates: Vec<(usize, DISPLAYCONFIG_PATH_INFO)> = all_paths
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| {
+            if (p.flags & DISPLAYCONFIG_PATH_ACTIVE) != 0 || !p.targetInfo.targetAvailable.as_bool()
+            {
+                return false;
+            }
+            let target_key = (luid_to_i64(p.targetInfo.adapterId), p.targetInfo.id);
+            let source_key = (luid_to_i64(p.sourceInfo.adapterId), p.sourceInfo.id);
+            !active_targets.contains(&target_key) && !used_sources.contains(&source_key)
+        })
+        .map(|(idx, p)| (idx, *p))
+        .collect();
+
+    // Prefer targets whose monitor friendly name / device path looks like a
+    // virtual display driver, then lowest source/target IDs.
+    candidates.sort_by_key(|(idx, p)| {
+        let (friendly, dev_path) = target_names
+            .get(*idx)
+            .map(|(f, d)| (f.as_str(), d.as_str()))
+            .unwrap_or(("", ""));
+        let non_vdd = !looks_like_vdd_target(friendly, dev_path) as u8;
+        (non_vdd, p.sourceInfo.id, p.targetInfo.id)
+    });
+
+    let mut activated_labels = Vec::new();
+    for (idx, mut p) in candidates {
+        let target_key = (luid_to_i64(p.targetInfo.adapterId), p.targetInfo.id);
+        let source_key = (luid_to_i64(p.sourceInfo.adapterId), p.sourceInfo.id);
+        if active_targets.contains(&target_key) || used_sources.contains(&source_key) {
+            continue;
+        }
+        p.flags |= DISPLAYCONFIG_PATH_ACTIVE;
+        p.sourceInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+        p.targetInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+        active_targets.insert(target_key);
+        used_sources.insert(source_key);
+        chosen_paths.push(p);
+
+        let (friendly, dev_path) = target_names
+            .get(idx)
+            .map(|(f, d)| (f.as_str(), d.as_str()))
+            .unwrap_or(("", ""));
+        let label = if !friendly.is_empty() {
+            friendly.to_string()
+        } else if !dev_path.is_empty() {
+            dev_path.to_string()
+        } else {
+            format!("target#{}:{}", target_key.0, target_key.1)
+        };
+        activated_labels.push(label);
+    }
+
+    (chosen_paths, activated_labels)
+}
+
+fn query_target_names(path: &DISPLAYCONFIG_PATH_INFO) -> (String, String) {
+    let mut info = DISPLAYCONFIG_TARGET_DEVICE_NAME {
+        header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+            r#type: DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
+            size: std::mem::size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>() as u32,
+            adapterId: path.targetInfo.adapterId,
+            id: path.targetInfo.id,
+        },
+        ..Default::default()
+    };
+    let rc = unsafe { DisplayConfigGetDeviceInfo(&mut info.header) };
+    if rc != 0 {
+        return (String::new(), String::new());
+    }
+    (
+        wide_slice_to_string(&info.monitorFriendlyDeviceName),
+        wide_slice_to_string(&info.monitorDevicePath),
+    )
+}
+
+fn wide_slice_to_string(buf: &[u16]) -> String {
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    String::from_utf16_lossy(&buf[..len])
+}
+
+fn luid_to_i64(l: LUID) -> i64 {
+    ((l.HighPart as i64) << 32) | (l.LowPart as i64)
+}
+
+fn looks_like_vdd_target(friendly_name: &str, device_path: &str) -> bool {
+    let f = friendly_name.to_ascii_lowercase();
+    let p = device_path.to_ascii_lowercase();
+    matches_vdd_heuristic(&f)
+        || f.contains("vdd")
+        || p.contains("mttvdd")
+        || p.contains("iddsample")
+        || p.contains("vdd")
+}
+
+const DISABLE_SETTLE_TIMEOUT: Duration = Duration::from_secs(4);
+const DISABLE_SETTLE_POLL: Duration = Duration::from_millis(100);
+const DISABLE_POST_DETACH_SETTLE: Duration = Duration::from_millis(200);
+
+/// Wait until DXGI and `QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS)` confirm that
+/// the disabled VDD monitor has detached from the desktop, then sleep briefly
+/// so DWM and WUDFHost finish releasing composition resources before a
+/// subsequent `enable()` or monitor enumeration runs.
+fn settle_after_disable(baseline_keys: Option<&[String]>) {
+    let deadline = Instant::now() + DISABLE_SETTLE_TIMEOUT;
+    loop {
+        let dxgi_settled = match create_dxgi_factory().and_then(|f| monitors::enumerate(&f)) {
+            Ok(mons) => !has_unsettled_virtual_monitor(&mons, baseline_keys),
+            Err(_) => false,
+        };
+        let ccd_settled = !has_active_vdd_display_path();
+
+        if dxgi_settled && ccd_settled {
+            std::thread::sleep(DISABLE_POST_DETACH_SETTLE);
+            return;
+        }
+        if Instant::now() >= deadline {
+            eprintln!(
+                "[vdd] disable settle timed out after {:?} (dxgi_settled={dxgi_settled}, ccd_settled={ccd_settled}); continuing",
+                DISABLE_SETTLE_TIMEOUT
+            );
+            return;
+        }
+        std::thread::sleep(DISABLE_SETTLE_POLL);
+    }
+}
+
+fn has_unsettled_virtual_monitor(
+    mons: &[MonitorInfo],
+    baseline_keys: Option<&[String]>,
+) -> bool {
+    mons.iter().any(|m| {
+        if !m.attached_to_desktop || m.adapter_is_software {
+            return false;
+        }
+        if m.looks_virtual {
+            return true;
+        }
+        baseline_keys
+            .map(|keys| !keys.iter().any(|k| k == &monitor_key(m)))
+            .unwrap_or(false)
+    })
+}
+
+fn has_active_vdd_display_path() -> bool {
+    let mut path_count = 0u32;
+    let mut mode_count = 0u32;
+    if unsafe { GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut path_count, &mut mode_count) }
+        != ERROR_SUCCESS
+    {
+        return false;
+    }
+    let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); path_count as usize];
+    let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); mode_count as usize];
+    if unsafe {
+        QueryDisplayConfig(
+            QDC_ONLY_ACTIVE_PATHS,
+            &mut path_count,
+            paths.as_mut_ptr(),
+            &mut mode_count,
+            modes.as_mut_ptr(),
+            None,
+        )
+    } != ERROR_SUCCESS
+    {
+        return false;
+    }
+    paths.truncate(path_count as usize);
+    paths.iter().any(|p| {
+        let (friendly, dev_path) = query_target_names(p);
+        looks_like_vdd_target(&friendly, &dev_path)
+    })
 }
 
 /// Flag sets for the extend request, tried in order. Windows 10 rejects
@@ -843,7 +1233,7 @@ pub fn helper_main(args: &[String]) -> ExitCode {
         }),
         "disable" => devcon_action("disable", instance_id).and_then(|()| {
             log.append("devcon disable returned OK; verifying disabled state");
-            verify_devnode_disabled(instance_id).inspect(|()| {
+            verify_devnode_disabled(instance_id).inspect(|_| {
                 log.append("verify_devnode_disabled: device is disabled");
             })
         }),
@@ -1648,5 +2038,98 @@ mod tests {
             looks_virtual: false,
         };
         assert_eq!(monitor_key(&m), r"42:\\.\DISPLAY27");
+    }
+
+    #[test]
+    fn select_paths_activates_only_unattached_available_targets_without_cloning() {
+        let adapter = LUID {
+            LowPart: 1,
+            HighPart: 0,
+        };
+        let mut active_physical = DISPLAYCONFIG_PATH_INFO::default();
+        active_physical.flags = DISPLAYCONFIG_PATH_ACTIVE;
+        active_physical.sourceInfo.adapterId = adapter;
+        active_physical.sourceInfo.id = 0;
+        active_physical.targetInfo.adapterId = adapter;
+        active_physical.targetInfo.id = 10;
+        active_physical.targetInfo.targetAvailable = true.into();
+
+        // Source 0 -> Target 20 (skipped because Source 0 is already active)
+        let mut colliding_source = DISPLAYCONFIG_PATH_INFO::default();
+        colliding_source.sourceInfo.adapterId = adapter;
+        colliding_source.sourceInfo.id = 0;
+        colliding_source.targetInfo.adapterId = adapter;
+        colliding_source.targetInfo.id = 20;
+        colliding_source.targetInfo.targetAvailable = true.into();
+
+        // Source 1 -> Target 20 (available VDD target on free source 1)
+        let mut free_vdd = DISPLAYCONFIG_PATH_INFO::default();
+        free_vdd.sourceInfo.adapterId = adapter;
+        free_vdd.sourceInfo.id = 1;
+        free_vdd.targetInfo.adapterId = adapter;
+        free_vdd.targetInfo.id = 20;
+        free_vdd.targetInfo.targetAvailable = true.into();
+
+        // Source 2 -> Target 30 (disconnected targetAvailable=false; stays inactive)
+        let mut unavailable = DISPLAYCONFIG_PATH_INFO::default();
+        unavailable.sourceInfo.adapterId = adapter;
+        unavailable.sourceInfo.id = 2;
+        unavailable.targetInfo.adapterId = adapter;
+        unavailable.targetInfo.id = 30;
+        unavailable.targetInfo.targetAvailable = false.into();
+
+        let all = vec![active_physical, colliding_source, free_vdd, unavailable];
+        let names = vec![
+            ("DELL U2723QE".into(), String::new()),
+            ("VDD by MTT".into(), String::new()),
+            ("VDD by MTT".into(), String::new()),
+            (String::new(), String::new()),
+        ];
+
+        let (chosen, activated) = select_paths_to_activate(&all, &names);
+        assert_eq!(activated, vec!["VDD by MTT"]);
+        assert_eq!(chosen.len(), 2);
+        assert_eq!(chosen[0].sourceInfo.id, 0);
+        assert_eq!(chosen[0].targetInfo.id, 10);
+        assert_eq!(chosen[1].sourceInfo.id, 1);
+        assert_eq!(chosen[1].targetInfo.id, 20);
+        assert_ne!(chosen[1].flags & DISPLAYCONFIG_PATH_ACTIVE, 0);
+        assert_eq!(
+            unsafe { chosen[1].sourceInfo.Anonymous.modeInfoIdx },
+            DISPLAYCONFIG_PATH_MODE_IDX_INVALID
+        );
+        assert_eq!(
+            unsafe { chosen[1].targetInfo.Anonymous.modeInfoIdx },
+            DISPLAYCONFIG_PATH_MODE_IDX_INVALID
+        );
+    }
+
+    #[test]
+    fn disable_settle_detects_lingering_virtual_or_non_baseline_monitor() {
+        let physical = MonitorInfo {
+            adapter_index: 0,
+            adapter_luid: 42,
+            adapter_name: "GPU".into(),
+            adapter_vendor_id: 0,
+            adapter_device_id: 0,
+            adapter_is_software: false,
+            output_index_within_adapter: 0,
+            device_name: r"\\.\DISPLAY1".into(),
+            width: 3840,
+            height: 2160,
+            desktop_coords: (0, 0, 3840, 2160),
+            rotation: 1,
+            attached_to_desktop: true,
+            looks_virtual: false,
+        };
+        let mut vdd = physical.clone();
+        vdd.device_name = r"\\.\DISPLAY27".into();
+
+        let baseline = vec![monitor_key(&physical)];
+        assert!(has_unsettled_virtual_monitor(
+            &[physical.clone(), vdd],
+            Some(&baseline)
+        ));
+        assert!(!has_unsettled_virtual_monitor(&[physical], Some(&baseline)));
     }
 }

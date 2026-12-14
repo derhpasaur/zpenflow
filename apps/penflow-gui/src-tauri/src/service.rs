@@ -19,7 +19,8 @@ use tokio::sync::{broadcast, watch, Mutex};
 use tokio::task::JoinHandle;
 
 use penflow_core::inject::binding::{
-    key_combo, key_from_name, Binding as CoreBinding, MouseButtonKind, PenButtonProfile,
+    key_combo, key_from_name, Binding as CoreBinding, MacroStep as CoreMacroStep, MouseButtonKind,
+    PenButtonProfile, TriggerMode as CoreTriggerMode, MAX_MACRO_DELAY_MS, MAX_MACRO_STEPS,
 };
 use penflow_core::inject::pressure::PressureCurve;
 use penflow_core::Engine;
@@ -31,8 +32,8 @@ use penflow_transport::Transport;
 
 use crate::retry::RetryPolicy;
 use crate::settings::{
-    self, write_installed_vdd_settings, MouseButton as SettingsMouseButton, PenBindings,
-    SharedSettings,
+    self, write_installed_vdd_settings, MacroStepSetting, MouseButton as SettingsMouseButton,
+    SharedSettings, TriggerMode as SettingsTriggerMode,
 };
 
 /// Lifecycle events emitted by the running [`Service`]. Forwarded to
@@ -84,6 +85,9 @@ pub struct Service {
     /// Live pressure-curve channel subscribed to by each session so curve
     /// drags and saves take effect immediately without reconnecting.
     pressure_curve_tx: watch::Sender<PressureCurve>,
+    /// Live pen-profile channel subscribed to by each session so button
+    /// bindings, macros, and tilt sensitivity update immediately.
+    pen_profile_tx: watch::Sender<PenButtonProfile>,
 }
 
 struct Inner {
@@ -99,12 +103,12 @@ struct Inner {
 impl Service {
     pub fn new(settings: SharedSettings) -> Self {
         let (tx, _) = broadcast::channel(16);
-        let initial_curve = settings
-            .read()
-            .expect("settings poisoned")
-            .pressure_curve
-            .to_core();
+        let (initial_curve, initial_profile) = {
+            let s = settings.read().expect("settings poisoned");
+            (s.pressure_curve.to_core(), build_pen_profile(&s))
+        };
         let (pressure_curve_tx, _) = watch::channel(initial_curve);
+        let (pen_profile_tx, _) = watch::channel(initial_profile);
         Self {
             lifecycle: Mutex::new(()),
             inner: Mutex::new(Inner {
@@ -115,12 +119,19 @@ impl Service {
             events: tx,
             settings,
             pressure_curve_tx,
+            pen_profile_tx,
         }
     }
 
     /// Push a new pressure curve to any active session immediately.
     pub fn update_pressure_curve(&self, curve: PressureCurve) {
         let _ = self.pressure_curve_tx.send(curve);
+    }
+
+    /// Push updated pen-button bindings and tilt sensitivity to any active
+    /// session immediately.
+    pub fn update_pen_profile(&self, profile: PenButtonProfile) {
+        let _ = self.pen_profile_tx.send(profile);
     }
 
     /// Subscribe to state-transition events. Each subscriber gets every
@@ -248,7 +259,11 @@ impl Service {
             self.emit(ServiceState::Listening).await;
 
             eprintln!("[service] building session config (VDD detect…)");
-            let cfg = build_session_config(&self.settings, self.pressure_curve_tx.subscribe());
+            let cfg = build_session_config(
+                &self.settings,
+                self.pressure_curve_tx.subscribe(),
+                self.pen_profile_tx.subscribe(),
+            );
             eprintln!(
                 "[service] session config: fallback={}x{}@{} codec={:?} vdd={}",
                 cfg.monitor.width,
@@ -416,6 +431,7 @@ fn pick_capture_monitor(
 fn build_session_config(
     settings: &SharedSettings,
     pressure_curve_watch: watch::Receiver<PressureCurve>,
+    pen_profile_watch: watch::Receiver<PenButtonProfile>,
 ) -> SessionConfig {
     let s = settings.read().expect("settings poisoned").clone();
 
@@ -518,7 +534,8 @@ fn build_session_config(
         screen_off: s.screen_off && matches!(s.topology, settings::TopologyMode::Duplicate),
         // Disable-touch is exposed only in the Duplicate options card.
         disable_touch: s.disable_touch && matches!(s.topology, settings::TopologyMode::Duplicate),
-        pen_profile: build_pen_profile(&s.bindings),
+        pen_profile: build_pen_profile(&s),
+        pen_profile_watch: Some(pen_profile_watch),
         pressure_curve: s.pressure_curve.to_core(),
         pressure_curve_watch: Some(pressure_curve_watch),
         injector_factory: None,
@@ -527,16 +544,76 @@ fn build_session_config(
     }
 }
 
-/// Convert the GUI's user-edited `settings::PenBindings` into the engine's
+/// Convert the GUI's user-edited `settings::Settings` into the engine's
 /// runtime `PenButtonProfile` (issue #6). The settings layer stores key
-/// names as strings (`"Ctrl"`, `"Ctrl+E"`) for editor portability; the
-/// engine wants `VIRTUAL_KEY` constants.
-fn build_pen_profile(b: &PenBindings) -> PenButtonProfile {
+/// names as strings (`"Ctrl"`, `"E"`) for editor portability; the engine
+/// wants `VIRTUAL_KEY` constants.
+pub(crate) fn build_pen_profile(s: &settings::Settings) -> PenButtonProfile {
     PenButtonProfile {
-        barrel_1: convert_binding(&b.button_0),
-        barrel_2: convert_binding(&b.button_1),
-        tertiary: convert_binding(&b.button_2),
+        barrel_1: convert_binding(&s.bindings.button_0),
+        barrel_2: convert_binding(&s.bindings.button_1),
+        tertiary: convert_binding(&s.bindings.button_2),
         tip_threshold: 0.0,
+        tilt_sensitivity: s.tilt_sensitivity.clamp(0.0, 2.5),
+    }
+}
+
+fn convert_trigger_mode(mode: SettingsTriggerMode) -> CoreTriggerMode {
+    match mode {
+        SettingsTriggerMode::Tap => CoreTriggerMode::Tap,
+        SettingsTriggerMode::Hold => CoreTriggerMode::Hold,
+    }
+}
+
+fn convert_mouse_button(button: SettingsMouseButton) -> MouseButtonKind {
+    match button {
+        SettingsMouseButton::Left => MouseButtonKind::Left,
+        SettingsMouseButton::Right => MouseButtonKind::Right,
+        SettingsMouseButton::Middle => MouseButtonKind::Middle,
+        SettingsMouseButton::X1 => MouseButtonKind::X1,
+        SettingsMouseButton::X2 => MouseButtonKind::X2,
+    }
+}
+
+fn resolve_key_tokens(keys: &[String]) -> Vec<windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY> {
+    let mut out = Vec::with_capacity(keys.len());
+    for k in keys {
+        match key_combo(k) {
+            Some(vks) if !vks.is_empty() => out.extend(vks),
+            _ => {
+                eprintln!("[bindings] unrecognised shortcut key token '{k}'; skipping");
+            }
+        }
+    }
+    out
+}
+
+fn convert_macro_step(step: &MacroStepSetting) -> Option<CoreMacroStep> {
+    match step {
+        MacroStepSetting::KeyTap { keys } => {
+            let vks = resolve_key_tokens(keys);
+            (!vks.is_empty()).then_some(CoreMacroStep::KeyTap(vks))
+        }
+        MacroStepSetting::KeyDown { key } => {
+            let vk = key_from_name(key)?;
+            Some(CoreMacroStep::KeyDown(vk))
+        }
+        MacroStepSetting::KeyUp { key } => {
+            let vk = key_from_name(key)?;
+            Some(CoreMacroStep::KeyUp(vk))
+        }
+        MacroStepSetting::MouseTap { button } => {
+            Some(CoreMacroStep::MouseTap(convert_mouse_button(*button)))
+        }
+        MacroStepSetting::MouseDown { button } => {
+            Some(CoreMacroStep::MouseDown(convert_mouse_button(*button)))
+        }
+        MacroStepSetting::MouseUp { button } => {
+            Some(CoreMacroStep::MouseUp(convert_mouse_button(*button)))
+        }
+        MacroStepSetting::DelayMs { ms } => {
+            Some(CoreMacroStep::DelayMs((*ms).min(MAX_MACRO_DELAY_MS)))
+        }
     }
 }
 
@@ -545,40 +622,31 @@ fn convert_binding(b: &settings::Binding) -> CoreBinding {
         settings::Binding::None => CoreBinding::None,
         settings::Binding::EraserToggle => CoreBinding::EraserToggle,
         settings::Binding::Barrel => CoreBinding::Barrel,
-        settings::Binding::MouseButton { button } => CoreBinding::MouseButton(match button {
-            SettingsMouseButton::Left => MouseButtonKind::Left,
-            SettingsMouseButton::Right => MouseButtonKind::Right,
-            SettingsMouseButton::Middle => MouseButtonKind::Middle,
-        }),
-        settings::Binding::KeyTap { key } => match key_combo(key) {
-            Some(keys) if keys.len() == 1 => CoreBinding::KeyTap(keys[0]),
-            Some(keys) if keys.len() > 1 => CoreBinding::KeyChord(keys),
-            _ => {
-                eprintln!("[bindings] unrecognised KeyTap spec '{key}'; mapping to None");
-                CoreBinding::None
-            }
+        settings::Binding::Mouse { button, mode } => CoreBinding::Mouse {
+            button: convert_mouse_button(*button),
+            mode: convert_trigger_mode(*mode),
         },
-        settings::Binding::KeyHold { key } => match key_combo(key) {
-            Some(keys) if !keys.is_empty() => CoreBinding::KeyHold(keys),
-            _ => {
-                eprintln!("[bindings] unrecognised KeyHold spec '{key}'; mapping to None");
-                CoreBinding::None
-            }
-        },
-        settings::Binding::KeyChord { keys } => {
-            let mut out = Vec::with_capacity(keys.len());
-            for k in keys {
-                match key_from_name(k) {
-                    Some(vk) => out.push(vk),
-                    None => {
-                        eprintln!("[bindings] unrecognised KeyChord token '{k}'; skipping");
-                    }
-                }
-            }
+        settings::Binding::Shortcut { keys, mode } => {
+            let out = resolve_key_tokens(keys);
             if out.is_empty() {
                 CoreBinding::None
             } else {
-                CoreBinding::KeyChord(out)
+                CoreBinding::Shortcut {
+                    keys: out,
+                    mode: convert_trigger_mode(*mode),
+                }
+            }
+        }
+        settings::Binding::Macro { steps } => {
+            let out: Vec<CoreMacroStep> = steps
+                .iter()
+                .take(MAX_MACRO_STEPS)
+                .filter_map(convert_macro_step)
+                .collect();
+            if out.is_empty() {
+                CoreBinding::None
+            } else {
+                CoreBinding::Macro(out)
             }
         }
     }
@@ -732,49 +800,88 @@ mod tests {
     }
 
     #[test]
-    fn convert_keyhold_single_key_keeps_keyhold() {
-        let b = settings::Binding::KeyHold { key: "Ctrl".into() };
-        match convert_binding(&b) {
-            CoreBinding::KeyHold(keys) => assert_eq!(keys.as_slice(), &[VK_CONTROL]),
-            other => panic!("expected KeyHold([VK_CONTROL]), got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn convert_keyhold_multi_key_preserves_full_combo() {
-        let b = settings::Binding::KeyHold {
-            key: "Ctrl+Shift".into(),
+    fn convert_shortcut_hold_single_and_multi_key() {
+        let b = settings::Binding::Shortcut {
+            keys: vec!["Ctrl".into()],
+            mode: SettingsTriggerMode::Hold,
         };
         match convert_binding(&b) {
-            CoreBinding::KeyHold(keys) => {
-                assert_eq!(keys.as_slice(), &[VK_CONTROL, VK_SHIFT]);
+            CoreBinding::Shortcut { keys, mode } => {
+                assert_eq!(keys.as_slice(), &[VK_CONTROL]);
+                assert_eq!(mode, CoreTriggerMode::Hold);
             }
-            other => panic!("expected KeyHold([VK_CONTROL, VK_SHIFT]), got {other:?}"),
+            other => panic!("expected Shortcut(Hold, [VK_CONTROL]), got {other:?}"),
+        }
+
+        let b2 = settings::Binding::Shortcut {
+            keys: vec!["Ctrl".into(), "Shift".into()],
+            mode: SettingsTriggerMode::Hold,
+        };
+        match convert_binding(&b2) {
+            CoreBinding::Shortcut { keys, mode } => {
+                assert_eq!(keys.as_slice(), &[VK_CONTROL, VK_SHIFT]);
+                assert_eq!(mode, CoreTriggerMode::Hold);
+            }
+            other => panic!("expected Shortcut(Hold, [VK_CONTROL, VK_SHIFT]), got {other:?}"),
         }
     }
 
     #[test]
-    fn convert_keytap_with_combo_falls_back_to_chord() {
-        let b = settings::Binding::KeyTap {
-            key: "Ctrl+S".into(),
+    fn convert_shortcut_tap_with_combo_preserves_keys_and_mode() {
+        let b = settings::Binding::Shortcut {
+            keys: vec!["Ctrl".into(), "S".into()],
+            mode: SettingsTriggerMode::Tap,
         };
         match convert_binding(&b) {
-            CoreBinding::KeyChord(keys) => {
+            CoreBinding::Shortcut { keys, mode } => {
                 assert_eq!(keys.len(), 2);
                 assert_eq!(keys[0], VK_CONTROL);
+                assert_eq!(mode, CoreTriggerMode::Tap);
             }
-            other => panic!("expected KeyChord, got {other:?}"),
+            other => panic!("expected Shortcut(Tap), got {other:?}"),
         }
     }
 
     #[test]
-    fn convert_mouse_button_passes_kind() {
-        let b = settings::Binding::MouseButton {
-            button: SettingsMouseButton::Right,
+    fn convert_mouse_passes_kind_and_mode() {
+        let b = settings::Binding::Mouse {
+            button: SettingsMouseButton::X1,
+            mode: SettingsTriggerMode::Tap,
         };
         match convert_binding(&b) {
-            CoreBinding::MouseButton(MouseButtonKind::Right) => {}
-            other => panic!("expected MouseButton(Right), got {other:?}"),
+            CoreBinding::Mouse {
+                button: MouseButtonKind::X1,
+                mode: CoreTriggerMode::Tap,
+            } => {}
+            other => panic!("expected Mouse(X1, Tap), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn convert_macro_and_profile_tilt_sensitivity() {
+        let mut s = settings::Settings::default();
+        s.tilt_sensitivity = 1.8;
+        s.bindings.button_0 = settings::Binding::Macro {
+            steps: vec![
+                MacroStepSetting::KeyTap {
+                    keys: vec!["Ctrl".into(), "E".into()],
+                },
+                MacroStepSetting::DelayMs { ms: 20 },
+                MacroStepSetting::MouseTap {
+                    button: SettingsMouseButton::X2,
+                },
+            ],
+        };
+        let prof = build_pen_profile(&s);
+        assert!((prof.tilt_sensitivity - 1.8).abs() < 1e-6);
+        match prof.barrel_1 {
+            CoreBinding::Macro(steps) => {
+                assert_eq!(steps.len(), 3);
+                assert_eq!(steps[0], CoreMacroStep::KeyTap(vec![VK_CONTROL, VK_E]));
+                assert_eq!(steps[1], CoreMacroStep::DelayMs(20));
+                assert_eq!(steps[2], CoreMacroStep::MouseTap(MouseButtonKind::X2));
+            }
+            other => panic!("expected Macro, got {other:?}"),
         }
     }
 

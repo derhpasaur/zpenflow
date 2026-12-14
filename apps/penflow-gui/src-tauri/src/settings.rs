@@ -37,6 +37,10 @@ pub struct Settings {
     /// to active sessions as well as persisted across restarts.
     #[serde(default)]
     pub pressure_curve: PressureCurveSettings,
+    /// Pen tilt sensitivity multiplier (`0.0..=2.5`, default `1.0`). Applied
+    /// live to active sessions alongside pen-button bindings.
+    #[serde(default = "default_tilt_sensitivity")]
+    pub tilt_sensitivity: f32,
     /// Run on Windows logon. Implemented by writing the executable path
     /// to `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
     #[serde(default)]
@@ -75,6 +79,10 @@ fn default_hud_enabled() -> bool {
     true
 }
 
+fn default_tilt_sensitivity() -> f32 {
+    1.0
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -84,6 +92,7 @@ impl Default for Settings {
             codec: default_codec(),
             bindings: PenBindings::default(),
             pressure_curve: PressureCurveSettings::default(),
+            tilt_sensitivity: default_tilt_sensitivity(),
             autostart: false,
             run_as_admin: false,
             hud_enabled: default_hud_enabled(),
@@ -308,7 +317,11 @@ impl From<PressureCurveSettings> for penflow_core::inject::pressure::PressureCur
 
 pub fn validate(s: &Settings) -> Result<(), String> {
     s.vdd_resolution.validate()?;
-    s.pressure_curve.validate()
+    s.pressure_curve.validate()?;
+    if !s.tilt_sensitivity.is_finite() || !(0.0..=2.5).contains(&s.tilt_sensitivity) {
+        return Err("tilt_sensitivity must be between 0.0 and 2.5".into());
+    }
+    s.bindings.validate()
 }
 
 /// Local serializable shadow of `penflow_core::encoder::Codec`. Wrapper
@@ -330,11 +343,24 @@ impl From<SettingsCodec> for penflow_core::encoder::Codec {
 }
 
 /// Per-button bindings for the pen's barrel + tertiary switches.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PenBindings {
     pub button_0: Binding,
     pub button_1: Binding,
     pub button_2: Binding,
+}
+
+impl PenBindings {
+    pub fn validate(&self) -> Result<(), String> {
+        for (slot, b) in [
+            ("button_0", &self.button_0),
+            ("button_1", &self.button_1),
+            ("button_2", &self.button_2),
+        ] {
+            b.validate(slot)?;
+        }
+        Ok(())
+    }
 }
 
 impl Default for PenBindings {
@@ -343,35 +369,172 @@ impl Default for PenBindings {
         // hold Shift on barrel-2 (line straighten), tap E on tertiary
         // (eraser toggle).
         Self {
-            button_0: Binding::KeyHold { key: "Ctrl".into() },
-            button_1: Binding::KeyHold {
-                key: "Shift".into(),
+            button_0: Binding::Shortcut {
+                keys: vec!["Ctrl".into()],
+                mode: TriggerMode::Hold,
             },
-            button_2: Binding::KeyTap { key: "E".into() },
+            button_1: Binding::Shortcut {
+                keys: vec!["Shift".into()],
+                mode: TriggerMode::Hold,
+            },
+            button_2: Binding::Shortcut {
+                keys: vec!["E".into()],
+                mode: TriggerMode::Tap,
+            },
         }
     }
 }
 
+/// How a key shortcut or mouse button binding behaves across press/release.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TriggerMode {
+    #[default]
+    Tap,
+    Hold,
+}
+
+/// One atomic step inside a persisted `Binding::Macro`.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum MacroStepSetting {
+    KeyTap { keys: Vec<String> },
+    KeyDown { key: String },
+    KeyUp { key: String },
+    MouseTap { button: MouseButton },
+    MouseDown { button: MouseButton },
+    MouseUp { button: MouseButton },
+    DelayMs { ms: u32 },
+}
+
 /// One pen-button → input-action mapping. Mirrors the OTD-inspired
-/// `Binding` enum in `docs/history/design.md` §6.6. Concrete VK lookup happens
-/// at injection time (see `penflow-core::inject::binding`).
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// `Binding` enum in `penflow-core::inject::binding`. Deserialization accepts
+/// both the current schema (`shortcut`, `mouse`, `macro`) and legacy
+/// `settings.json` entries (`key_tap`, `key_hold`, `key_chord`, `mouse_button`).
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Binding {
     /// Do nothing on press / release.
     None,
-    /// Tap the key once (down + up) on press.
-    KeyTap { key: String },
-    /// Hold the key for the lifetime of the press; release on release.
-    KeyHold { key: String },
-    /// Send the keys in order with the last held until release.
-    KeyChord { keys: Vec<String> },
-    /// Synthesize a mouse button press while pressed.
-    MouseButton { button: MouseButton },
+    /// Single key or multi-key shortcut dispatched in `Tap` or `Hold` mode.
+    Shortcut {
+        keys: Vec<String>,
+        #[serde(default)]
+        mode: TriggerMode,
+    },
+    /// Synthesize a mouse button in `Tap` or `Hold` mode.
+    Mouse {
+        button: MouseButton,
+        #[serde(default)]
+        mode: TriggerMode,
+    },
+    /// Finite action sequence executed to completion on button press.
+    Macro { steps: Vec<MacroStepSetting> },
     /// Hold the pen's eraser state for the lifetime of the press.
     EraserToggle,
     /// Assert the native Windows Ink barrel switch while pressed.
     Barrel,
+}
+
+impl Binding {
+    fn validate(&self, slot: &str) -> Result<(), String> {
+        if let Binding::Macro { steps } = self {
+            let max_steps = penflow_core::inject::binding::MAX_MACRO_STEPS;
+            let max_delay = penflow_core::inject::binding::MAX_MACRO_DELAY_MS;
+            if steps.len() > max_steps {
+                return Err(format!(
+                    "bindings.{slot} macro exceeds {max_steps} steps"
+                ));
+            }
+            for step in steps {
+                if let MacroStepSetting::DelayMs { ms } = step {
+                    if *ms > max_delay {
+                        return Err(format!(
+                            "bindings.{slot} macro delay {ms} ms exceeds {max_delay} ms"
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn split_legacy_spec(spec: &str) -> Vec<String> {
+    spec.split('+')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum RawBinding {
+    None,
+    Shortcut {
+        #[serde(default)]
+        keys: Vec<String>,
+        #[serde(default)]
+        mode: TriggerMode,
+    },
+    Mouse {
+        button: MouseButton,
+        #[serde(default)]
+        mode: TriggerMode,
+    },
+    Macro {
+        #[serde(default)]
+        steps: Vec<MacroStepSetting>,
+    },
+    EraserToggle,
+    Barrel,
+    // Legacy variants from pre-0.3.2 settings.json files:
+    KeyTap {
+        key: String,
+    },
+    KeyHold {
+        key: String,
+    },
+    KeyChord {
+        keys: Vec<String>,
+    },
+    MouseButton {
+        button: MouseButton,
+    },
+}
+
+impl<'de> Deserialize<'de> for Binding {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = RawBinding::deserialize(deserializer)?;
+        Ok(match raw {
+            RawBinding::None => Binding::None,
+            RawBinding::Shortcut { keys, mode } => Binding::Shortcut { keys, mode },
+            RawBinding::Mouse { button, mode } => Binding::Mouse { button, mode },
+            RawBinding::Macro { steps } => Binding::Macro { steps },
+            RawBinding::EraserToggle => Binding::EraserToggle,
+            RawBinding::Barrel => Binding::Barrel,
+            RawBinding::KeyTap { key } => Binding::Shortcut {
+                keys: split_legacy_spec(&key),
+                mode: TriggerMode::Tap,
+            },
+            RawBinding::KeyHold { key } => Binding::Shortcut {
+                keys: split_legacy_spec(&key),
+                mode: TriggerMode::Hold,
+            },
+            RawBinding::KeyChord { keys } => Binding::Shortcut {
+                keys,
+                mode: TriggerMode::Hold,
+            },
+            RawBinding::MouseButton { button } => Binding::Mouse {
+                button,
+                mode: TriggerMode::Hold,
+            },
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -380,6 +543,8 @@ pub enum MouseButton {
     Left,
     Right,
     Middle,
+    X1,
+    X2,
 }
 
 /// Returns the path to `settings.json` under `%APPDATA%/Penflow/`. The
@@ -790,5 +955,74 @@ mod tests {
         c.output_min = 0.8;
         c.output_max = 0.2;
         assert!(c.validate().is_err());
+    }
+
+    #[test]
+    fn legacy_bindings_and_new_bindings_round_trip() {
+        let legacy = br#"{
+            "bindings": {
+                "button_0": { "kind": "key_hold", "key": "Ctrl+Shift" },
+                "button_1": { "kind": "mouse_button", "button": "right" },
+                "button_2": { "kind": "key_tap", "key": "E" }
+            }
+        }"#;
+        let p = parse_lenient(legacy);
+        assert!(p.clean, "reset fields: {:?}", p.reset);
+        assert_eq!(
+            p.settings.bindings.button_0,
+            Binding::Shortcut {
+                keys: vec!["Ctrl".into(), "Shift".into()],
+                mode: TriggerMode::Hold,
+            }
+        );
+        assert_eq!(
+            p.settings.bindings.button_1,
+            Binding::Mouse {
+                button: MouseButton::Right,
+                mode: TriggerMode::Hold,
+            }
+        );
+        assert_eq!(
+            p.settings.bindings.button_2,
+            Binding::Shortcut {
+                keys: vec!["E".into()],
+                mode: TriggerMode::Tap,
+            }
+        );
+
+        let mut s = Settings::default();
+        s.tilt_sensitivity = 1.65;
+        s.bindings.button_0 = Binding::Mouse {
+            button: MouseButton::X1,
+            mode: TriggerMode::Tap,
+        };
+        s.bindings.button_1 = Binding::Macro {
+            steps: vec![
+                MacroStepSetting::KeyTap {
+                    keys: vec!["Ctrl".into(), "Z".into()],
+                },
+                MacroStepSetting::DelayMs { ms: 25 },
+                MacroStepSetting::MouseTap {
+                    button: MouseButton::X2,
+                },
+            ],
+        };
+        validate(&s).expect("custom bindings and tilt should validate");
+        let json = serde_json::to_vec(&s).unwrap();
+        let p2 = parse_lenient(&json);
+        assert!(p2.clean, "reset fields: {:?}", p2.reset);
+        assert_eq!(p2.settings.bindings, s.bindings);
+        assert!((p2.settings.tilt_sensitivity - 1.65).abs() < 1e-6);
+    }
+
+    #[test]
+    fn tilt_sensitivity_validation_rejects_out_of_range() {
+        let mut s = Settings::default();
+        s.tilt_sensitivity = -0.1;
+        assert!(validate(&s).is_err());
+        s.tilt_sensitivity = 2.6;
+        assert!(validate(&s).is_err());
+        s.tilt_sensitivity = f32::NAN;
+        assert!(validate(&s).is_err());
     }
 }

@@ -103,6 +103,9 @@ async fn save_settings(
     state
         .service
         .update_pressure_curve(new.pressure_curve.to_core());
+    state
+        .service
+        .update_pen_profile(crate::service::build_pen_profile(&new));
     if new.language != old_language {
         if let Some(items) = app.try_state::<TrayItems>() {
             let (show, quit) = tray_labels(new.language.is_chinese());
@@ -124,6 +127,24 @@ fn preview_pressure_curve(
 ) -> Result<(), String> {
     curve.validate()?;
     state.service.update_pressure_curve(curve.to_core());
+    Ok(())
+}
+
+/// Apply tilt sensitivity live to any active session while dragging the
+/// slider in the GUI, without touching `settings.json`.
+#[tauri::command]
+fn preview_tilt_sensitivity(
+    state: tauri::State<'_, AppState>,
+    tilt_sensitivity: f32,
+) -> Result<(), String> {
+    if !tilt_sensitivity.is_finite() || !(0.0..=2.5).contains(&tilt_sensitivity) {
+        return Err("tilt_sensitivity must be between 0.0 and 2.5".into());
+    }
+    let mut s = state.settings.read().expect("settings poisoned").clone();
+    s.tilt_sensitivity = tilt_sensitivity;
+    state
+        .service
+        .update_pen_profile(crate::service::build_pen_profile(&s));
     Ok(())
 }
 
@@ -630,6 +651,7 @@ fn main() -> std::process::ExitCode {
             get_settings,
             save_settings,
             preview_pressure_curve,
+            preview_tilt_sensitivity,
             get_status,
             start_service,
             stop_service,

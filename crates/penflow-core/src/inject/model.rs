@@ -27,7 +27,7 @@ use windows::Win32::UI::Input::Pointer::{
 
 use crate::error::EngineResult;
 
-use super::binding::{Binding, MouseButtonKind, PenButtonProfile};
+use super::binding::{Binding, MacroStep, MouseButtonKind, PenButtonProfile, TriggerMode};
 use super::pressure::PressureCurve;
 use super::vmulti::VMultiPenSample;
 use super::{PenSample, TouchPoint};
@@ -83,6 +83,8 @@ pub enum OsAction {
     MouseMove { x: i32, y: i32 },
     /// `SendInput` mouse button event.
     MouseButton { kind: MouseButtonKind, down: bool },
+    /// Execute a finite macro sequence to completion on a background worker.
+    RunMacro(Vec<MacroStep>),
     /// `InjectSyntheticPointerInput` on the pen device.
     SyntheticPen(SyntheticPenFrame),
     /// One VMulti HID report.
@@ -280,6 +282,19 @@ impl InputModel {
     /// One pen sample.
     pub fn pen(&mut self, sample: &PenSample) -> Vec<OsAction> {
         let mut sample = *sample;
+        let tilt_scale = if self.pen_profile.tilt_sensitivity.is_finite() {
+            self.pen_profile.tilt_sensitivity.clamp(0.0, 2.5)
+        } else {
+            1.0
+        };
+        if (tilt_scale - 1.0).abs() > f32::EPSILON {
+            sample.tilt_x_deg = (sample.tilt_x_deg as f32 * tilt_scale)
+                .round()
+                .clamp(-90.0, 90.0) as i32;
+            sample.tilt_y_deg = (sample.tilt_y_deg as f32 * tilt_scale)
+                .round()
+                .clamp(-90.0, 90.0) as i32;
+        }
         if sample.in_range && sample.in_contact {
             let mapped = self.pressure_curve.eval(sample.pressure);
             let (input_min, _) = self.pressure_curve.input_deadzone();
@@ -497,8 +512,17 @@ impl InputModel {
 
         let sync_mouse_to_pen = (0u8..3).any(|slot| {
             let mask = 1u8 << slot;
-            matches!(self.binding(slot), Binding::MouseButton(_))
-                && (now_bits & mask != 0 || released_now & mask != 0)
+            match self.binding(slot) {
+                Binding::Mouse {
+                    mode: TriggerMode::Tap,
+                    ..
+                } => pressed_now & mask != 0,
+                Binding::Mouse {
+                    mode: TriggerMode::Hold,
+                    ..
+                } => now_bits & mask != 0 || released_now & mask != 0,
+                _ => false,
+            }
         });
         if sync_mouse_to_pen {
             out.push(OsAction::MouseMove {
@@ -512,16 +536,10 @@ impl InputModel {
             if pressed_now & mask != 0 {
                 match self.binding(slot).clone() {
                     Binding::None | Binding::EraserToggle | Binding::Barrel => {}
-                    Binding::KeyTap(vk) => {
-                        out.push(OsAction::Key { vk, down: true });
-                        out.push(OsAction::Key { vk, down: false });
-                    }
-                    Binding::KeyHold(keys) => {
-                        for vk in keys {
-                            out.push(OsAction::Key { vk, down: true });
-                        }
-                    }
-                    Binding::KeyChord(keys) => {
+                    Binding::Shortcut {
+                        keys,
+                        mode: TriggerMode::Tap,
+                    } => {
                         for vk in &keys {
                             out.push(OsAction::Key {
                                 vk: *vk,
@@ -535,8 +553,40 @@ impl InputModel {
                             });
                         }
                     }
-                    Binding::MouseButton(kind) => {
-                        out.push(OsAction::MouseButton { kind, down: true })
+                    Binding::Shortcut {
+                        keys,
+                        mode: TriggerMode::Hold,
+                    } => {
+                        for vk in keys {
+                            out.push(OsAction::Key { vk, down: true });
+                        }
+                    }
+                    Binding::Mouse {
+                        button,
+                        mode: TriggerMode::Tap,
+                    } => {
+                        out.push(OsAction::MouseButton {
+                            kind: button,
+                            down: true,
+                        });
+                        out.push(OsAction::MouseButton {
+                            kind: button,
+                            down: false,
+                        });
+                    }
+                    Binding::Mouse {
+                        button,
+                        mode: TriggerMode::Hold,
+                    } => {
+                        out.push(OsAction::MouseButton {
+                            kind: button,
+                            down: true,
+                        });
+                    }
+                    Binding::Macro(steps) => {
+                        if !steps.is_empty() {
+                            out.push(OsAction::RunMacro(steps));
+                        }
                     }
                 }
             }
@@ -583,7 +633,10 @@ impl InputModel {
 
 fn release_binding(binding: &Binding, out: &mut Vec<OsAction>) {
     match binding {
-        Binding::KeyHold(keys) => {
+        Binding::Shortcut {
+            keys,
+            mode: TriggerMode::Hold,
+        } => {
             // Reverse order: Ctrl+Shift releases Shift first.
             for vk in keys.iter().rev() {
                 out.push(OsAction::Key {
@@ -592,8 +645,11 @@ fn release_binding(binding: &Binding, out: &mut Vec<OsAction>) {
                 });
             }
         }
-        Binding::MouseButton(kind) => out.push(OsAction::MouseButton {
-            kind: *kind,
+        Binding::Mouse {
+            button,
+            mode: TriggerMode::Hold,
+        } => out.push(OsAction::MouseButton {
+            kind: *button,
             down: false,
         }),
         _ => {}
