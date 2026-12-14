@@ -75,7 +75,7 @@ function evalBezierAtX(c, u) {
 
 export default function PressureCurveEditor({ curve, onChange, onPreview, t }) {
     const svgRef = useRef(null);
-    const [dragging, setDragging] = useState(null); // 1 | 2 | null
+    const [dragging, setDragging] = useState(null); // "h1" | "h2" | "p0" | "p3" | null
 
     const pad = 16;
     const size = 228;
@@ -109,8 +109,16 @@ export default function PressureCurveEditor({ curve, onChange, onPreview, t }) {
         return pts.join(" ");
     }, [curve, spanX, spanY]);
 
+    const commitCurve = useCallback(
+        (next) => {
+            onPreview?.(next);
+            onChange(next);
+        },
+        [onChange, onPreview],
+    );
+
     const updateFromClientXY = useCallback(
-        (handleIdx, clientX, clientY) => {
+        (target, clientX, clientY) => {
             const el = svgRef.current;
             if (!el) return;
             const rect = el.getBoundingClientRect();
@@ -118,21 +126,37 @@ export default function PressureCurveEditor({ curve, onChange, onPreview, t }) {
             const svgY = ((clientY - rect.top) / rect.height) * (size + pad * 2);
             const graphX = Math.min(1, Math.max(0, (svgX - pad) / size));
             const graphY = Math.min(1, Math.max(0, 1 - (svgY - pad) / size));
+
+            if (target === "p0") {
+                const maxInMin = Math.max(0, Number((curve.input_max - 0.01).toFixed(2)));
+                const input_min = Math.min(maxInMin, Math.max(0, Number(graphX.toFixed(2))));
+                const output_min = Math.min(curve.output_max, Math.max(0, Number(graphY.toFixed(2))));
+                commitCurve({ ...curve, input_min, output_min });
+                return;
+            }
+
+            if (target === "p3") {
+                const minInMax = Math.min(1, Number((curve.input_min + 0.01).toFixed(2)));
+                const input_max = Math.min(1, Math.max(minInMax, Number(graphX.toFixed(2))));
+                const output_max = Math.min(1, Math.max(curve.output_min, Number(graphY.toFixed(2))));
+                commitCurve({ ...curve, input_max, output_max });
+                return;
+            }
+
             const nx = Math.min(1, Math.max(0, (graphX - curve.input_min) / spanX));
             const ny = spanY > 0.001
                 ? Math.min(1, Math.max(0, (graphY - curve.output_min) / spanY))
                 : 0;
             const next =
-                handleIdx === 1
+                target === "h1"
                     ? { ...curve, x1: Number(nx.toFixed(3)), y1: Number(ny.toFixed(3)) }
                     : { ...curve, x2: Number(nx.toFixed(3)), y2: Number(ny.toFixed(3)) };
-            onPreview?.(next);
-            onChange(next);
+            commitCurve(next);
         },
-        [curve, onChange, onPreview, spanX, spanY],
+        [commitCurve, curve, spanX, spanY],
     );
 
-    const onHandleKeyDown = (handleIdx, e) => {
+    const onHandleKeyDown = (target, e) => {
         const step = e.shiftKey ? 0.05 : 0.01;
         let dx = 0;
         let dy = 0;
@@ -142,19 +166,37 @@ export default function PressureCurveEditor({ curve, onChange, onPreview, t }) {
         else if (e.key === "ArrowDown") dy = -step;
         else return;
         e.preventDefault();
-        const keyX = handleIdx === 1 ? "x1" : "x2";
-        const keyY = handleIdx === 1 ? "y1" : "y2";
+
+        if (target === "p0") {
+            const maxInMin = Math.max(0, Number((curve.input_max - 0.01).toFixed(2)));
+            const input_min = Math.min(maxInMin, Math.max(0, Number((curve.input_min + dx).toFixed(2))));
+            const output_min = Math.min(curve.output_max, Math.max(0, Number((curve.output_min + dy).toFixed(2))));
+            commitCurve({ ...curve, input_min, output_min });
+            return;
+        }
+
+        if (target === "p3") {
+            const minInMax = Math.min(1, Number((curve.input_min + 0.01).toFixed(2)));
+            const input_max = Math.min(1, Math.max(minInMax, Number((curve.input_max + dx).toFixed(2))));
+            const output_max = Math.min(1, Math.max(curve.output_min, Number((curve.output_max + dy).toFixed(2))));
+            commitCurve({ ...curve, input_max, output_max });
+            return;
+        }
+
+        const keyX = target === "h1" ? "x1" : "x2";
+        const keyY = target === "h1" ? "y1" : "y2";
         const next = {
             ...curve,
             [keyX]: Number(Math.min(1, Math.max(0, curve[keyX] + dx)).toFixed(3)),
             [keyY]: Number(Math.min(1, Math.max(0, curve[keyY] + dy)).toFixed(3)),
         };
-        onPreview?.(next);
-        onChange(next);
+        commitCurve(next);
     };
 
+    const pct = (v) => `${Math.round(v * 100)}%`;
+
     return (
-        <div style={{ display: "flex", flexDirection: "column", alignItems: "center", padding: "12px 0 8px" }}>
+        <div style={{ display: "flex", flexDirection: "column", alignItems: "center", padding: "12px 0 10px" }}>
             <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
                 <div
                     style={{
@@ -270,37 +312,82 @@ export default function PressureCurveEditor({ curve, onChange, onPreview, t }) {
                             strokeWidth="2.2"
                         />
                     )}
+                    {/* Threshold guide lines when endpoints are inset */}
+                    {curve.output_min > 0 && curve.input_min > 0 && (
+                        <line
+                            x1={toSvgX(0)}
+                            y1={p0.y}
+                            x2={p0.x}
+                            y2={p0.y}
+                            stroke="rgba(255, 255, 255, 0.22)"
+                            strokeWidth="1"
+                            strokeDasharray="3 3"
+                        />
+                    )}
+                    {curve.input_max < 1 && curve.output_max > 0 && (
+                        <line
+                            x1={p3.x}
+                            y1={p3.y}
+                            x2={p3.x}
+                            y2={toSvgY(0)}
+                            stroke="rgba(255, 255, 255, 0.22)"
+                            strokeWidth="1"
+                            strokeDasharray="3 3"
+                        />
+                    )}
                     {/* Tangent lines */}
                     <line x1={p0.x} y1={p0.y} x2={h1.x} y2={h1.y} stroke="rgba(255, 255, 255, 0.35)" strokeWidth="1.2" />
                     <line x1={p3.x} y1={p3.y} x2={h2.x} y2={h2.y} stroke="rgba(255, 255, 255, 0.35)" strokeWidth="1.2" />
                     {/* Active Bézier response curve */}
                     <path d={activePath} fill="none" stroke={tokens.colorBrandStroke1} strokeWidth="2.5" strokeLinecap="round" />
-                    {/* Endpoints */}
-                    <circle cx={p0.x} cy={p0.y} r="3.5" fill={tokens.colorBrandForeground1} />
-                    <circle cx={p3.x} cy={p3.y} r="3.5" fill={tokens.colorBrandForeground1} />
-                    {/* Draggable control handles */}
+                    {/* Draggable endpoint handles (input deadzone / saturation & output min / max) */}
                     {[
-                        { idx: 1, pt: h1 },
-                        { idx: 2, pt: h2 },
-                    ].map(({ idx, pt }) => (
+                        { id: "p0", pt: p0, label: t("curveStartPoint") },
+                        { id: "p3", pt: p3, label: t("curveEndPoint") },
+                    ].map(({ id, pt, label }) => (
                         <circle
-                            key={idx}
+                            key={id}
                             cx={pt.x}
                             cy={pt.y}
-                            r={dragging === idx ? 8 : 6.5}
+                            r={dragging === id ? 7.5 : 6}
+                            fill={tokens.colorBrandStroke1}
+                            stroke={tokens.colorNeutralBackground1}
+                            strokeWidth="2"
+                            tabIndex={0}
+                            role="slider"
+                            aria-label={label}
+                            style={{ cursor: dragging === id ? "grabbing" : "grab" }}
+                            onPointerDown={(e) => {
+                                e.stopPropagation();
+                                e.currentTarget.setPointerCapture(e.pointerId);
+                                setDragging(id);
+                            }}
+                            onKeyDown={(e) => onHandleKeyDown(id, e)}
+                        />
+                    ))}
+                    {/* Draggable Bézier control handles */}
+                    {[
+                        { id: "h1", pt: h1, label: "Control point 1" },
+                        { id: "h2", pt: h2, label: "Control point 2" },
+                    ].map(({ id, pt, label }) => (
+                        <circle
+                            key={id}
+                            cx={pt.x}
+                            cy={pt.y}
+                            r={dragging === id ? 7.5 : 6}
                             fill={tokens.colorNeutralBackground1}
                             stroke={tokens.colorBrandStroke1}
                             strokeWidth="2.5"
                             tabIndex={0}
                             role="slider"
-                            aria-label={`Control point ${idx}`}
-                            style={{ cursor: dragging === idx ? "grabbing" : "grab" }}
+                            aria-label={label}
+                            style={{ cursor: dragging === id ? "grabbing" : "grab" }}
                             onPointerDown={(e) => {
                                 e.stopPropagation();
                                 e.currentTarget.setPointerCapture(e.pointerId);
-                                setDragging(idx);
+                                setDragging(id);
                             }}
-                            onKeyDown={(e) => onHandleKeyDown(idx, e)}
+                            onKeyDown={(e) => onHandleKeyDown(id, e)}
                         />
                     ))}
                 </svg>
@@ -318,6 +405,20 @@ export default function PressureCurveEditor({ curve, onChange, onPreview, t }) {
                 <span>0%</span>
                 <span>{t("curveAxisInput")}</span>
                 <span>100%</span>
+            </div>
+            <div
+                style={{
+                    display: "flex",
+                    justifyContent: "space-between",
+                    width: "228px",
+                    marginLeft: "44px",
+                    marginTop: "6px",
+                    fontSize: "11px",
+                    color: tokens.colorNeutralForeground2,
+                }}
+            >
+                <span>{t("curveInputRange", { min: pct(curve.input_min), max: pct(curve.input_max) })}</span>
+                <span>{t("curveOutputRange", { min: pct(curve.output_min), max: pct(curve.output_max) })}</span>
             </div>
         </div>
     );
