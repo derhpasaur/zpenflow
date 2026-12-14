@@ -18,7 +18,7 @@ use tauri::{
 };
 
 use crate::service::{Service, ServiceState};
-use crate::settings::{Settings, SharedSettings};
+use crate::settings::{PressureCurveSettings, Settings, SharedSettings};
 
 /// Ask NVIDIA's Optimus driver to run Penflow on the dedicated GPU of a
 /// two-GPU laptop. There the virtual display is on the NVIDIA adapter, so
@@ -100,6 +100,9 @@ async fn save_settings(
 
     let old_language = state.settings.read().expect("settings poisoned").language;
     *state.settings.write().expect("settings poisoned") = new.clone();
+    state
+        .service
+        .update_pressure_curve(new.pressure_curve.to_core());
     if new.language != old_language {
         if let Some(items) = app.try_state::<TrayItems>() {
             let (show, quit) = tray_labels(new.language.is_chinese());
@@ -107,6 +110,20 @@ async fn save_settings(
             let _ = items.quit.set_text(quit);
         }
     }
+    Ok(())
+}
+
+/// Apply a pressure curve live to any active session without touching
+/// `settings.json` or OS state. Called as the user drags curve handles or
+/// deadzone sliders in the GUI; closing without saving restores the saved
+/// curve via the same command.
+#[tauri::command]
+fn preview_pressure_curve(
+    state: tauri::State<'_, AppState>,
+    curve: PressureCurveSettings,
+) -> Result<(), String> {
+    curve.validate()?;
+    state.service.update_pressure_curve(curve.to_core());
     Ok(())
 }
 
@@ -612,6 +629,7 @@ fn main() -> std::process::ExitCode {
         .invoke_handler(tauri::generate_handler![
             get_settings,
             save_settings,
+            preview_pressure_curve,
             get_status,
             start_service,
             stop_service,

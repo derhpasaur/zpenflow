@@ -183,6 +183,8 @@ async fn run_session_main() -> Result<(), Box<dyn std::error::Error>> {
         screen_off: false,
         disable_touch: false,
         pen_profile: penflow_core::inject::binding::PenButtonProfile::default(),
+        pressure_curve: penflow_core::inject::pressure::PressureCurve::default(),
+        pressure_curve_watch: None,
         injector_factory: None,
         input_trace: std::env::var_os("PENFLOW_INPUT_TRACE").map(Into::into),
     };

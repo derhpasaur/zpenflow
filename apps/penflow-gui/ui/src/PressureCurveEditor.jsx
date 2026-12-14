@@ -1,0 +1,324 @@
+import React, { useCallback, useMemo, useRef, useState } from "react";
+import { tokens } from "@fluentui/react-components";
+
+export const DEFAULT_PRESSURE_CURVE = {
+    x1: 0.25,
+    y1: 0.25,
+    x2: 0.75,
+    y2: 0.75,
+    input_min: 0.0,
+    input_max: 1.0,
+    output_min: 0.0,
+    output_max: 1.0,
+};
+
+export const CURVE_PRESETS = [
+    { key: "linear", labelKey: "curveLinear", x1: 0.25, y1: 0.25, x2: 0.75, y2: 0.75 },
+    { key: "soft",   labelKey: "curveSoft",   x1: 0.15, y1: 0.45, x2: 0.45, y2: 0.85 },
+    { key: "firm",   labelKey: "curveFirm",   x1: 0.55, y1: 0.15, x2: 0.85, y2: 0.55 },
+];
+
+export function normalizeCurve(c) {
+    if (!c) return { ...DEFAULT_PRESSURE_CURVE };
+    const clamp01 = (v, fb) => (typeof v === "number" && Number.isFinite(v) ? Math.min(1, Math.max(0, v)) : fb);
+    const input_min = Math.min(0.99, clamp01(c.input_min, 0.0));
+    const input_max = Math.min(1.0, Math.max(input_min + 0.01, clamp01(c.input_max, 1.0)));
+    const output_min = clamp01(c.output_min, 0.0);
+    const output_max = Math.max(output_min, clamp01(c.output_max, 1.0));
+    return {
+        x1: clamp01(c.x1, 0.25),
+        y1: clamp01(c.y1, 0.25),
+        x2: clamp01(c.x2, 0.75),
+        y2: clamp01(c.y2, 0.75),
+        input_min,
+        input_max,
+        output_min,
+        output_max,
+    };
+}
+
+export function curvePresetKey(c) {
+    const eps = 0.005;
+    if (
+        Math.abs(c.input_min) > eps ||
+        Math.abs(c.input_max - 1) > eps ||
+        Math.abs(c.output_min) > eps ||
+        Math.abs(c.output_max - 1) > eps
+    ) {
+        return "custom";
+    }
+    const match = CURVE_PRESETS.find(
+        (p) =>
+            Math.abs(c.x1 - p.x1) <= eps &&
+            Math.abs(c.y1 - p.y1) <= eps &&
+            Math.abs(c.x2 - p.x2) <= eps &&
+            Math.abs(c.y2 - p.y2) <= eps,
+    );
+    return match ? match.key : "custom";
+}
+
+function cubicCoord(c1, c2, t) {
+    const inv = 1 - t;
+    return 3 * inv * inv * t * c1 + 3 * inv * t * t * c2 + t * t * t;
+}
+
+function evalBezierAtX(c, u) {
+    let lo = 0;
+    let hi = 1;
+    for (let i = 0; i < 20; i++) {
+        const mid = 0.5 * (lo + hi);
+        if (cubicCoord(c.x1, c.x2, mid) < u) lo = mid;
+        else hi = mid;
+    }
+    return cubicCoord(c.y1, c.y2, 0.5 * (lo + hi));
+}
+
+export default function PressureCurveEditor({ curve, onChange, onPreview, t }) {
+    const svgRef = useRef(null);
+    const [dragging, setDragging] = useState(null); // 1 | 2 | null
+
+    const pad = 16;
+    const size = 228;
+    const toSvgX = (nx) => pad + nx * size;
+    const toSvgY = (ny) => pad + (1 - ny) * size;
+
+    const spanX = Math.max(0.01, curve.input_max - curve.input_min);
+    const spanY = Math.max(0, curve.output_max - curve.output_min);
+
+    // Map normalized Bézier handle coords [0, 1] into the active deadzone frame.
+    const h1 = {
+        x: toSvgX(curve.input_min + curve.x1 * spanX),
+        y: toSvgY(curve.output_min + curve.y1 * spanY),
+    };
+    const h2 = {
+        x: toSvgX(curve.input_min + curve.x2 * spanX),
+        y: toSvgY(curve.output_min + curve.y2 * spanY),
+    };
+    const p0 = { x: toSvgX(curve.input_min), y: toSvgY(curve.output_min) };
+    const p3 = { x: toSvgX(curve.input_max), y: toSvgY(curve.output_max) };
+
+    const activePath = useMemo(() => {
+        const pts = [];
+        const steps = 48;
+        for (let i = 0; i <= steps; i++) {
+            const u = i / steps;
+            const x = curve.input_min + u * spanX;
+            const y = curve.output_min + evalBezierAtX(curve, u) * spanY;
+            pts.push(`${i === 0 ? "M" : "L"}${toSvgX(x).toFixed(1)},${toSvgY(y).toFixed(1)}`);
+        }
+        return pts.join(" ");
+    }, [curve, spanX, spanY]);
+
+    const updateFromClientXY = useCallback(
+        (handleIdx, clientX, clientY) => {
+            const el = svgRef.current;
+            if (!el) return;
+            const rect = el.getBoundingClientRect();
+            const svgX = ((clientX - rect.left) / rect.width) * (size + pad * 2);
+            const svgY = ((clientY - rect.top) / rect.height) * (size + pad * 2);
+            const graphX = Math.min(1, Math.max(0, (svgX - pad) / size));
+            const graphY = Math.min(1, Math.max(0, 1 - (svgY - pad) / size));
+            const nx = Math.min(1, Math.max(0, (graphX - curve.input_min) / spanX));
+            const ny = spanY > 0.001
+                ? Math.min(1, Math.max(0, (graphY - curve.output_min) / spanY))
+                : 0;
+            const next =
+                handleIdx === 1
+                    ? { ...curve, x1: Number(nx.toFixed(3)), y1: Number(ny.toFixed(3)) }
+                    : { ...curve, x2: Number(nx.toFixed(3)), y2: Number(ny.toFixed(3)) };
+            onPreview?.(next);
+            onChange(next);
+        },
+        [curve, onChange, onPreview, spanX, spanY],
+    );
+
+    const onHandleKeyDown = (handleIdx, e) => {
+        const step = e.shiftKey ? 0.05 : 0.01;
+        let dx = 0;
+        let dy = 0;
+        if (e.key === "ArrowLeft") dx = -step;
+        else if (e.key === "ArrowRight") dx = step;
+        else if (e.key === "ArrowUp") dy = step;
+        else if (e.key === "ArrowDown") dy = -step;
+        else return;
+        e.preventDefault();
+        const keyX = handleIdx === 1 ? "x1" : "x2";
+        const keyY = handleIdx === 1 ? "y1" : "y2";
+        const next = {
+            ...curve,
+            [keyX]: Number(Math.min(1, Math.max(0, curve[keyX] + dx)).toFixed(3)),
+            [keyY]: Number(Math.min(1, Math.max(0, curve[keyY] + dy)).toFixed(3)),
+        };
+        onPreview?.(next);
+        onChange(next);
+    };
+
+    return (
+        <div style={{ display: "flex", flexDirection: "column", alignItems: "center", padding: "12px 0 8px" }}>
+            <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+                <div
+                    style={{
+                        display: "flex",
+                        flexDirection: "column",
+                        justifyContent: "space-between",
+                        alignItems: "flex-end",
+                        height: "228px",
+                        fontSize: "11px",
+                        color: tokens.colorNeutralForeground3,
+                        minWidth: "36px",
+                    }}
+                >
+                    <span>100%</span>
+                    <span>{t("curveAxisOutput")}</span>
+                    <span>0%</span>
+                </div>
+                <svg
+                    ref={svgRef}
+                    viewBox={`0 0 ${size + pad * 2} ${size + pad * 2}`}
+                    style={{ width: "260px", height: "260px", touchAction: "none", overflow: "visible" }}
+                    onPointerMove={(e) => dragging && updateFromClientXY(dragging, e.clientX, e.clientY)}
+                    onPointerUp={() => setDragging(null)}
+                    onPointerCancel={() => setDragging(null)}
+                >
+                    {/* Plot frame */}
+                    <rect
+                        x={pad}
+                        y={pad}
+                        width={size}
+                        height={size}
+                        rx="6"
+                        fill="rgba(0, 0, 0, 0.24)"
+                        stroke="rgba(255, 255, 255, 0.14)"
+                    />
+                    {/* 4x4 grid */}
+                    {[0.25, 0.5, 0.75].map((g) => (
+                        <g key={g} stroke="rgba(255, 255, 255, 0.07)" strokeWidth="1">
+                            <line x1={toSvgX(g)} y1={pad} x2={toSvgX(g)} y2={pad + size} />
+                            <line x1={pad} y1={toSvgY(g)} x2={pad + size} y2={toSvgY(g)} />
+                        </g>
+                    ))}
+                    {/* Deadzone shaded regions */}
+                    {curve.input_min > 0 && (
+                        <rect x={pad} y={pad} width={curve.input_min * size} height={size} fill="rgba(255, 255, 255, 0.05)" />
+                    )}
+                    {curve.input_max < 1 && (
+                        <rect
+                            x={toSvgX(curve.input_max)}
+                            y={pad}
+                            width={(1 - curve.input_max) * size}
+                            height={size}
+                            fill="rgba(255, 255, 255, 0.05)"
+                        />
+                    )}
+                    {curve.output_min > 0 && (
+                        <rect
+                            x={pad}
+                            y={toSvgY(curve.output_min)}
+                            width={size}
+                            height={curve.output_min * size}
+                            fill="rgba(255, 255, 255, 0.05)"
+                        />
+                    )}
+                    {curve.output_max < 1 && (
+                        <rect
+                            x={pad}
+                            y={pad}
+                            width={size}
+                            height={(1 - curve.output_max) * size}
+                            fill="rgba(255, 255, 255, 0.05)"
+                        />
+                    )}
+                    {/* Linear diagonal reference */}
+                    <line
+                        x1={toSvgX(0)}
+                        y1={toSvgY(0)}
+                        x2={toSvgX(1)}
+                        y2={toSvgY(1)}
+                        stroke="rgba(255, 255, 255, 0.2)"
+                        strokeDasharray="4 4"
+                    />
+                    {/* Input deadzone zero-floor segment & activation step */}
+                    {curve.input_min > 0 && (
+                        <line
+                            x1={toSvgX(0)}
+                            y1={toSvgY(0)}
+                            x2={toSvgX(curve.input_min)}
+                            y2={toSvgY(0)}
+                            stroke={tokens.colorBrandStroke1}
+                            strokeWidth="2.2"
+                        />
+                    )}
+                    {curve.output_min > 0 && (
+                        <line
+                            x1={p0.x}
+                            y1={toSvgY(0)}
+                            x2={p0.x}
+                            y2={p0.y}
+                            stroke={tokens.colorBrandStroke1}
+                            strokeWidth="1.5"
+                            strokeDasharray="3 3"
+                        />
+                    )}
+                    {/* Input saturation ceiling segment */}
+                    {curve.input_max < 1 && (
+                        <line
+                            x1={p3.x}
+                            y1={p3.y}
+                            x2={toSvgX(1)}
+                            y2={p3.y}
+                            stroke={tokens.colorBrandStroke1}
+                            strokeWidth="2.2"
+                        />
+                    )}
+                    {/* Tangent lines */}
+                    <line x1={p0.x} y1={p0.y} x2={h1.x} y2={h1.y} stroke="rgba(255, 255, 255, 0.35)" strokeWidth="1.2" />
+                    <line x1={p3.x} y1={p3.y} x2={h2.x} y2={h2.y} stroke="rgba(255, 255, 255, 0.35)" strokeWidth="1.2" />
+                    {/* Active Bézier response curve */}
+                    <path d={activePath} fill="none" stroke={tokens.colorBrandStroke1} strokeWidth="2.5" strokeLinecap="round" />
+                    {/* Endpoints */}
+                    <circle cx={p0.x} cy={p0.y} r="3.5" fill={tokens.colorBrandForeground1} />
+                    <circle cx={p3.x} cy={p3.y} r="3.5" fill={tokens.colorBrandForeground1} />
+                    {/* Draggable control handles */}
+                    {[
+                        { idx: 1, pt: h1 },
+                        { idx: 2, pt: h2 },
+                    ].map(({ idx, pt }) => (
+                        <circle
+                            key={idx}
+                            cx={pt.x}
+                            cy={pt.y}
+                            r={dragging === idx ? 8 : 6.5}
+                            fill={tokens.colorNeutralBackground1}
+                            stroke={tokens.colorBrandStroke1}
+                            strokeWidth="2.5"
+                            tabIndex={0}
+                            role="slider"
+                            aria-label={`Control point ${idx}`}
+                            style={{ cursor: dragging === idx ? "grabbing" : "grab" }}
+                            onPointerDown={(e) => {
+                                e.stopPropagation();
+                                e.currentTarget.setPointerCapture(e.pointerId);
+                                setDragging(idx);
+                            }}
+                            onKeyDown={(e) => onHandleKeyDown(idx, e)}
+                        />
+                    ))}
+                </svg>
+            </div>
+            <div
+                style={{
+                    display: "flex",
+                    justifyContent: "space-between",
+                    width: "228px",
+                    marginLeft: "44px",
+                    fontSize: "11px",
+                    color: tokens.colorNeutralForeground3,
+                }}
+            >
+                <span>0%</span>
+                <span>{t("curveAxisInput")}</span>
+                <span>100%</span>
+            </div>
+        </div>
+    );
+}

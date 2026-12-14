@@ -15,12 +15,13 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::{broadcast, Mutex};
+use tokio::sync::{broadcast, watch, Mutex};
 use tokio::task::JoinHandle;
 
 use penflow_core::inject::binding::{
     key_combo, key_from_name, Binding as CoreBinding, MouseButtonKind, PenButtonProfile,
 };
+use penflow_core::inject::pressure::PressureCurve;
 use penflow_core::Engine;
 use penflow_server::{
     Session, SessionConfig, SessionError, SessionEvent, VddController, VddSettingsWriter,
@@ -80,6 +81,9 @@ pub struct Service {
     /// call `current()` for the latest snapshot.
     events: broadcast::Sender<ServiceState>,
     settings: SharedSettings,
+    /// Live pressure-curve channel subscribed to by each session so curve
+    /// drags and saves take effect immediately without reconnecting.
+    pressure_curve_tx: watch::Sender<PressureCurve>,
 }
 
 struct Inner {
@@ -95,6 +99,12 @@ struct Inner {
 impl Service {
     pub fn new(settings: SharedSettings) -> Self {
         let (tx, _) = broadcast::channel(16);
+        let initial_curve = settings
+            .read()
+            .expect("settings poisoned")
+            .pressure_curve
+            .to_core();
+        let (pressure_curve_tx, _) = watch::channel(initial_curve);
         Self {
             lifecycle: Mutex::new(()),
             inner: Mutex::new(Inner {
@@ -104,7 +114,13 @@ impl Service {
             }),
             events: tx,
             settings,
+            pressure_curve_tx,
         }
+    }
+
+    /// Push a new pressure curve to any active session immediately.
+    pub fn update_pressure_curve(&self, curve: PressureCurve) {
+        let _ = self.pressure_curve_tx.send(curve);
     }
 
     /// Subscribe to state-transition events. Each subscriber gets every
@@ -232,7 +248,7 @@ impl Service {
             self.emit(ServiceState::Listening).await;
 
             eprintln!("[service] building session config (VDD detect…)");
-            let cfg = build_session_config(&self.settings);
+            let cfg = build_session_config(&self.settings, self.pressure_curve_tx.subscribe());
             eprintln!(
                 "[service] session config: fallback={}x{}@{} codec={:?} vdd={}",
                 cfg.monitor.width,
@@ -397,7 +413,10 @@ fn pick_capture_monitor(
         .cloned()
 }
 
-fn build_session_config(settings: &SharedSettings) -> SessionConfig {
+fn build_session_config(
+    settings: &SharedSettings,
+    pressure_curve_watch: watch::Receiver<PressureCurve>,
+) -> SessionConfig {
     let s = settings.read().expect("settings poisoned").clone();
 
     // Duplicate captures the user's primary monitor directly, so the
@@ -500,6 +519,8 @@ fn build_session_config(settings: &SharedSettings) -> SessionConfig {
         // Disable-touch is exposed only in the Duplicate options card.
         disable_touch: s.disable_touch && matches!(s.topology, settings::TopologyMode::Duplicate),
         pen_profile: build_pen_profile(&s.bindings),
+        pressure_curve: s.pressure_curve.to_core(),
+        pressure_curve_watch: Some(pressure_curve_watch),
         injector_factory: None,
         // Opt-in input recording for bug reports; see penflow-server::trace.
         input_trace: std::env::var_os("PENFLOW_INPUT_TRACE").map(Into::into),

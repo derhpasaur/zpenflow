@@ -206,6 +206,12 @@ pub struct SessionConfig {
     /// in `service.rs::build_session_config` so the saved bindings
     /// actually reach the synthetic-pointer layer (issue #6).
     pub pen_profile: penflow_core::inject::binding::PenButtonProfile,
+    /// Pen pressure response curve + input/output deadzones.
+    pub pressure_curve: penflow_core::inject::pressure::PressureCurve,
+    /// Optional live-update stream for `pressure_curve`. When `Some`,
+    /// `read_loop` applies updates immediately without tearing down the session.
+    pub pressure_curve_watch:
+        Option<tokio::sync::watch::Receiver<penflow_core::inject::pressure::PressureCurve>>,
     /// Builds the per-session input injector. `None` = the production
     /// Win32 injector. Tests and headless runs pass a factory that wraps a
     /// `RecordingSink`, so a whole session can run without touching the
@@ -295,6 +301,8 @@ impl Default for SessionConfig {
             screen_off: false,
             disable_touch: false,
             pen_profile: penflow_core::inject::binding::PenButtonProfile::default(),
+            pressure_curve: penflow_core::inject::pressure::PressureCurve::default(),
+            pressure_curve_watch: None,
             injector_factory: None,
             input_trace: None,
         }
@@ -779,12 +787,18 @@ impl Session {
         // The injector sets PER_MONITOR_AWARE_V2 process-wide, so captured
         // and injected coordinates are both physical pixels.
         let injector = Arc::new(Mutex::new(self.make_injector()?));
+        let mut pressure_curve_watch = self.cfg.pressure_curve_watch.clone();
         {
             let mut inj = injector.lock().await;
             inj.set_release_bindings_on_leave(
                 android.protocol_version >= CLIENT_PROTOCOL_REAL_LEAVE,
             );
             inj.set_pen_profile(self.cfg.pen_profile.clone());
+            let initial_curve = pressure_curve_watch
+                .as_mut()
+                .map(|rx| *rx.borrow_and_update())
+                .unwrap_or(self.cfg.pressure_curve);
+            inj.set_pressure_curve(initial_curve);
         }
         let can_restart = android.protocol_version >= CLIENT_PROTOCOL_STREAM_RESTART;
         let mut restarts = Restarts::default();
@@ -919,6 +933,7 @@ impl Session {
                         link.session_start,
                         self.cfg.disable_touch,
                         android.protocol_version,
+                        pressure_curve_watch.take(),
                     )));
                 }
                 (None, None) => unreachable!("the reader is taken with the first stream"),
@@ -1051,12 +1066,18 @@ impl Session {
         // The injector sets PER_MONITOR_AWARE_V2 process-wide; build it
         // before re-enumerating, or DXGI reports DIPs on scaled displays.
         let injector = Arc::new(Mutex::new(self.make_injector()?));
+        let mut pressure_curve_watch = self.cfg.pressure_curve_watch.clone();
         {
             let mut inj = injector.lock().await;
             inj.set_pen_profile(self.cfg.pen_profile.clone());
             inj.set_release_bindings_on_leave(
                 android.protocol_version >= CLIENT_PROTOCOL_REAL_LEAVE,
             );
+            let initial_curve = pressure_curve_watch
+                .as_mut()
+                .map(|rx| *rx.borrow_and_update())
+                .unwrap_or(self.cfg.pressure_curve);
+            inj.set_pressure_curve(initial_curve);
         }
         let monitor = match Engine::list_monitors() {
             Ok(mons) => mons
@@ -1144,6 +1165,7 @@ impl Session {
             link.session_start,
             self.cfg.disable_touch,
             android.protocol_version,
+            pressure_curve_watch,
         );
         let _arrangement = arrangement;
         tokio::select! {
@@ -1600,6 +1622,19 @@ pub fn touch_points_from_event(te: &TouchEvent, coords: &AffineTransform) -> Vec
         .collect()
 }
 
+async fn wait_curve_change(
+    rx: &mut Option<tokio::sync::watch::Receiver<penflow_core::inject::pressure::PressureCurve>>,
+) -> penflow_core::inject::pressure::PressureCurve {
+    if let Some(r) = rx.as_mut() {
+        if r.changed().await.is_ok() {
+            return *r.borrow_and_update();
+        }
+        // Sender dropped: disarm so future select! iterations stay parked.
+        *rx = None;
+    }
+    std::future::pending().await
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
     mut reader: R,
@@ -1611,6 +1646,9 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
     session_start: Instant,
     disable_touch: bool,
     client_protocol: u8,
+    mut pressure_curve: Option<
+        tokio::sync::watch::Receiver<penflow_core::inject::pressure::PressureCurve>,
+    >,
 ) -> Result<(), SessionError> {
     // Frames are read on their own task: `read_frame` is not cancel-safe, so
     // it can't sit in a `select!` next to the leave-filter timer.
@@ -1648,6 +1686,10 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
         let deadline = leave_filter.deadline();
         let next = tokio::select! {
             r = frame_rx.recv() => r,
+            curve = wait_curve_change(&mut pressure_curve) => {
+                injector.lock().await.set_pressure_curve(curve);
+                continue;
+            }
             _ = tokio::time::sleep_until(deadline.unwrap_or_else(Instant::now).into()),
                 if deadline.is_some() =>
             {

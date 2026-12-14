@@ -33,6 +33,10 @@ pub struct Settings {
     /// button 2, slot 2 = tertiary). Mirrors `Binding` in design.md §6.6.
     #[serde(default)]
     pub bindings: PenBindings,
+    /// Pen pressure response curve and input/output deadzones. Applied live
+    /// to active sessions as well as persisted across restarts.
+    #[serde(default)]
+    pub pressure_curve: PressureCurveSettings,
     /// Run on Windows logon. Implemented by writing the executable path
     /// to `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
     #[serde(default)]
@@ -79,6 +83,7 @@ impl Default for Settings {
             fps: default_fps(),
             codec: default_codec(),
             bindings: PenBindings::default(),
+            pressure_curve: PressureCurveSettings::default(),
             autostart: false,
             run_as_admin: false,
             hud_enabled: default_hud_enabled(),
@@ -197,8 +202,113 @@ impl DisplayResolution {
     }
 }
 
+/// Serializable shadow of `penflow_core::inject::pressure::PressureCurve`.
+/// Keeps `serde` out of `penflow-core` while round-tripping cleanly in
+/// `settings.json` and Tauri IPC commands.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+pub struct PressureCurveSettings {
+    #[serde(default = "default_curve_x1")]
+    pub x1: f32,
+    #[serde(default = "default_curve_y1")]
+    pub y1: f32,
+    #[serde(default = "default_curve_x2")]
+    pub x2: f32,
+    #[serde(default = "default_curve_y2")]
+    pub y2: f32,
+    #[serde(default)]
+    pub input_min: f32,
+    #[serde(default = "default_curve_max")]
+    pub input_max: f32,
+    #[serde(default)]
+    pub output_min: f32,
+    #[serde(default = "default_curve_max")]
+    pub output_max: f32,
+}
+
+fn default_curve_x1() -> f32 {
+    0.25
+}
+fn default_curve_y1() -> f32 {
+    0.25
+}
+fn default_curve_x2() -> f32 {
+    0.75
+}
+fn default_curve_y2() -> f32 {
+    0.75
+}
+fn default_curve_max() -> f32 {
+    1.0
+}
+
+impl Default for PressureCurveSettings {
+    fn default() -> Self {
+        Self {
+            x1: default_curve_x1(),
+            y1: default_curve_y1(),
+            x2: default_curve_x2(),
+            y2: default_curve_y2(),
+            input_min: 0.0,
+            input_max: default_curve_max(),
+            output_min: 0.0,
+            output_max: default_curve_max(),
+        }
+    }
+}
+
+impl PressureCurveSettings {
+    pub fn validate(self) -> Result<(), String> {
+        let fields = [
+            ("x1", self.x1),
+            ("y1", self.y1),
+            ("x2", self.x2),
+            ("y2", self.y2),
+            ("input_min", self.input_min),
+            ("input_max", self.input_max),
+            ("output_min", self.output_min),
+            ("output_max", self.output_max),
+        ];
+        for (name, v) in fields {
+            if !v.is_finite() || !(0.0..=1.0).contains(&v) {
+                return Err(format!(
+                    "pressure_curve.{name} must be between 0.0 and 1.0"
+                ));
+            }
+        }
+        if self.input_max - self.input_min < 0.009 {
+            return Err(
+                "pressure_curve.input_max must be at least 0.01 above input_min".into(),
+            );
+        }
+        if self.output_min > self.output_max {
+            return Err("pressure_curve.output_min must not exceed output_max".into());
+        }
+        Ok(())
+    }
+
+    pub fn to_core(self) -> penflow_core::inject::pressure::PressureCurve {
+        penflow_core::inject::pressure::PressureCurve::new(
+            self.x1,
+            self.y1,
+            self.x2,
+            self.y2,
+            self.input_min,
+            self.input_max,
+            self.output_min,
+            self.output_max,
+        )
+    }
+}
+
+impl From<PressureCurveSettings> for penflow_core::inject::pressure::PressureCurve {
+    fn from(c: PressureCurveSettings) -> Self {
+        c.to_core()
+    }
+}
+
 pub fn validate(s: &Settings) -> Result<(), String> {
-    s.vdd_resolution.validate()
+    s.vdd_resolution.validate()?;
+    s.pressure_curve.validate()
 }
 
 /// Local serializable shadow of `penflow_core::encoder::Codec`. Wrapper
@@ -638,5 +748,47 @@ mod tests {
         let p = parse_lenient(&json);
         assert!(p.clean, "reset fields: {:?}", p.reset);
         assert!(matches!(p.settings.bindings.button_0, Binding::Barrel));
+    }
+
+    #[test]
+    fn pressure_curve_defaults_for_legacy_json_and_round_trips() {
+        // Legacy settings.json without `pressure_curve` parses cleanly to linear defaults.
+        let p = parse_lenient(br#"{"fps": 120}"#);
+        assert!(p.clean && p.reset.is_empty());
+        assert_eq!(p.settings.pressure_curve, PressureCurveSettings::default());
+
+        let mut s = Settings::default();
+        s.pressure_curve = PressureCurveSettings {
+            x1: 0.15,
+            y1: 0.45,
+            x2: 0.45,
+            y2: 0.85,
+            input_min: 0.05,
+            input_max: 0.90,
+            output_min: 0.10,
+            output_max: 0.95,
+        };
+        validate(&s).expect("custom curve should validate");
+        let json = serde_json::to_vec(&s).unwrap();
+        let p = parse_lenient(&json);
+        assert!(p.clean, "reset fields: {:?}", p.reset);
+        assert_eq!(p.settings.pressure_curve, s.pressure_curve);
+    }
+
+    #[test]
+    fn pressure_curve_validation_rejects_inverted_and_oob_ranges() {
+        let mut c = PressureCurveSettings::default();
+        c.x1 = 1.5;
+        assert!(c.validate().is_err());
+
+        let mut c = PressureCurveSettings::default();
+        c.input_min = 0.6;
+        c.input_max = 0.6;
+        assert!(c.validate().is_err());
+
+        let mut c = PressureCurveSettings::default();
+        c.output_min = 0.8;
+        c.output_max = 0.2;
+        assert!(c.validate().is_err());
     }
 }

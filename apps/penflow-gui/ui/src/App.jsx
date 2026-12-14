@@ -21,6 +21,12 @@ import {
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { resolveLanguage, translator } from "./i18n.js";
+import PressureCurveEditor, {
+    DEFAULT_PRESSURE_CURVE,
+    CURVE_PRESETS,
+    curvePresetKey,
+    normalizeCurve,
+} from "./PressureCurveEditor.jsx";
 import pkg from "../package.json";
 
 // Surfaces are translucent so the window's Mica backdrop shows through
@@ -856,8 +862,39 @@ function BindingRow({ label, slot, onChange, t, styles }) {
 }
 
 function PenPage({ ctx }) {
-    const { t, styles, slots, setSlots } = ctx;
+    const { t, styles, slots, setSlots, settings, setSettings, previewPressureCurve } = ctx;
     const labels = [t("button1"), t("button2"), t("button3")];
+    const curve = normalizeCurve(settings.pressure_curve);
+    const presetKey = curvePresetKey(curve);
+    const presetOptions = [
+        ...CURVE_PRESETS.map((p) => ({ key: p.key, label: t(p.labelKey) })),
+        { key: "custom", label: t("curveCustom") },
+    ];
+    const presetLabel = (presetOptions.find((p) => p.key === presetKey) ?? presetOptions[presetOptions.length - 1]).label;
+
+    const setCurveOnly = (next) => {
+        setSettings((prev) => ({ ...prev, pressure_curve: next }));
+    };
+
+    const applyCurve = (next) => {
+        previewPressureCurve(next);
+        setCurveOnly(next);
+    };
+
+    const onSelectPreset = (key) => {
+        const preset = CURVE_PRESETS.find((p) => p.key === key);
+        if (!preset) return;
+        applyCurve({
+            ...DEFAULT_PRESSURE_CURVE,
+            x1: preset.x1,
+            y1: preset.y1,
+            x2: preset.x2,
+            y2: preset.y2,
+        });
+    };
+
+    const pct = (v) => `${Math.round(v * 100)}%`;
+
     return (
         <>
             <h1 className={styles.pageTitle}>{t("navPen")}</h1>
@@ -878,6 +915,102 @@ function PenPage({ ctx }) {
                     />
                 ))}
             </section>
+            <section className={styles.card}>
+                <Row title={t("pressureCurve")} desc={t("pressureCurveDesc")} styles={styles}>
+                    <Dropdown
+                        aria-label={t("pressureCurve")}
+                        className={styles.dropdown}
+                        value={presetLabel}
+                        selectedOptions={[presetKey]}
+                        onOptionSelect={(_, d) => onSelectPreset(d.optionValue)}
+                    >
+                        {CURVE_PRESETS.map((p) => (
+                            <Option key={p.key} value={p.key}>{t(p.labelKey)}</Option>
+                        ))}
+                        {presetKey === "custom" && (
+                            <Option value="custom">{t("curveCustom")}</Option>
+                        )}
+                    </Dropdown>
+                    <Button onClick={() => applyCurve({ ...DEFAULT_PRESSURE_CURVE })}>
+                        {t("resetCurve")}
+                    </Button>
+                </Row>
+                <div style={{ borderBottom: `1px solid ${tokens.colorNeutralStroke2}` }}>
+                    <PressureCurveEditor
+                        curve={curve}
+                        onPreview={previewPressureCurve}
+                        onChange={setCurveOnly}
+                        t={t}
+                    />
+                </div>
+                <Row title={t("inputDeadzone")} desc={t("inputDeadzoneDesc")} styles={styles}>
+                    <Slider
+                        aria-label={t("inputDeadzone")}
+                        className={styles.slider}
+                        min={0}
+                        max={95}
+                        step={1}
+                        value={Math.round(curve.input_min * 100)}
+                        onChange={(_, d) => {
+                            const v = Number((d.value / 100).toFixed(2));
+                            const input_max = Math.max(curve.input_max, Math.min(1, Number((v + 0.01).toFixed(2))));
+                            applyCurve({ ...curve, input_min: v, input_max });
+                        }}
+                    />
+                    <span className={styles.sliderValue}>{pct(curve.input_min)}</span>
+                </Row>
+                <Row title={t("inputSaturation")} desc={t("inputSaturationDesc")} styles={styles}>
+                    <Slider
+                        aria-label={t("inputSaturation")}
+                        className={styles.slider}
+                        min={5}
+                        max={100}
+                        step={1}
+                        value={Math.round(curve.input_max * 100)}
+                        onChange={(_, d) => {
+                            const v = Number((d.value / 100).toFixed(2));
+                            const input_min = Math.min(curve.input_min, Math.max(0, Number((v - 0.01).toFixed(2))));
+                            applyCurve({ ...curve, input_min, input_max: v });
+                        }}
+                    />
+                    <span className={styles.sliderValue}>{pct(curve.input_max)}</span>
+                </Row>
+                <Row title={t("outputMin")} desc={t("outputMinDesc")} styles={styles}>
+                    <Slider
+                        aria-label={t("outputMin")}
+                        className={styles.slider}
+                        min={0}
+                        max={100}
+                        step={1}
+                        value={Math.round(curve.output_min * 100)}
+                        onChange={(_, d) => {
+                            const v = Number((d.value / 100).toFixed(2));
+                            const output_max = Math.max(curve.output_max, v);
+                            applyCurve({ ...curve, output_min: v, output_max });
+                        }}
+                    />
+                    <span className={styles.sliderValue}>{pct(curve.output_min)}</span>
+                </Row>
+                <Row title={t("outputMax")} desc={t("outputMaxDesc")} styles={styles}>
+                    <Slider
+                        aria-label={t("outputMax")}
+                        className={styles.slider}
+                        min={0}
+                        max={100}
+                        step={1}
+                        value={Math.round(curve.output_max * 100)}
+                        onChange={(_, d) => {
+                            const v = Number((d.value / 100).toFixed(2));
+                            const output_min = Math.min(curve.output_min, v);
+                            applyCurve({ ...curve, output_min, output_max: v });
+                        }}
+                    />
+                    <span className={styles.sliderValue}>{pct(curve.output_max)}</span>
+                </Row>
+            </section>
+            <div className={styles.footer}>
+                <span>{t("applyImmediate")}</span>
+            </div>
         </>
     );
 }
@@ -1092,6 +1225,12 @@ export default function App() {
         await invoke("start_service");
     }, [persistSettings]);
 
+    // Live-push pressure curve edits to any running session without waiting
+    // for the 400 ms debounced disk save.
+    const previewPressureCurve = useCallback((curve) => {
+        invoke("preview_pressure_curve", { curve }).catch(() => {});
+    }, []);
+
     if (!settings) {
         return (
             <div style={{ padding: 28 }}>
@@ -1180,7 +1319,7 @@ export default function App() {
 
     const ctx = {
         t, styles, status, settings, setSettings, slots, setSlots, lastError,
-        elevated, onToggle, onConnect, Banners, Footer,
+        elevated, onToggle, onConnect, previewPressureCurve, Banners, Footer,
     };
     const current = PAGES.find((p) => p.id === page) ?? PAGES[0];
 

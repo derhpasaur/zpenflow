@@ -28,6 +28,7 @@ use windows::Win32::UI::Input::Pointer::{
 use crate::error::EngineResult;
 
 use super::binding::{Binding, MouseButtonKind, PenButtonProfile};
+use super::pressure::PressureCurve;
 use super::vmulti::VMultiPenSample;
 use super::{PenSample, TouchPoint};
 
@@ -150,8 +151,9 @@ pub struct InputModel {
     /// Last emitted pen position, for synthesising a terminal frame.
     last_pen_sample: Option<PenSample>,
 
-    // pen buttons
+    // pen buttons + pressure shaping
     pen_profile: PenButtonProfile,
+    pressure_curve: PressureCurve,
     last_pen_buttons: u8,
 
     /// Release held bindings when the pen leaves proximity. Only safe when
@@ -185,6 +187,7 @@ impl InputModel {
             last_pen_in_contact: false,
             last_pen_sample: None,
             pen_profile: PenButtonProfile::default(),
+            pressure_curve: PressureCurve::default(),
             last_pen_buttons: 0,
             release_on_leave: false,
             last_touch_pos: BTreeMap::new(),
@@ -207,6 +210,14 @@ impl InputModel {
 
     pub fn pen_profile(&self) -> &PenButtonProfile {
         &self.pen_profile
+    }
+
+    pub fn pressure_curve(&self) -> PressureCurve {
+        self.pressure_curve
+    }
+
+    pub fn set_pressure_curve(&mut self, curve: PressureCurve) {
+        self.pressure_curve = curve;
     }
 
     /// Barrel bits whose binding is currently "held" from the OS's view.
@@ -268,6 +279,24 @@ impl InputModel {
 
     /// One pen sample.
     pub fn pen(&mut self, sample: &PenSample) -> Vec<OsAction> {
+        let mut sample = *sample;
+        if sample.in_range && sample.in_contact {
+            let mapped = self.pressure_curve.eval(sample.pressure);
+            let (input_min, _) = self.pressure_curve.input_deadzone();
+            if input_min > 0.0 && mapped <= 0.0 {
+                // Sub-threshold touch (pressure <= input_min): suppress contact
+                // into hover so Windows Ink / drawing apps do not register a
+                // zero-pressure stroke down-event.
+                sample.in_contact = false;
+                sample.pressure = 0.0;
+            } else {
+                sample.pressure = mapped;
+            }
+        } else {
+            sample.pressure = 0.0;
+        }
+        let sample = &sample;
+
         let mut out = Vec::new();
         self.dispatch_pen_buttons(sample, &mut out);
 

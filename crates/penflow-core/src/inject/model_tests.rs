@@ -846,3 +846,115 @@ fn vmulti_hover_eraser_toggle_emits_proximity_flush_on_press_and_release() {
     assert!(!r[0].in_range && r[0].inverted && !r[0].eraser && !r[0].tip_down);
     assert!(r[1].in_range && !r[1].inverted && !r[1].eraser && !r[1].tip_down);
 }
+
+// ------------------------------------------------- pressure curve
+
+#[test]
+fn vmulti_pressure_curve_remaps_soft_and_firm_pressure() {
+    let mut m = InputModel::new(PenBackendKind::VMulti);
+
+    let r_lin = vmulti_reports(&m.pen(&down(10, 10, 0)));
+    assert_eq!(r_lin.len(), 1);
+    assert!(r_lin[0].tip_down);
+    assert_eq!(r_lin[0].pressure, (0.5_f32 * 16383.0).round() as u16);
+
+    let soft = PressureCurve::soft();
+    m.set_pressure_curve(soft);
+    let r_soft = vmulti_reports(&m.pen(&moved(11, 11, 0)));
+    assert_eq!(r_soft.len(), 1);
+    assert_eq!(r_soft[0].pressure, (soft.eval(0.5) * 16383.0).round() as u16);
+    assert!(r_soft[0].pressure > r_lin[0].pressure);
+
+    let firm = PressureCurve::firm();
+    m.set_pressure_curve(firm);
+    let r_firm = vmulti_reports(&m.pen(&moved(12, 12, 0)));
+    assert_eq!(r_firm.len(), 1);
+    assert_eq!(r_firm[0].pressure, (firm.eval(0.5) * 16383.0).round() as u16);
+    assert!(r_firm[0].pressure < r_lin[0].pressure);
+}
+
+#[test]
+fn synthetic_pointer_pressure_curve_scales_output_range() {
+    let mut m = InputModel::new(PenBackendKind::SyntheticPointer);
+    let curve = PressureCurve::new(0.25, 0.25, 0.75, 0.75, 0.0, 1.0, 0.25, 0.75);
+    m.set_pressure_curve(curve);
+
+    let f_full = pen_frames(&m.pen(&sample(1, 10, 10, 1.0, 0)));
+    assert_eq!(f_full.len(), 1);
+    assert!(has(f_full[0].flags, POINTER_FLAG_INCONTACT | POINTER_FLAG_DOWN));
+    assert_eq!(f_full[0].pressure, (0.75_f32 * 1024.0).round() as u32);
+
+    let f_mid = pen_frames(&m.pen(&sample(2, 11, 11, 0.5, 0)));
+    assert_eq!(f_mid.len(), 1);
+    assert!(has(f_mid[0].flags, POINTER_FLAG_INCONTACT));
+    assert_eq!(f_mid[0].pressure, (0.50_f32 * 1024.0).round() as u32);
+}
+
+#[test]
+fn input_deadzone_suppresses_contact_into_hover_on_both_backends() {
+    let curve = PressureCurve::new(0.25, 0.25, 0.75, 0.75, 0.20, 0.80, 0.0, 1.0);
+
+    // VMulti backend
+    let mut vm = InputModel::new(PenBackendKind::VMulti);
+    vm.set_pressure_curve(curve);
+
+    let r1 = vmulti_reports(&vm.pen(&sample(1, 10, 10, 0.15, 0)));
+    assert_eq!(r1.len(), 1);
+    assert!(r1[0].in_range && !r1[0].tip_down && r1[0].pressure == 0);
+    assert!(!vm.pen_in_contact());
+
+    let r2 = vmulti_reports(&vm.pen(&sample(2, 11, 11, 0.50, 0)));
+    assert_eq!(r2.len(), 1);
+    assert!(r2[0].in_range && r2[0].tip_down);
+    assert_eq!(r2[0].pressure, (curve.eval(0.50) * 16383.0).round() as u16);
+    assert!(vm.pen_in_contact());
+
+    let r3 = vmulti_reports(&vm.pen(&sample(2, 12, 12, 0.10, 0)));
+    assert_eq!(r3.len(), 1);
+    assert!(r3[0].in_range && !r3[0].tip_down && r3[0].pressure == 0);
+    assert!(!vm.pen_in_contact());
+
+    // SyntheticPointer backend
+    let mut sp = InputModel::new(PenBackendKind::SyntheticPointer);
+    sp.set_pressure_curve(curve);
+
+    let f1 = pen_frames(&sp.pen(&sample(1, 10, 10, 0.15, 0)));
+    assert_eq!(f1.len(), 1);
+    assert!(has(f1[0].flags, POINTER_FLAG_INRANGE | POINTER_FLAG_NEW));
+    assert!(!has(f1[0].flags, POINTER_FLAG_INCONTACT));
+    assert_eq!(f1[0].pressure, 0);
+    assert!(!sp.pen_in_contact());
+
+    let f2 = pen_frames(&sp.pen(&sample(2, 11, 11, 0.50, 0)));
+    assert_eq!(f2.len(), 1);
+    assert!(has(f2[0].flags, POINTER_FLAG_INCONTACT | POINTER_FLAG_DOWN));
+    assert_eq!(f2[0].pressure, (curve.eval(0.50) * 1024.0).round() as u32);
+    assert!(sp.pen_in_contact());
+
+    let f3 = pen_frames(&sp.pen(&sample(2, 12, 12, 0.10, 0)));
+    assert_eq!(f3.len(), 1);
+    assert!(has(f3[0].flags, POINTER_FLAG_UP));
+    assert!(!has(f3[0].flags, POINTER_FLAG_INCONTACT));
+    assert_eq!(f3[0].pressure, 0);
+    assert!(!sp.pen_in_contact());
+}
+
+#[test]
+fn input_injector_set_pressure_curve_updates_mid_stroke() {
+    let sink = RecordingSink::new();
+    let mut inj = InputInjector::with_sink(PenBackendKind::VMulti, Box::new(sink.clone()));
+
+    inj.inject_pen(&down(10, 10, 0)).unwrap();
+    let before = vmulti_reports(&sink.take());
+    assert_eq!(before.len(), 1);
+    assert!(before[0].tip_down);
+
+    let soft = PressureCurve::soft();
+    inj.set_pressure_curve(soft);
+    inj.inject_pen(&moved(11, 11, 0)).unwrap();
+    let after = vmulti_reports(&sink.take());
+    assert_eq!(after.len(), 1);
+    assert!(after[0].in_range && after[0].tip_down);
+    assert_eq!(after[0].pressure, (soft.eval(0.5) * 16383.0).round() as u16);
+    assert!(after[0].pressure > before[0].pressure);
+}

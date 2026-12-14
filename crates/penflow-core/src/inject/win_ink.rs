@@ -59,6 +59,7 @@ use super::binding::{MouseButtonKind, PenButtonProfile};
 use super::model::{
     InputModel, InputSink, OsAction, PenBackendKind, SyntheticPenFrame, TouchFrame,
 };
+use super::pressure::PressureCurve;
 use super::vmulti::VMultiPen;
 use super::{PenSample, TouchPoint};
 
@@ -113,6 +114,12 @@ impl InputInjector {
     pub fn set_pen_profile(&mut self, profile: PenButtonProfile) {
         let actions = self.model.set_pen_profile(profile);
         let _ = self.apply(&actions);
+    }
+
+    /// Replace the active pen pressure response curve. Takes effect on the
+    /// next pen sample without touching button or pointer lifecycle state.
+    pub fn set_pressure_curve(&mut self, curve: PressureCurve) {
+        self.model.set_pressure_curve(curve);
     }
 
     /// Release held bindings when the pen leaves proximity. Enable only for
