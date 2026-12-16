@@ -59,11 +59,12 @@ use windows::Win32::Devices::DeviceAndDriverInstallation::{
 };
 use windows::Win32::Devices::Display::{
     DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QueryDisplayConfig, SetDisplayConfig,
-    DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME, DISPLAYCONFIG_DEVICE_INFO_HEADER,
-    DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_TARGET_DEVICE_NAME,
-    QDC_ALL_PATHS, QDC_ONLY_ACTIVE_PATHS, SDC_ALLOW_CHANGES, SDC_APPLY, SDC_SAVE_TO_DATABASE,
-    SDC_TOPOLOGY_EXTEND, SDC_USE_SUPPLIED_DISPLAY_CONFIG, SDC_VIRTUAL_MODE_AWARE,
-    SDC_VIRTUAL_REFRESH_RATE_AWARE, SET_DISPLAY_CONFIG_FLAGS,
+    DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
+    DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO,
+    DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TARGET_DEVICE_NAME, QDC_ALL_PATHS,
+    QDC_ONLY_ACTIVE_PATHS, SDC_ALLOW_CHANGES, SDC_APPLY, SDC_SAVE_TO_DATABASE, SDC_TOPOLOGY_EXTEND,
+    SDC_USE_SUPPLIED_DISPLAY_CONFIG, SDC_VIRTUAL_MODE_AWARE, SDC_VIRTUAL_REFRESH_RATE_AWARE,
+    SET_DISPLAY_CONFIG_FLAGS,
 };
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, HANDLE, HWND, LUID,
@@ -347,6 +348,12 @@ impl VddController {
         &self.friendly_name
     }
 
+    /// Returns `true` when Configuration Manager currently reports this device
+    /// in `CM_PROB_DISABLED`. Read-only; does not require elevation.
+    pub fn is_disabled(&self) -> Result<bool, VddError> {
+        devnode_is_disabled(&self.instance_id)
+    }
+
     /// Build a controller for an explicit instance id. Bypasses
     /// `detect()`'s heuristic; useful from the helper sub-mode where we
     /// receive the id verbatim from argv.
@@ -417,16 +424,20 @@ impl VddController {
     /// later signal it on `Drop`/`disable()` — keeping us at one UAC
     /// prompt total instead of one for enable + one for disable.
     pub fn enable(&mut self) -> Result<(), VddError> {
-        if self.pre_enable_monitor_keys.is_none() {
-            self.pre_enable_monitor_keys = snapshot_attached_monitor_keys().ok();
-        }
         if is_process_elevated() {
+            ensure_disabled_before_enable(&self.instance_id, None)?;
+            if self.pre_enable_monitor_keys.is_none() {
+                self.pre_enable_monitor_keys = snapshot_attached_monitor_keys().ok();
+            }
             devcon_action("enable", &self.instance_id)?;
             verify_devnode_started(&self.instance_id)?;
         } else if self.resident.is_none() {
+            if self.pre_enable_monitor_keys.is_none() {
+                self.pre_enable_monitor_keys = snapshot_attached_monitor_keys().ok();
+            }
             self.resident = Some(spawn_resident_helper(&self.instance_id)?);
-            // The helper does devcon enable in its own elevated context.
-            // Caller (session.rs) follows up with
+            // The helper does Disable-before-Enable (if needed) + devcon enable
+            // in its own elevated context. Caller (session.rs) follows up with
             // `wait_for_virtual_monitor()` which DXGI-polls until the
             // virtual monitor actually appears, so we don't need a
             // separate "enable done" signal.
@@ -434,6 +445,9 @@ impl VddController {
             // Already running. Re-enable in resident mode is not yet
             // supported (would need a second signal); fall back to the
             // old per-call helper which costs another UAC prompt.
+            if self.pre_enable_monitor_keys.is_none() {
+                self.pre_enable_monitor_keys = snapshot_attached_monitor_keys().ok();
+            }
             run_helper_elevated("enable", &self.instance_id)?;
         }
         self.enabled = true;
@@ -581,17 +595,10 @@ pub async fn wait_for_virtual_monitor(
                             all_seen.push(label);
                         }
                     }
-                    if let Some(m) = mons.into_iter().find(|m| {
-                        if !m.attached_to_desktop || m.adapter_is_software {
-                            return false;
-                        }
-                        if m.looks_virtual {
-                            return true;
-                        }
-                        baseline_attached_keys
-                            .map(|keys| !keys.iter().any(|k| k == &monitor_key(m)))
-                            .unwrap_or(false)
-                    }) {
+                    let vdd_gdi_names = active_vdd_gdi_device_names();
+                    if let Some(m) =
+                        pick_virtual_monitor(mons, &vdd_gdi_names, baseline_attached_keys)
+                    {
                         return Ok(m);
                     }
                 }
@@ -631,21 +638,66 @@ pub async fn wait_for_virtual_monitor(
 /// Snapshot the outputs that are already attached before enabling VDD.
 /// The MTT VDD presents as a generic DXGI output name (`\\.\DISPLAY27`)
 /// on the physical GPU, so after topology extension the reliable signal is
-/// "new attached output", not "name contains VDD".
+/// DisplayConfig target matching backed up by a "new attached output" diff.
+/// Any currently active VDD output is excluded so leftover enabled state
+/// cannot poison the baseline across a Disable-before-Enable cycle.
 pub fn snapshot_attached_monitor_keys() -> Result<Vec<String>, VddError> {
     let factory =
         create_dxgi_factory().map_err(|e| VddError::Dxgi(format!("create_dxgi_factory: {e:?}")))?;
     let monitors =
         monitors::enumerate(&factory).map_err(|e| VddError::Dxgi(format!("enumerate: {e:?}")))?;
+    let active_vdd = active_vdd_gdi_device_names();
     Ok(monitors
         .iter()
-        .filter(|m| m.attached_to_desktop && !m.adapter_is_software)
+        .filter(|m| {
+            m.attached_to_desktop
+                && !m.adapter_is_software
+                && !m.looks_virtual
+                && !active_vdd.contains(&normalize_gdi_device_name(&m.device_name))
+        })
         .map(monitor_key)
         .collect())
 }
 
 fn monitor_key(m: &MonitorInfo) -> String {
     format!("{}:{}", m.adapter_luid, m.device_name)
+}
+
+/// Pick the virtual display output from an enumerated DXGI monitor list.
+///
+/// Priority:
+/// 1. Attached non-software output whose GDI `device_name` matches an active
+///    VDD CCD target (`QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS)`).
+/// 2. Attached non-software output with `looks_virtual == true`.
+/// 3. Attached non-software output not present in `baseline_attached_keys`.
+fn pick_virtual_monitor(
+    mons: Vec<MonitorInfo>,
+    vdd_gdi_names: &HashSet<String>,
+    baseline_attached_keys: Option<&[String]>,
+) -> Option<MonitorInfo> {
+    let eligible: Vec<MonitorInfo> = mons
+        .into_iter()
+        .filter(|m| m.attached_to_desktop && !m.adapter_is_software)
+        .collect();
+
+    if !vdd_gdi_names.is_empty() {
+        if let Some(m) = eligible
+            .iter()
+            .find(|m| vdd_gdi_names.contains(&normalize_gdi_device_name(&m.device_name)))
+        {
+            return Some(m.clone());
+        }
+    }
+
+    if let Some(m) = eligible.iter().find(|m| m.looks_virtual) {
+        return Some(m.clone());
+    }
+
+    baseline_attached_keys.and_then(|keys| {
+        eligible
+            .into_iter()
+            .find(|m| !keys.iter().any(|k| k == &monitor_key(m)))
+    })
 }
 
 /// Flag sets for `SetDisplayConfig` when activating paths returned by
@@ -886,6 +938,28 @@ fn query_target_names(path: &DISPLAYCONFIG_PATH_INFO) -> (String, String) {
     )
 }
 
+fn query_source_gdi_device_name(path: &DISPLAYCONFIG_PATH_INFO) -> Option<String> {
+    let mut info = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
+        header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+            r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+            size: std::mem::size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32,
+            adapterId: path.sourceInfo.adapterId,
+            id: path.sourceInfo.id,
+        },
+        ..Default::default()
+    };
+    let rc = unsafe { DisplayConfigGetDeviceInfo(&mut info.header) };
+    if rc != 0 {
+        return None;
+    }
+    let name = wide_slice_to_string(&info.viewGdiDeviceName);
+    (!name.is_empty()).then_some(name)
+}
+
+fn normalize_gdi_device_name(name: &str) -> String {
+    name.trim().to_ascii_uppercase()
+}
+
 fn wide_slice_to_string(buf: &[u16]) -> String {
     let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
     String::from_utf16_lossy(&buf[..len])
@@ -901,8 +975,48 @@ fn looks_like_vdd_target(friendly_name: &str, device_path: &str) -> bool {
     matches_vdd_heuristic(&f)
         || f.contains("vdd")
         || p.contains("mttvdd")
+        || p.contains("mtt1337")
         || p.contains("iddsample")
         || p.contains("vdd")
+}
+
+/// Return normalized (ASCII-uppercase) GDI device names (e.g. `\\.\DISPLAY28`)
+/// for all currently active CCD paths whose target matches [`looks_like_vdd_target`].
+fn active_vdd_gdi_device_names() -> HashSet<String> {
+    let mut path_count = 0u32;
+    let mut mode_count = 0u32;
+    if unsafe { GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut path_count, &mut mode_count) }
+        != ERROR_SUCCESS
+    {
+        return HashSet::new();
+    }
+    let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); path_count as usize];
+    let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); mode_count as usize];
+    if unsafe {
+        QueryDisplayConfig(
+            QDC_ONLY_ACTIVE_PATHS,
+            &mut path_count,
+            paths.as_mut_ptr(),
+            &mut mode_count,
+            modes.as_mut_ptr(),
+            None,
+        )
+    } != ERROR_SUCCESS
+    {
+        return HashSet::new();
+    }
+    paths.truncate(path_count as usize);
+
+    let mut names = HashSet::new();
+    for p in &paths {
+        let (friendly, dev_path) = query_target_names(p);
+        if looks_like_vdd_target(&friendly, &dev_path) {
+            if let Some(gdi_name) = query_source_gdi_device_name(p) {
+                names.insert(normalize_gdi_device_name(&gdi_name));
+            }
+        }
+    }
+    names
 }
 
 const DISABLE_SETTLE_TIMEOUT: Duration = Duration::from_secs(4);
@@ -1225,7 +1339,9 @@ pub fn helper_main(args: &[String]) -> ExitCode {
     // back up on every boot and Penflow looks like it leaked VDD
     // (issue #22).
     let result = match action {
-        "enable" => devcon_action("enable", instance_id).and_then(|()| {
+        "enable" => ensure_disabled_before_enable(instance_id, Some(&log))
+            .and_then(|()| devcon_action("enable", instance_id))
+            .and_then(|()| {
             log.append("devcon enable OK");
             verify_devnode_started(instance_id).inspect(|_| {
                 log.append("verify_devnode_started: device is healthy after enable");
@@ -1321,6 +1437,10 @@ fn resident_helper_main(
         };
         ExitCode::from(code)
     };
+    if let Err(e) = ensure_disabled_before_enable(instance_id, Some(log)) {
+        log.append(&format!("Disable-before-Enable failed: {e}"));
+        return fail(HELPER_EXIT_ENABLE_FAILED);
+    }
     if let Err(e) = devcon_action("enable", instance_id) {
         log.append(&format!("devcon enable failed: {e}"));
         return fail(HELPER_EXIT_ENABLE_FAILED);
@@ -1826,6 +1946,36 @@ fn devnode_is_disabled(instance_id: &str) -> Result<bool, VddError> {
     Ok(has_problem && problem.0 == CM_PROB_DISABLED.0)
 }
 
+/// If the VDD device is not already in `CM_PROB_DISABLED`, disable it and wait
+/// for DXGI/CCD detach before enabling again.
+///
+/// `devcon enable` on an already-started devnode is a no-op, so `mttvdd.dll`
+/// would keep stale EDID modes instead of re-reading `vdd_settings.xml`. Running
+/// Disable-before-Enable also recovers from leftover or faulted device state
+/// without using the buggy `RELOAD_DRIVER` named-pipe command.
+fn ensure_disabled_before_enable(
+    instance_id: &str,
+    log: Option<&HelperLog>,
+) -> Result<(), VddError> {
+    if devnode_is_disabled(instance_id)? {
+        return Ok(());
+    }
+    if let Some(l) = log {
+        l.append("device not disabled before enable; running Disable-before-Enable cycle");
+    } else {
+        eprintln!(
+            "[vdd] device {instance_id} is already enabled; running Disable-before-Enable cycle"
+        );
+    }
+    devcon_action("disable", instance_id)?;
+    verify_devnode_disabled(instance_id)?;
+    settle_after_disable(None);
+    if let Some(l) = log {
+        l.append("Disable-before-Enable: device disabled and detached");
+    }
+    Ok(())
+}
+
 /// After Disable, re-read CM_Get_DevNode_Status. `devcon` can return
 /// exit code 1 for both "reboot recommended" and real misses, so the
 /// status query is the source of truth.
@@ -2131,5 +2281,47 @@ mod tests {
             Some(&baseline)
         ));
         assert!(!has_unsettled_virtual_monitor(&[physical], Some(&baseline)));
+    }
+
+    #[test]
+    fn pick_virtual_monitor_prefers_displayconfig_match_even_if_in_baseline() {
+        let physical = MonitorInfo {
+            adapter_index: 0,
+            adapter_luid: 42,
+            adapter_name: "NVIDIA GeForce RTX 5070".into(),
+            adapter_vendor_id: 0,
+            adapter_device_id: 0,
+            adapter_is_software: false,
+            output_index_within_adapter: 0,
+            device_name: r"\\.\DISPLAY1".into(),
+            width: 3840,
+            height: 2160,
+            desktop_coords: (0, 0, 3840, 2160),
+            rotation: 1,
+            attached_to_desktop: true,
+            looks_virtual: false,
+        };
+        let mut vdd = physical.clone();
+        vdd.device_name = r"\\.\DISPLAY28".into();
+        vdd.width = 2200;
+        vdd.height = 1384;
+
+        // Even if \\.\DISPLAY28 was already in baseline (reused GDI name after
+        // Disable-before-Enable), CCD source↔target matching still picks it.
+        let baseline = vec![monitor_key(&physical), monitor_key(&vdd)];
+        let vdd_gdi = HashSet::from([normalize_gdi_device_name(r"\\.\display28")]);
+
+        let picked =
+            pick_virtual_monitor(vec![physical.clone(), vdd.clone()], &vdd_gdi, Some(&baseline))
+                .expect("should match via DisplayConfig GDI name");
+        assert_eq!(picked.device_name, r"\\.\DISPLAY28");
+    }
+
+    #[test]
+    fn looks_like_vdd_target_recognises_mtt1337_device_path() {
+        assert!(looks_like_vdd_target(
+            "Generic PnP Monitor",
+            r"\\?\DISPLAY#MTT1337#1&8713bca&0&UID0#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}"
+        ));
     }
 }

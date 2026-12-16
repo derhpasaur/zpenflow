@@ -600,7 +600,8 @@ impl Session {
             );
             if (adj_w, adj_h) != (req_w, req_h) {
                 eprintln!(
-                    "[session] adjusted VDD target {req_w}x{req_h} -> {adj_w}x{adj_h}                      (tablet {}x{}, top_inset={}px)",
+                    "[session] adjusted VDD target {req_w}x{req_h} -> {adj_w}x{adj_h} \
+                     (tablet {}x{}, top_inset={}px)",
                     android.display_width, android.display_height, android.top_inset_px
                 );
             }
@@ -620,6 +621,13 @@ impl Session {
                 if let Err(e) = (prepare.0)(w, h) {
                     eprintln!("[session] VDD settings update failed for {w}x{h}: {e}");
                 }
+            }
+            if matches!(v.is_disabled(), Ok(false)) {
+                eprintln!(
+                    "[session] VDD '{}' ({}) is already enabled; running Disable-before-Enable cycle so updated vdd_settings.xml takes effect",
+                    v.friendly_name(),
+                    v.instance_id()
+                );
             }
             let enabled = snapshot_attached_monitor_keys().and_then(|baseline| {
                 v.enable()?;
@@ -661,24 +669,42 @@ impl Session {
                         virt.width, virt.height
                     );
                 } else {
-                    match wait_for_virtual_monitor(
-                        Duration::from_secs(3),
-                        Some(&instance_id),
-                        Some(&baseline_attached),
-                    )
-                    .await
-                    {
-                        Ok(refreshed) => {
-                            eprintln!(
-                                "[session] VDD resolution forced: {} {}x{}",
-                                refreshed.device_name, refreshed.width, refreshed.height
-                            );
-                            virt = refreshed;
+                    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+                    loop {
+                        match wait_for_virtual_monitor(
+                            Duration::from_secs(1),
+                            Some(&instance_id),
+                            Some(&baseline_attached),
+                        )
+                        .await
+                        {
+                            Ok(refreshed)
+                                if refreshed.width == target_w && refreshed.height == target_h =>
+                            {
+                                eprintln!(
+                                    "[session] VDD resolution forced: {} {}x{}",
+                                    refreshed.device_name, refreshed.width, refreshed.height
+                                );
+                                virt = refreshed;
+                                break;
+                            }
+                            Ok(refreshed) if std::time::Instant::now() >= deadline => {
+                                eprintln!(
+                                    "[session] VDD mode after force_monitor_mode still {}x{} (wanted {}x{}) — proceeding",
+                                    refreshed.width, refreshed.height, target_w, target_h
+                                );
+                                virt = refreshed;
+                                break;
+                            }
+                            Ok(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+                            Err(e) => {
+                                eprintln!(
+                                    "[session] re-poll after force_monitor_mode failed: {e} — proceeding with stale dims {}x{}",
+                                    virt.width, virt.height
+                                );
+                                break;
+                            }
                         }
-                        Err(e) => eprintln!(
-                            "[session] re-poll after force_monitor_mode failed: {e} — proceeding with stale dims {}x{}",
-                            virt.width, virt.height
-                        ),
                     }
                 }
             }
