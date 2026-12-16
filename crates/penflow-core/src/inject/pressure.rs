@@ -183,10 +183,7 @@ mod tests {
         for i in 0..=100 {
             let x = (i as f32) / 100.0;
             let y = c.eval(x);
-            assert!(
-                (y - x).abs() < 1e-4,
-                "linear eval({x}) = {y}, expected {x}"
-            );
+            assert!((y - x).abs() < 1e-4, "linear eval({x}) = {y}, expected {x}");
         }
     }
 
@@ -195,8 +192,16 @@ mod tests {
         let soft = PressureCurve::soft();
         let firm = PressureCurve::firm();
         for x in [0.2, 0.4, 0.6, 0.8] {
-            assert!(soft.eval(x) > x, "soft({x})={} should exceed {x}", soft.eval(x));
-            assert!(firm.eval(x) < x, "firm({x})={} should be below {x}", firm.eval(x));
+            assert!(
+                soft.eval(x) > x,
+                "soft({x})={} should exceed {x}",
+                soft.eval(x)
+            );
+            assert!(
+                firm.eval(x) < x,
+                "firm({x})={} should be below {x}",
+                firm.eval(x)
+            );
         }
     }
 

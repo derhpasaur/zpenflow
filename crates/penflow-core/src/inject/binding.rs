@@ -5,9 +5,9 @@
 //! the **default profile**, and the GUI's bindings replace it per session.
 
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    VIRTUAL_KEY, VK_ADD, VK_APPS, VK_BACK, VK_CAPITAL, VK_CONTROL, VK_DECIMAL, VK_DELETE, VK_DIVIDE,
-    VK_DOWN, VK_E, VK_END, VK_ESCAPE, VK_HOME, VK_INSERT, VK_LCONTROL, VK_LEFT, VK_LMENU,
-    VK_LSHIFT, VK_LWIN, VK_MENU, VK_MULTIPLY, VK_NEXT, VK_NUMLOCK, VK_NUMPAD0, VK_OEM_1,
+    VIRTUAL_KEY, VK_ADD, VK_APPS, VK_BACK, VK_CAPITAL, VK_CONTROL, VK_DECIMAL, VK_DELETE,
+    VK_DIVIDE, VK_DOWN, VK_E, VK_END, VK_ESCAPE, VK_HOME, VK_INSERT, VK_LCONTROL, VK_LEFT,
+    VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_MULTIPLY, VK_NEXT, VK_NUMLOCK, VK_NUMPAD0, VK_OEM_1,
     VK_OEM_2, VK_OEM_3, VK_OEM_4, VK_OEM_5, VK_OEM_6, VK_OEM_7, VK_OEM_COMMA, VK_OEM_MINUS,
     VK_OEM_PERIOD, VK_OEM_PLUS, VK_PAUSE, VK_PRIOR, VK_RCONTROL, VK_RETURN, VK_RIGHT, VK_RMENU,
     VK_RSHIFT, VK_RWIN, VK_SCROLL, VK_SHIFT, VK_SNAPSHOT, VK_SPACE, VK_SUBTRACT, VK_TAB, VK_UP,
@@ -209,7 +209,9 @@ pub fn key_from_name(name: &str) -> Option<VIRTUAL_KEY> {
     }
     if let Some(rest) = upper.strip_prefix("NUMPAD") {
         if rest.len() == 1 && rest.as_bytes()[0].is_ascii_digit() {
-            return Some(VIRTUAL_KEY(VK_NUMPAD0.0 + u16::from(rest.as_bytes()[0] - b'0')));
+            return Some(VIRTUAL_KEY(
+                VK_NUMPAD0.0 + u16::from(rest.as_bytes()[0] - b'0'),
+            ));
         }
         return match rest {
             "ADD" | "+" => Some(VK_ADD),
@@ -344,7 +346,10 @@ mod tests {
         assert_eq!(key_from_name("Backquote"), Some(VK_OEM_3));
         assert_eq!(key_from_name("KeyZ"), Some(VIRTUAL_KEY(b'Z' as u16)));
         assert_eq!(key_from_name("Digit4"), Some(VIRTUAL_KEY(b'4' as u16)));
-        assert_eq!(key_from_name("Numpad7"), Some(VIRTUAL_KEY(VK_NUMPAD0.0 + 7)));
+        assert_eq!(
+            key_from_name("Numpad7"),
+            Some(VIRTUAL_KEY(VK_NUMPAD0.0 + 7))
+        );
         assert_eq!(key_from_name("NumpadAdd"), Some(VK_ADD));
         assert_eq!(key_from_name("CapsLock"), Some(VK_CAPITAL));
         assert_eq!(key_from_name("PrintScreen"), Some(VK_SNAPSHOT));

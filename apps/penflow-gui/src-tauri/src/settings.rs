@@ -283,15 +283,11 @@ impl PressureCurveSettings {
         ];
         for (name, v) in fields {
             if !v.is_finite() || !(0.0..=1.0).contains(&v) {
-                return Err(format!(
-                    "pressure_curve.{name} must be between 0.0 and 1.0"
-                ));
+                return Err(format!("pressure_curve.{name} must be between 0.0 and 1.0"));
             }
         }
         if self.input_max - self.input_min < 0.009 {
-            return Err(
-                "pressure_curve.input_max must be at least 0.01 above input_min".into(),
-            );
+            return Err("pressure_curve.input_max must be at least 0.01 above input_min".into());
         }
         if self.output_min > self.output_max {
             return Err("pressure_curve.output_min must not exceed output_max".into());
@@ -456,10 +452,18 @@ pub enum MacroStepSetting {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         key: Option<String>,
     },
-    MouseTap { button: MouseButton },
-    MouseDown { button: MouseButton },
-    MouseUp { button: MouseButton },
-    DelayMs { ms: u32 },
+    MouseTap {
+        button: MouseButton,
+    },
+    MouseDown {
+        button: MouseButton,
+    },
+    MouseUp {
+        button: MouseButton,
+    },
+    DelayMs {
+        ms: u32,
+    },
 }
 
 /// One pen-button → input-action mapping. Mirrors the OTD-inspired

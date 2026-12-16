@@ -985,8 +985,9 @@ fn looks_like_vdd_target(friendly_name: &str, device_path: &str) -> bool {
 fn active_vdd_gdi_device_names() -> HashSet<String> {
     let mut path_count = 0u32;
     let mut mode_count = 0u32;
-    if unsafe { GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut path_count, &mut mode_count) }
-        != ERROR_SUCCESS
+    if unsafe {
+        GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut path_count, &mut mode_count)
+    } != ERROR_SUCCESS
     {
         return HashSet::new();
     }
@@ -1051,10 +1052,7 @@ fn settle_after_disable(baseline_keys: Option<&[String]>) {
     }
 }
 
-fn has_unsettled_virtual_monitor(
-    mons: &[MonitorInfo],
-    baseline_keys: Option<&[String]>,
-) -> bool {
+fn has_unsettled_virtual_monitor(mons: &[MonitorInfo], baseline_keys: Option<&[String]>) -> bool {
     mons.iter().any(|m| {
         if !m.attached_to_desktop || m.adapter_is_software {
             return false;
@@ -1071,8 +1069,9 @@ fn has_unsettled_virtual_monitor(
 fn has_active_vdd_display_path() -> bool {
     let mut path_count = 0u32;
     let mut mode_count = 0u32;
-    if unsafe { GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut path_count, &mut mode_count) }
-        != ERROR_SUCCESS
+    if unsafe {
+        GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut path_count, &mut mode_count)
+    } != ERROR_SUCCESS
     {
         return false;
     }
@@ -1342,11 +1341,11 @@ pub fn helper_main(args: &[String]) -> ExitCode {
         "enable" => ensure_disabled_before_enable(instance_id, Some(&log))
             .and_then(|()| devcon_action("enable", instance_id))
             .and_then(|()| {
-            log.append("devcon enable OK");
-            verify_devnode_started(instance_id).inspect(|_| {
-                log.append("verify_devnode_started: device is healthy after enable");
-            })
-        }),
+                log.append("devcon enable OK");
+                verify_devnode_started(instance_id).inspect(|_| {
+                    log.append("verify_devnode_started: device is healthy after enable");
+                })
+            }),
         "disable" => devcon_action("disable", instance_id).and_then(|()| {
             log.append("devcon disable returned OK; verifying disabled state");
             verify_devnode_disabled(instance_id).inspect(|_| {
@@ -2311,9 +2310,12 @@ mod tests {
         let baseline = vec![monitor_key(&physical), monitor_key(&vdd)];
         let vdd_gdi = HashSet::from([normalize_gdi_device_name(r"\\.\display28")]);
 
-        let picked =
-            pick_virtual_monitor(vec![physical.clone(), vdd.clone()], &vdd_gdi, Some(&baseline))
-                .expect("should match via DisplayConfig GDI name");
+        let picked = pick_virtual_monitor(
+            vec![physical.clone(), vdd.clone()],
+            &vdd_gdi,
+            Some(&baseline),
+        )
+        .expect("should match via DisplayConfig GDI name");
         assert_eq!(picked.device_name, r"\\.\DISPLAY28");
     }
 

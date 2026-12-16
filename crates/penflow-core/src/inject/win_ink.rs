@@ -30,6 +30,9 @@
 //! a Service-context isolation that strips access to the active console
 //! session's input subsystem.
 
+use std::sync::{mpsc, OnceLock};
+use std::thread;
+use std::time::Duration;
 use windows::Win32::Foundation::POINT;
 use windows::Win32::UI::Controls::{
     CreateSyntheticPointerDevice, DestroySyntheticPointerDevice, HSYNTHETICPOINTERDEVICE,
@@ -38,17 +41,14 @@ use windows::Win32::UI::Controls::{
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
-use std::sync::{mpsc, OnceLock};
-use std::thread;
-use std::time::Duration;
 
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
     KEYBD_EVENT_FLAGS, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC_EX,
-    MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
-    MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
-    MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT,
-    MOUSE_EVENT_FLAGS, VIRTUAL_KEY,
+    MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN,
+    MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
+    MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, MOUSE_EVENT_FLAGS,
+    VIRTUAL_KEY,
 };
 use windows::Win32::UI::Input::Pointer::{
     InjectSyntheticPointerInput, POINTER_FLAGS, POINTER_INFO, POINTER_PEN_INFO, POINTER_TOUCH_INFO,
@@ -61,7 +61,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::error::{EngineError, EngineResult};
 
-use super::binding::{MacroStep, MouseButtonKind, PenButtonProfile, MAX_MACRO_DELAY_MS, MAX_MACRO_STEPS};
+use super::binding::{
+    MacroStep, MouseButtonKind, PenButtonProfile, MAX_MACRO_DELAY_MS, MAX_MACRO_STEPS,
+};
 use super::model::{
     InputModel, InputSink, OsAction, PenBackendKind, SyntheticPenFrame, TouchFrame,
 };

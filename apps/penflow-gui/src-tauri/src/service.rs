@@ -575,7 +575,9 @@ fn convert_mouse_button(button: SettingsMouseButton) -> MouseButtonKind {
     }
 }
 
-fn resolve_key_tokens(keys: &[String]) -> Vec<windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY> {
+fn resolve_key_tokens(
+    keys: &[String],
+) -> Vec<windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY> {
     let mut out = Vec::with_capacity(keys.len());
     for k in keys {
         match key_combo(k) {

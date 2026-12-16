@@ -159,7 +159,10 @@ fn key_hold_presses_on_rising_edge_and_releases_in_reverse() {
     let mut m = model_with(
         PenBackendKind::VMulti,
         profile(
-            Binding::Shortcut { keys: vec![VK_CONTROL, VK_SHIFT], mode: TriggerMode::Hold },
+            Binding::Shortcut {
+                keys: vec![VK_CONTROL, VK_SHIFT],
+                mode: TriggerMode::Hold,
+            },
             Binding::None,
             Binding::None,
         ),
@@ -183,7 +186,14 @@ fn key_hold_presses_on_rising_edge_and_releases_in_reverse() {
 fn key_tap_fires_once_per_press() {
     let mut m = model_with(
         PenBackendKind::VMulti,
-        profile(Binding::None, Binding::None, Binding::Shortcut { keys: vec![VK_E], mode: TriggerMode::Tap }),
+        profile(
+            Binding::None,
+            Binding::None,
+            Binding::Shortcut {
+                keys: vec![VK_E],
+                mode: TriggerMode::Tap,
+            },
+        ),
     );
     let a = run(
         &mut m,
@@ -197,7 +207,10 @@ fn mouse_button_binding_moves_cursor_to_pen_then_clicks() {
     let mut m = model_with(
         PenBackendKind::VMulti,
         profile(
-            Binding::Mouse { button: MouseButtonKind::Middle, mode: TriggerMode::Hold },
+            Binding::Mouse {
+                button: MouseButtonKind::Middle,
+                mode: TriggerMode::Hold,
+            },
             Binding::None,
             Binding::None,
         ),
@@ -341,8 +354,14 @@ fn touch_batches_are_capped_at_the_device_size() {
 #[test]
 fn issue49_session_end_releases_held_bindings() {
     for binding in [
-        Binding::Shortcut { keys: vec![VK_CONTROL], mode: TriggerMode::Hold },
-        Binding::Mouse { button: MouseButtonKind::Middle, mode: TriggerMode::Hold },
+        Binding::Shortcut {
+            keys: vec![VK_CONTROL],
+            mode: TriggerMode::Hold,
+        },
+        Binding::Mouse {
+            button: MouseButtonKind::Middle,
+            mode: TriggerMode::Hold,
+        },
     ] {
         let rec = RecordingSink::new();
         let mut inj = InputInjector::with_sink(PenBackendKind::VMulti, Box::new(rec.clone()));
@@ -367,8 +386,14 @@ fn issue49_leaving_proximity_releases_held_bindings() {
     let mut m = model_with_real_leave(
         PenBackendKind::VMulti,
         profile(
-            Binding::Mouse { button: MouseButtonKind::Middle, mode: TriggerMode::Hold },
-            Binding::Shortcut { keys: vec![VK_SPACE], mode: TriggerMode::Hold },
+            Binding::Mouse {
+                button: MouseButtonKind::Middle,
+                mode: TriggerMode::Hold,
+            },
+            Binding::Shortcut {
+                keys: vec![VK_SPACE],
+                mode: TriggerMode::Hold,
+            },
             Binding::None,
         ),
     );
@@ -413,7 +438,10 @@ fn sink_failure_does_not_desync_button_state() {
         }),
     );
     inj.set_pen_profile(profile(
-        Binding::Mouse { button: MouseButtonKind::Right, mode: TriggerMode::Hold },
+        Binding::Mouse {
+            button: MouseButtonKind::Right,
+            mode: TriggerMode::Hold,
+        },
         Binding::None,
         Binding::None,
     ));
@@ -465,7 +493,10 @@ fn release_all_lifts_pen_and_touch() {
     let mut m = model_with(
         PenBackendKind::SyntheticPointer,
         profile(
-            Binding::Shortcut { keys: vec![VK_CONTROL], mode: TriggerMode::Hold },
+            Binding::Shortcut {
+                keys: vec![VK_CONTROL],
+                mode: TriggerMode::Hold,
+            },
             Binding::None,
             Binding::None,
         ),
@@ -497,7 +528,14 @@ fn release_all_lifts_pen_and_touch() {
 fn old_client_leave_before_down_does_not_refire_bindings() {
     let mut m = model_with(
         PenBackendKind::VMulti,
-        profile(Binding::None, Binding::None, Binding::Shortcut { keys: vec![VK_E], mode: TriggerMode::Tap }),
+        profile(
+            Binding::None,
+            Binding::None,
+            Binding::Shortcut {
+                keys: vec![VK_E],
+                mode: TriggerMode::Tap,
+            },
+        ),
     );
     let a = run(
         &mut m,
@@ -863,14 +901,20 @@ fn vmulti_pressure_curve_remaps_soft_and_firm_pressure() {
     m.set_pressure_curve(soft);
     let r_soft = vmulti_reports(&m.pen(&moved(11, 11, 0)));
     assert_eq!(r_soft.len(), 1);
-    assert_eq!(r_soft[0].pressure, (soft.eval(0.5) * 16383.0).round() as u16);
+    assert_eq!(
+        r_soft[0].pressure,
+        (soft.eval(0.5) * 16383.0).round() as u16
+    );
     assert!(r_soft[0].pressure > r_lin[0].pressure);
 
     let firm = PressureCurve::firm();
     m.set_pressure_curve(firm);
     let r_firm = vmulti_reports(&m.pen(&moved(12, 12, 0)));
     assert_eq!(r_firm.len(), 1);
-    assert_eq!(r_firm[0].pressure, (firm.eval(0.5) * 16383.0).round() as u16);
+    assert_eq!(
+        r_firm[0].pressure,
+        (firm.eval(0.5) * 16383.0).round() as u16
+    );
     assert!(r_firm[0].pressure < r_lin[0].pressure);
 }
 
@@ -882,7 +926,10 @@ fn synthetic_pointer_pressure_curve_scales_output_range() {
 
     let f_full = pen_frames(&m.pen(&sample(1, 10, 10, 1.0, 0)));
     assert_eq!(f_full.len(), 1);
-    assert!(has(f_full[0].flags, POINTER_FLAG_INCONTACT | POINTER_FLAG_DOWN));
+    assert!(has(
+        f_full[0].flags,
+        POINTER_FLAG_INCONTACT | POINTER_FLAG_DOWN
+    ));
     assert_eq!(f_full[0].pressure, (0.75_f32 * 1024.0).round() as u32);
 
     let f_mid = pen_frames(&m.pen(&sample(2, 11, 11, 0.5, 0)));
@@ -1035,5 +1082,7 @@ fn mouse_tap_and_xbuttons_dispatch_cleanly() {
 
     // Press tertiary (Macro): emits RunMacro once on press
     let a4 = m.pen(&hover(65, 75, 4));
-    assert!(a4.iter().any(|a| matches!(a, OsAction::RunMacro(steps) if steps.len() == 2)));
+    assert!(a4
+        .iter()
+        .any(|a| matches!(a, OsAction::RunMacro(steps) if steps.len() == 2)));
 }

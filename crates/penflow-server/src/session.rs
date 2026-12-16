@@ -1680,9 +1680,7 @@ async fn wait_curve_change(
 }
 
 async fn wait_profile_change(
-    rx: &mut Option<
-        tokio::sync::watch::Receiver<penflow_core::inject::binding::PenButtonProfile>,
-    >,
+    rx: &mut Option<tokio::sync::watch::Receiver<penflow_core::inject::binding::PenButtonProfile>>,
 ) -> penflow_core::inject::binding::PenButtonProfile {
     if let Some(r) = rx.as_mut() {
         if r.changed().await.is_ok() {
