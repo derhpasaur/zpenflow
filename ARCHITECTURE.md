@@ -29,10 +29,10 @@ zpenflow/
 |---|---|---|
 | `penflow-protocol` | Encode and decode every message; `CLIENT_PROTOCOL_*` versions. | — |
 | `penflow-transport` | `Transport` trait; `AdbLocalAbstractTransport`, `DeviceWatcher`. | — |
-| `penflow-core` | `Engine` (capture → convert → encode → packet queue), routes, the worker protocol, `InputModel` and the injectors. | `protocol` |
-| `penflow-server` | `Session`: handshake, video, input, time sync, telemetry, restart, teardown. `VddController`. | `core`, `protocol`, `transport` |
+| `penflow-core` | `Engine` (capture → convert → encode → packet queue), routes, the worker protocol, `InputModel` (bindings, pressure curve, tilt scaling) and the injectors (`Win32Sink`). | `protocol` |
+| `penflow-server` | `Session`: handshake, video, input, live pen-setting watches, time sync, telemetry, restart, teardown. `VddController`. | `core`, `protocol`, `transport` |
 | `penflow-sim` | Headless sessions and replays against the real session code. | `server`, `core`, `protocol` |
-| `penflow-gui` | Settings, tray, and `Service`: the loop that keeps a transport and runs one session after another. | `server`, `core`, `transport` |
+| `penflow-gui` | Settings, tray, inline shortcut/macro & pressure-curve UI, and `Service`: the loop that keeps a transport and runs one session after another. | `server`, `core`, `transport` |
 
 ## Video: the engine and its routes
 
@@ -68,7 +68,8 @@ One TCP stream (the ADB reverse tunnel) per tablet connection.
 
 ```
             ┌──────────── read loop ───────────────┐
-tablet ───► │ pen / touch → LeaveFilter → InputModel → InputSink (VMulti or synthetic pen, touch)
+tablet ───► │ pen / touch → LeaveFilter → InputModel → InputSink (VMulti or synthetic pen, touch, macros)
+            │ live watch updates (pressure curve, pen profile)
             │ time sync, keyframe requests, pings  │
             └──────────────────────────────────────┘
             ┌──────────── Outbound (one writer task) ┐
@@ -97,18 +98,61 @@ tablet ◄─── │ control first (handshake, time sync,   │ ◄── tel
 
 ### Input
 
-- `InputModel` turns pen and touch events into `OsAction`s: buttons and
-  their bindings, eraser, hover and contact, touch contacts with a stable
-  primary. It has no OS calls, so it is unit tested.
-- `InputSink` applies them. The pen goes to VMulti (a HID digitizer,
-  sub-pixel) when its driver is there, else to a synthetic pointer device
-  created on first use; a VMulti write that fails reopens the device once,
-  then falls back. The `Connected` event names the backend in use.
-- The mapping from tablet coordinates to the desktop lives in a watch
-  channel; a task checks the display's position every 500 ms, so moving a
-  display or changing the primary moves the pen with it.
+- `InputModel` (`crates/penflow-core/src/inject/model.rs`) turns pen and
+  touch events into `OsAction`s: pressure-curve shaping (`pressure.rs` —
+  input deadzone/saturation, output floor/ceiling, and cubic curve),
+  tilt sensitivity scaling (`tilt_sensitivity`, clamped to `[-90, 90]`),
+  button bindings (`binding.rs`), contact-gated hold-to-erase, hover and
+  contact transitions, and touch contacts with a stable primary. It makes
+  no OS calls, so it is unit tested directly.
+- **Bindings (`binding.rs`):** each pen switch maps to `None`,
+  `Shortcut { keys, mode: TriggerMode }` (Tap or Hold multi-key chords
+  pressed in order and released in reverse), `Mouse { button, mode }`
+  (`Left`, `Right`, `Middle`, `X1`, `X2`), `Macro(Vec<MacroStep>)`,
+  contact-gated hold-to-erase, or `Barrel`. `key_from_name` resolves
+  side-specific modifiers (`LCtrl`/`RCtrl`, `LShift`/`RShift`,
+  `LAlt`/`RAlt`, `LWin`/`RWin`), OEM punctuation, Numpad keys, system
+  keys, and `Menu` / `ContextMenu` / `Apps` (`VK_APPS`).
+- `InputSink` (`win_ink.rs`) applies `OsAction`s:
+  - The pen goes to VMulti (a HID digitizer, 16,384 pressure levels,
+    sub-pixel) when its driver is there, else to a synthetic pointer
+    device (1,024 pressure levels) created on first use; a VMulti write
+    that fails reopens the device once, then falls back. The `Connected`
+    event names the backend in use.
+  - Keyboard injection populates hardware scan codes (`wScan`) and
+    `KEYEVENTF_EXTENDEDKEY` via `MapVirtualKeyW(MAPVK_VK_TO_VSC_EX)` so
+    apps reliably distinguish left/right modifiers and extended keys.
+  - Mouse `X1`/`X2` emit `MOUSEEVENTF_XDOWN`/`MOUSEEVENTF_XUP` with
+    `mouseData` 1/2.
+  - `OsAction::RunMacro` is dispatched to a host-owned `mpsc` background
+    worker thread (`OnceLock`) with bounded steps (max 64) and capped
+    per-step delays (≤ 5,000 ms). Macros run to completion across
+    proximity leave, profile swaps, or session exit, and automatically
+    release any unbalanced `KeyDown`/`MouseDown` when finished.
+- **Live session watches:** the tablet-to-desktop coordinate mapping lives
+  in a watch channel polled every 500 ms so moving a display moves the pen
+  with it. `SessionConfig` also carries `pressure_curve_watch` and
+  `pen_profile_watch` (`tokio::sync::watch::Receiver`); `read_loop`
+  selects on both and updates `InputInjector` mid-session (cleanly
+  releasing any held keys/buttons from the previous profile) without
+  reconnecting.
 - `LeaveFilter` holds a `leave` for 50 ms for old clients (protocol 0)
   that send one right before every touch-down.
+
+## Android client
+
+- `MainActivity` renders the decoded stream edge-to-edge, keeps the
+  screen awake, suppresses floating notifications via Do Not Disturb
+  access, and hides both status and navigation bars in immersive mode so
+  stylus and touch input remain responsive all the way to the top bezel.
+- Triple-pressing **Volume Down** opens an in-app control menu for
+  entering/exiting Kiosk Mode (or standard Screen Pinning when not
+  provisioned), toggling **Auto-lock on open**, exiting the app, or
+  revoking Device Owner status in place.
+- `PenflowAdminReceiver` (`DeviceAdminReceiver`) enforces Device Owner
+  Lock Task policies (`LOCK_TASK_FEATURE_NONE` and
+  `setStatusBarDisabled(true)`) inside `onLockTaskModeEntering` and
+  re-enables the status bar in `onLockTaskModeExiting`.
 
 ## The GUI service
 
@@ -116,7 +160,9 @@ tablet ◄─── │ control first (handshake, time sync,   │ ◄── tel
 time. `DeviceWatcher` follows `adb track-devices`, restarts it if it dies,
 and reapplies the reverse rule when a tablet appears. The transport is
 rebuilt only when accept itself fails. Stopping the service tells the
-session to finish and waits up to 7 s for it.
+session to finish and waits up to 7 s for it. Saving settings on the
+**Pen** page persists `settings.json` and broadcasts updated
+`PressureCurve` and `PenButtonProfile` snapshots to any active session.
 
 Logs: `%APPDATA%\Penflow\logs\penflow.log` (stderr; the previous five
 are kept as `penflow.1.log` …). `PENFLOW_INPUT_TRACE=<file>` also records
@@ -139,7 +185,8 @@ the Android side; nothing else changes.
 ## Testing
 
 - Unit tests in every crate (`cargo test --workspace`), including the
-  input model and the protocol.
+  input model (`inject::binding`, `inject::pressure`, `inject::model`)
+  and the protocol.
 - `penflow-sim`: headless sessions against a fake tablet, scripted
   scenarios, and replay of recorded traces. The tests marked `#[ignore]`
   need a GPU or the media worker.

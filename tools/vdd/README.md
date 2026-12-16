@@ -51,9 +51,9 @@ for **install only** — runtime enable/disable is then driven by the server.
 2. Extract the zip somewhere convenient (e.g. `C:\Tools\VDD-Control\`).
 3. **Run `VirtualDriverControl.exe` as Administrator.**
 4. Click the **Install** button to install the signed Virtual Display Driver.
-5. After installation, copy our config over the default:
+5. After installation, copy our config over the default (from the repo root):
    ```powershell
-   Copy-Item C:\repo\krita\zpenflow\tools\vdd\vdd_settings.xml `
+   Copy-Item .\tools\vdd\vdd_settings.xml `
              C:\VirtualDisplayDriver\vdd_settings.xml -Force
    ```
    (If `C:\VirtualDisplayDriver\` doesn't exist, the driver creates it during

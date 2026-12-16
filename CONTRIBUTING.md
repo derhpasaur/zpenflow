@@ -1,6 +1,6 @@
 # Contributing
 
-Thanks for helping. Bug reports with enough detail to reproduce them are as valuable as code: the [bug report form](../../issues/new?template=bug_report.yml) asks for what we need.
+Thanks for helping. Bug reports with enough detail to reproduce them are as valuable as code: the [bug report form](https://github.com/derhpasaur/zpenflow/issues/new?template=bug_report.yml) asks for what we need.
 
 ## Reporting a bug
 
@@ -35,7 +35,7 @@ cd apps/penflow-gui/ui; npm ci; npm run build; cd ../../..
 cargo build --workspace
 ```
 
-Run the GUI with `cargo tauri dev` from `apps/penflow-gui/src-tauri`. A release build writes its diagnostics to the log file above, because it has no console.
+Run the GUI with `cargo tauri dev` from `apps/penflow-gui/src-tauri` (or `cargo run --manifest-path apps/penflow-gui/src-tauri/Cargo.toml` after rebuilding `apps/penflow-gui/ui`). For UI-only iteration without a tablet connected, run `npm --prefix apps/penflow-gui/ui run dev` and open `http://localhost:5173/preview.html?state=connected&page=pen`. A release build writes its diagnostics to the log file above, because it has no console.
 
 ### Android app
 
@@ -43,11 +43,54 @@ JDK 17 and the Android SDK (platform 34). Point `android/local.properties` at th
 
 ```powershell
 cd android
-./gradlew testDebugUnitTest assembleDev
+./gradlew testDebugUnitTest lintDebug assembleDev
 adb install -r app/build/outputs/apk/dev/app-dev.apk
 ```
 
-The `dev` build type installs as `dev.penflow.dev`, next to an installed release app, so you can compare the two on one tablet.
+*(If `lintDebug` hits a stale Gradle cache, append `--rerun-tasks`.)*
+
+The `dev` build type installs as `dev.penflow.dev`, next to an installed `dev.penflow` release app, so you can compare the two on one tablet without touching a Device-Owner-provisioned install.
+
+#### Signing local `debug` builds for Device Owner testing
+
+Android blocks uninstalling a Device Owner app and rejects in-place upgrades whose signing certificate differs (`INSTALL_FAILED_UPDATE_INCOMPATIBLE`). `android/app/build.gradle` checks both CI environment variables and `~/.gradle/gradle.properties` for signing credentials so local `debug` builds can share the release keystore:
+
+```properties
+# %USERPROFILE%\.gradle\gradle.properties (keep outside the repository)
+PENFLOW_KEYSTORE_FILE=C:/Users/<you>/penflow-release.jks
+PENFLOW_KEYSTORE_PASSWORD=<keystore-password>
+PENFLOW_KEY_ALIAS=penflow
+PENFLOW_KEY_PASSWORD=<key-password>
+```
+
+Verify both `debug` and `release` variants resolve the same keystore, then build and install in place:
+
+```powershell
+./gradlew signingReport
+./gradlew testDebugUnitTest lintDebug assembleDebug
+adb install -r app/build/outputs/apk/debug/app-debug.apk
+```
+
+When developing Device Owner / Kiosk Mode changes, test first on an Android Studio emulator (`testOnly="true"` allows escaping with `adb shell dpm remove-active-admin dev.penflow/.PenflowAdminReceiver`). On a physical tablet, provision once with accounts temporarily removed (`adb shell dpm set-device-owner dev.penflow/.PenflowAdminReceiver`) and verify full Lock Task Mode with:
+
+```powershell
+adb shell dumpsys activity activities | Select-String "mLockTaskModeState"
+```
+
+## Releases & version bumps
+
+Version strings are kept synchronized across `Cargo.toml`, `apps/penflow-gui/src-tauri/tauri.conf.json`, `apps/penflow-gui/ui/package.json` (`package-lock.json`), and `android/app/build.gradle`:
+
+```powershell
+# Update all manifests to a new version and verify alignment (also enforced by CI)
+./tools/release/Set-Version.ps1 0.3.2
+./tools/release/Set-Version.ps1 -Check
+
+# Tag and push v* to trigger .github/workflows/release.yml (draft GitHub Release with MSI + signed APK)
+./tools/release/Release.ps1 0.3.2
+```
+
+For signed release APKs in GitHub Actions, set the four repository secrets `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, and `ANDROID_KEY_PASSWORD`.
 
 ## Tests
 
@@ -55,12 +98,12 @@ Different kinds of bugs need different kinds of tests:
 
 | Layer | What | How |
 |---|---|---|
-| Unit / model | Protocol, input state machine (`inject::model`), leave filter, retry policy, adb parsing… Pure code; no GPU, no desktop. | `cargo test --workspace` |
+| Unit / model | Protocol, input state machine (`inject::binding`, `inject::pressure`, `inject::model` — shortcuts, X1/X2 mouse, macros, hold-to-erase, pressure curve, tilt scaling), leave filter, retry policy, adb parsing… Pure code; no GPU, no desktop. | `cargo test --workspace` |
 | Headless session | A fake tablet (`penflow-sim`) talks to a real session over loopback TCP; the injector records instead of injecting. | part of `cargo test --workspace` |
 | Android JVM | Pen capture decoding, protocol, codec selection | `./gradlew testDebugUnitTest` |
 | Hardware | D3D11, desktop duplication, hardware encoders | `cargo test -p penflow-core -- --ignored` |
 | Live Windows + apps | Real input through VMulti, button bindings, Krita stroke loss (#48), on a GPU-backed Hyper-V VM | `tools/vm/` (see its README) |
-| Device | adb reconnect / multiple devices (`PENFLOW_ADB_DEVICE_TEST=1`, `#[ignore]` tests in `penflow-transport`), the Android app on a tablet | a tablet on USB |
+| Device | adb reconnect / multiple devices (`PENFLOW_ADB_DEVICE_TEST=1`, `#[ignore]` tests in `penflow-transport`), the Android app and Kiosk Mode on a tablet | a tablet on USB |
 
 Fix a bug by first writing a test that fails because of it, at the lowest layer that can show it.
 
