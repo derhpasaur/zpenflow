@@ -2191,41 +2191,76 @@ mod tests {
 
     #[test]
     fn select_paths_activates_only_unattached_available_targets_without_cloning() {
+        use windows::Win32::Devices::Display::{
+            DISPLAYCONFIG_PATH_SOURCE_INFO, DISPLAYCONFIG_PATH_TARGET_INFO,
+        };
+
         let adapter = LUID {
             LowPart: 1,
             HighPart: 0,
         };
-        let mut active_physical = DISPLAYCONFIG_PATH_INFO::default();
-        active_physical.flags = DISPLAYCONFIG_PATH_ACTIVE;
-        active_physical.sourceInfo.adapterId = adapter;
-        active_physical.sourceInfo.id = 0;
-        active_physical.targetInfo.adapterId = adapter;
-        active_physical.targetInfo.id = 10;
-        active_physical.targetInfo.targetAvailable = true.into();
+        let active_physical = DISPLAYCONFIG_PATH_INFO {
+            flags: DISPLAYCONFIG_PATH_ACTIVE,
+            sourceInfo: DISPLAYCONFIG_PATH_SOURCE_INFO {
+                adapterId: adapter,
+                id: 0,
+                ..Default::default()
+            },
+            targetInfo: DISPLAYCONFIG_PATH_TARGET_INFO {
+                adapterId: adapter,
+                id: 10,
+                targetAvailable: true.into(),
+                ..Default::default()
+            },
+        };
 
         // Source 0 -> Target 20 (skipped because Source 0 is already active)
-        let mut colliding_source = DISPLAYCONFIG_PATH_INFO::default();
-        colliding_source.sourceInfo.adapterId = adapter;
-        colliding_source.sourceInfo.id = 0;
-        colliding_source.targetInfo.adapterId = adapter;
-        colliding_source.targetInfo.id = 20;
-        colliding_source.targetInfo.targetAvailable = true.into();
+        let colliding_source = DISPLAYCONFIG_PATH_INFO {
+            sourceInfo: DISPLAYCONFIG_PATH_SOURCE_INFO {
+                adapterId: adapter,
+                id: 0,
+                ..Default::default()
+            },
+            targetInfo: DISPLAYCONFIG_PATH_TARGET_INFO {
+                adapterId: adapter,
+                id: 20,
+                targetAvailable: true.into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
 
         // Source 1 -> Target 20 (available VDD target on free source 1)
-        let mut free_vdd = DISPLAYCONFIG_PATH_INFO::default();
-        free_vdd.sourceInfo.adapterId = adapter;
-        free_vdd.sourceInfo.id = 1;
-        free_vdd.targetInfo.adapterId = adapter;
-        free_vdd.targetInfo.id = 20;
-        free_vdd.targetInfo.targetAvailable = true.into();
+        let free_vdd = DISPLAYCONFIG_PATH_INFO {
+            sourceInfo: DISPLAYCONFIG_PATH_SOURCE_INFO {
+                adapterId: adapter,
+                id: 1,
+                ..Default::default()
+            },
+            targetInfo: DISPLAYCONFIG_PATH_TARGET_INFO {
+                adapterId: adapter,
+                id: 20,
+                targetAvailable: true.into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
 
         // Source 2 -> Target 30 (disconnected targetAvailable=false; stays inactive)
-        let mut unavailable = DISPLAYCONFIG_PATH_INFO::default();
-        unavailable.sourceInfo.adapterId = adapter;
-        unavailable.sourceInfo.id = 2;
-        unavailable.targetInfo.adapterId = adapter;
-        unavailable.targetInfo.id = 30;
-        unavailable.targetInfo.targetAvailable = false.into();
+        let unavailable = DISPLAYCONFIG_PATH_INFO {
+            sourceInfo: DISPLAYCONFIG_PATH_SOURCE_INFO {
+                adapterId: adapter,
+                id: 2,
+                ..Default::default()
+            },
+            targetInfo: DISPLAYCONFIG_PATH_TARGET_INFO {
+                adapterId: adapter,
+                id: 30,
+                targetAvailable: false.into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
 
         let all = vec![active_physical, colliding_source, free_vdd, unavailable];
         let names = vec![

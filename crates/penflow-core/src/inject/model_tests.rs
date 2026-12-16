@@ -1009,8 +1009,10 @@ fn input_injector_set_pressure_curve_updates_mid_stroke() {
 
 #[test]
 fn tilt_sensitivity_scales_and_clamps_tilt_on_both_backends() {
-    let mut p = PenButtonProfile::default();
-    p.tilt_sensitivity = 2.0;
+    let p = PenButtonProfile {
+        tilt_sensitivity: 2.0,
+        ..Default::default()
+    };
 
     let mut s = hover(100, 100, 0);
     s.tilt_x_deg = 30;

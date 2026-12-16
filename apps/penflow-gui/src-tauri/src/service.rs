@@ -888,24 +888,29 @@ mod tests {
 
     #[test]
     fn convert_macro_and_profile_tilt_sensitivity() {
-        let mut s = settings::Settings::default();
-        s.tilt_sensitivity = 1.8;
-        s.macros = vec![settings::MacroDefinition {
-            id: "m1".into(),
-            name: "Quick Erase".into(),
-            steps: vec![
-                MacroStepSetting::KeyTap {
-                    keys: vec!["Ctrl".into(), "E".into()],
+        let s = settings::Settings {
+            tilt_sensitivity: 1.8,
+            macros: vec![settings::MacroDefinition {
+                id: "m1".into(),
+                name: "Quick Erase".into(),
+                steps: vec![
+                    MacroStepSetting::KeyTap {
+                        keys: vec!["Ctrl".into(), "E".into()],
+                    },
+                    MacroStepSetting::DelayMs { ms: 20 },
+                    MacroStepSetting::MouseTap {
+                        button: SettingsMouseButton::X2,
+                    },
+                ],
+            }],
+            bindings: settings::PenBindings {
+                button_0: settings::Binding::Macro {
+                    macro_id: Some("m1".into()),
+                    steps: Vec::new(),
                 },
-                MacroStepSetting::DelayMs { ms: 20 },
-                MacroStepSetting::MouseTap {
-                    button: SettingsMouseButton::X2,
-                },
-            ],
-        }];
-        s.bindings.button_0 = settings::Binding::Macro {
-            macro_id: Some("m1".into()),
-            steps: Vec::new(),
+                ..Default::default()
+            },
+            ..Default::default()
         };
         let prof = build_pen_profile(&s);
         assert!((prof.tilt_sensitivity - 1.8).abs() < 1e-6);
@@ -930,24 +935,29 @@ mod tests {
 
     #[test]
     fn convert_macro_shortcut_down_and_up_expand_chords() {
-        let mut s = settings::Settings::default();
-        s.macros = vec![settings::MacroDefinition {
-            id: "m_chord".into(),
-            name: "Hold chord".into(),
-            steps: vec![
-                MacroStepSetting::KeyDown {
-                    keys: vec!["Ctrl".into(), "Shift".into()],
-                    key: None,
+        let s = settings::Settings {
+            macros: vec![settings::MacroDefinition {
+                id: "m_chord".into(),
+                name: "Hold chord".into(),
+                steps: vec![
+                    MacroStepSetting::KeyDown {
+                        keys: vec!["Ctrl".into(), "Shift".into()],
+                        key: None,
+                    },
+                    MacroStepSetting::KeyUp {
+                        keys: vec!["Ctrl".into(), "Shift".into()],
+                        key: None,
+                    },
+                ],
+            }],
+            bindings: settings::PenBindings {
+                button_0: settings::Binding::Macro {
+                    macro_id: Some("m_chord".into()),
+                    steps: Vec::new(),
                 },
-                MacroStepSetting::KeyUp {
-                    keys: vec!["Ctrl".into(), "Shift".into()],
-                    key: None,
-                },
-            ],
-        }];
-        s.bindings.button_0 = settings::Binding::Macro {
-            macro_id: Some("m_chord".into()),
-            steps: Vec::new(),
+                ..Default::default()
+            },
+            ..Default::default()
         };
         match build_pen_profile(&s).barrel_1 {
             CoreBinding::Macro(steps) => {

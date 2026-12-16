@@ -955,8 +955,13 @@ mod tests {
 
     #[test]
     fn barrel_binding_round_trips_as_snake_case_kind() {
-        let mut s = Settings::default();
-        s.bindings.button_0 = Binding::Barrel;
+        let s = Settings {
+            bindings: PenBindings {
+                button_0: Binding::Barrel,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
         let json = serde_json::to_vec(&s).unwrap();
         assert!(
             String::from_utf8_lossy(&json).contains(r#""kind":"barrel""#),
@@ -975,16 +980,18 @@ mod tests {
         assert!(p.clean && p.reset.is_empty());
         assert_eq!(p.settings.pressure_curve, PressureCurveSettings::default());
 
-        let mut s = Settings::default();
-        s.pressure_curve = PressureCurveSettings {
-            x1: 0.15,
-            y1: 0.45,
-            x2: 0.45,
-            y2: 0.85,
-            input_min: 0.05,
-            input_max: 0.90,
-            output_min: 0.10,
-            output_max: 0.95,
+        let s = Settings {
+            pressure_curve: PressureCurveSettings {
+                x1: 0.15,
+                y1: 0.45,
+                x2: 0.45,
+                y2: 0.85,
+                input_min: 0.05,
+                input_max: 0.90,
+                output_min: 0.10,
+                output_max: 0.95,
+            },
+            ..Default::default()
         };
         validate(&s).expect("custom curve should validate");
         let json = serde_json::to_vec(&s).unwrap();
@@ -995,18 +1002,24 @@ mod tests {
 
     #[test]
     fn pressure_curve_validation_rejects_inverted_and_oob_ranges() {
-        let mut c = PressureCurveSettings::default();
-        c.x1 = 1.5;
+        let c = PressureCurveSettings {
+            x1: 1.5,
+            ..Default::default()
+        };
         assert!(c.validate().is_err());
 
-        let mut c = PressureCurveSettings::default();
-        c.input_min = 0.6;
-        c.input_max = 0.6;
+        let c = PressureCurveSettings {
+            input_min: 0.6,
+            input_max: 0.6,
+            ..Default::default()
+        };
         assert!(c.validate().is_err());
 
-        let mut c = PressureCurveSettings::default();
-        c.output_min = 0.8;
-        c.output_max = 0.2;
+        let c = PressureCurveSettings {
+            output_min: 0.8,
+            output_max: 0.2,
+            ..Default::default()
+        };
         assert!(c.validate().is_err());
     }
 
@@ -1043,28 +1056,33 @@ mod tests {
             }
         );
 
-        let mut s = Settings::default();
-        s.tilt_sensitivity = 1.65;
-        s.bindings.button_0 = Binding::Mouse {
-            button: MouseButton::X1,
-            mode: TriggerMode::Tap,
-        };
-        s.macros = vec![MacroDefinition {
-            id: "macro_undo".into(),
-            name: "Undo".into(),
-            steps: vec![
-                MacroStepSetting::KeyTap {
-                    keys: vec!["Ctrl".into(), "Z".into()],
+        let s = Settings {
+            tilt_sensitivity: 1.65,
+            bindings: PenBindings {
+                button_0: Binding::Mouse {
+                    button: MouseButton::X1,
+                    mode: TriggerMode::Tap,
                 },
-                MacroStepSetting::DelayMs { ms: 25 },
-                MacroStepSetting::MouseTap {
-                    button: MouseButton::X2,
+                button_1: Binding::Macro {
+                    macro_id: Some("macro_undo".into()),
+                    steps: Vec::new(),
                 },
-            ],
-        }];
-        s.bindings.button_1 = Binding::Macro {
-            macro_id: Some("macro_undo".into()),
-            steps: Vec::new(),
+                ..Default::default()
+            },
+            macros: vec![MacroDefinition {
+                id: "macro_undo".into(),
+                name: "Undo".into(),
+                steps: vec![
+                    MacroStepSetting::KeyTap {
+                        keys: vec!["Ctrl".into(), "Z".into()],
+                    },
+                    MacroStepSetting::DelayMs { ms: 25 },
+                    MacroStepSetting::MouseTap {
+                        button: MouseButton::X2,
+                    },
+                ],
+            }],
+            ..Default::default()
         };
         validate(&s).expect("custom bindings and tilt should validate");
         let json = serde_json::to_vec(&s).unwrap();
@@ -1077,8 +1095,10 @@ mod tests {
 
     #[test]
     fn tilt_sensitivity_validation_rejects_out_of_range() {
-        let mut s = Settings::default();
-        s.tilt_sensitivity = -0.1;
+        let mut s = Settings {
+            tilt_sensitivity: -0.1,
+            ..Default::default()
+        };
         assert!(validate(&s).is_err());
         s.tilt_sensitivity = 2.6;
         assert!(validate(&s).is_err());
