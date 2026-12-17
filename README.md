@@ -100,11 +100,10 @@ cargo test --workspace
 # Build the MSI
 cd apps/penflow-gui/src-tauri
 cargo tauri build --bundles msi
-cd ../../..
 # → target/release/bundle/msi/Penflow_<version>_x64_en-US.msi
 
 # Build the APK
-cd android
+cd ../../../android
 ./gradlew testDebugUnitTest assembleDev
 # → app/build/outputs/apk/dev/app-dev.apk
 ```
