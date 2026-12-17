@@ -6,6 +6,7 @@ import {
     Switch,
     Dropdown,
     Option,
+    OptionGroup,
     SpinButton,
     Slider,
     Text,
@@ -801,14 +802,34 @@ const KEY_GROUPS = [
 
 const MAX_MACRO_STEPS = 64;
 const DEFAULT_RESOLUTION = { width: 2880, height: 1800 };
-const RESOLUTION_PRESETS = [
-    { key: "2880x1800", width: 2880, height: 1800, native: true },
-    { key: "2560x1600", width: 2560, height: 1600 },
-    { key: "1920x1200", width: 1920, height: 1200 },
-    { key: "1920x1080", width: 1920, height: 1080 },
-    { key: "1600x1000", width: 1600, height: 1000 },
-    { key: "1280x800", width: 1280, height: 800 },
+const RESOLUTION_GROUPS = [
+    {
+        key: "16:10",
+        labelKey: "resGroup16x10",
+        presets: [
+            { key: "2880x1800", width: 2880, height: 1800, native: true },
+            { key: "2560x1600", width: 2560, height: 1600 },
+            { key: "1920x1200", width: 1920, height: 1200 },
+        ],
+    },
+    {
+        key: "1.53:1",
+        labelKey: "resGroupMvp11",
+        presets: [
+            { key: "2200x1440", width: 2200, height: 1440, native: true },
+            { key: "1650x1080", width: 1650, height: 1080 },
+        ],
+    },
+    {
+        key: "16:9",
+        labelKey: "resGroup16x9",
+        presets: [
+            { key: "2560x1440", width: 2560, height: 1440 },
+            { key: "1920x1080", width: 1920, height: 1080 },
+        ],
+    },
 ];
+const RESOLUTION_PRESETS = RESOLUTION_GROUPS.flatMap((g) => g.presets);
 
 function resolutionKey(r) {
     const key = `${r.width}x${r.height}`;
@@ -1434,11 +1455,7 @@ function HomePage({ ctx }) {
                 </div>
             </div>
             <section className={styles.card}>
-                <Row
-                    title={t("mode")}
-                    desc={isDuplicate ? t("duplicateDesc") : t("extendDesc")}
-                    styles={styles}
-                >
+                <Row title={t("mode")} styles={styles}>
                     <Segmented
                         label={t("mode")}
                         value={settings.topology ?? "extend"}
@@ -1470,7 +1487,9 @@ function DisplayPage({ ctx }) {
     const isDuplicate = settings.topology === "duplicate";
     const screenOff = isDuplicate && settings.screen_off === true;
     const res = settings.vdd_resolution ?? DEFAULT_RESOLUTION;
-    const resKey = resolutionKey(res);
+    const matchedResKey = resolutionKey(res);
+    const [customRes, setCustomRes] = useState(() => matchedResKey === "custom");
+    const resKey = customRes ? "custom" : matchedResKey;
     const resPreset = RESOLUTION_PRESETS.find((p) => p.key === resKey);
     const resLabel = resPreset ? presetLabel(resPreset, t) : t("custom");
     const mbps = Math.round(settings.bitrate_bps / 1_000_000);
@@ -1481,11 +1500,7 @@ function DisplayPage({ ctx }) {
             <h1 className={styles.pageTitle}>{t("navDisplay")}</h1>
             <ctx.Banners />
             <section className={styles.card}>
-                <Row
-                    title={t("mode")}
-                    desc={isDuplicate ? t("duplicateDesc") : t("extendDesc")}
-                    styles={styles}
-                >
+                <Row title={t("mode")} styles={styles}>
                     <Segmented
                         label={t("mode")}
                         value={settings.topology ?? "extend"}
@@ -1498,7 +1513,7 @@ function DisplayPage({ ctx }) {
                     />
                 </Row>
                 {!isDuplicate && (
-                    <Row title={t("resolution")} desc={t("resolutionDesc")} styles={styles}>
+                    <Row title={t("resolution")} styles={styles}>
                         <Dropdown
                             aria-label={t("resolution")}
                             className={styles.dropdown}
@@ -1506,12 +1521,22 @@ function DisplayPage({ ctx }) {
                             selectedOptions={[resKey]}
                             onOptionSelect={(_, d) => {
                                 const p = RESOLUTION_PRESETS.find((x) => x.key === d.optionValue);
-                                if (p) setRes({ width: p.width, height: p.height });
-                                else if (resKey !== "custom") setRes({ width: res.width - 2, height: res.height });
+                                if (p) {
+                                    setCustomRes(false);
+                                    if (p.width !== res.width || p.height !== res.height) {
+                                        setRes({ width: p.width, height: p.height });
+                                    }
+                                } else {
+                                    setCustomRes(true);
+                                }
                             }}
                         >
-                            {RESOLUTION_PRESETS.map((p) => (
-                                <Option key={p.key} value={p.key}>{presetLabel(p, t)}</Option>
+                            {RESOLUTION_GROUPS.map((g) => (
+                                <OptionGroup key={g.key} label={t(g.labelKey)}>
+                                    {g.presets.map((p) => (
+                                        <Option key={p.key} value={p.key}>{presetLabel(p, t)}</Option>
+                                    ))}
+                                </OptionGroup>
                             ))}
                             <Option value="custom">{t("custom")}</Option>
                         </Dropdown>
@@ -1636,8 +1661,6 @@ function BindingRow({ label, slot, onChange, macros, onEditMacros, t, styles }) 
     let detail = null;
     if (slot.kind === "barrel") {
         detail = <span className={styles.rowDesc}>{t("barrelDesc")}</span>;
-    } else if (slot.kind === "eraser_toggle") {
-        detail = <span className={styles.rowDesc}>{t("eraserDesc")}</span>;
     } else if (slot.kind === "mouse") {
         detail = (
             <>
@@ -1867,7 +1890,7 @@ function PenPage({ ctx }) {
                 ))}
             </section>
             <section className={styles.card}>
-                <Row title={t("pressureCurve")} desc={t("pressureCurveDesc")} styles={styles}>
+                <Row title={t("pressureCurve")} styles={styles}>
                     <Dropdown
                         aria-label={t("pressureCurve")}
                         className={styles.dropdown}
@@ -1916,7 +1939,7 @@ function PenPage({ ctx }) {
                         </Button>
                     </div>
                 </div>
-                <Row title={t("tiltSensitivity")} desc={t("tiltSensitivityDesc")} styles={styles}>
+                <Row title={t("tiltSensitivity")} styles={styles}>
                     <Slider
                         aria-label={t("tiltSensitivity")}
                         className={styles.slider}
@@ -1930,9 +1953,6 @@ function PenPage({ ctx }) {
                     <Button onClick={() => applyTilt(1.0)}>{t("resetTilt")}</Button>
                 </Row>
             </section>
-            <div className={styles.footer}>
-                <span>{t("applyImmediate")}</span>
-            </div>
         </>
     );
 }
@@ -2544,7 +2564,7 @@ function MacrosPage({ ctx }) {
                 </section>
             )}
             <div className={styles.footer}>
-                <span>{isListDirty ? t("macroUnsavedHint") : t("macroSaveNotice")}</span>
+                {isListDirty && <span>{t("macroUnsavedHint")}</span>}
                 <div className={styles.footerEnd} style={{ display: "flex", gap: "8px" }}>
                     <Button disabled={!isListDirty} onClick={handleRevertMacros}>
                         {t("revertMacro")}
