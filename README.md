@@ -20,13 +20,14 @@ This is a fork of [**zhangyushao0/zpenflow**](https://github.com/zhangyushao0/zp
 This fork builds on [upstream `zpenflow`](https://github.com/zhangyushao0/zpenflow) with the following additions:
 
 - **Expanded Pro Pen 3 button bindings:**
-  - **Tap/Hold Shortcuts** — inline key picker supporting side-specific modifiers (`LCtrl`/`RCtrl`, `LShift`/`RShift`, `LAlt`/`RAlt`, `LWin`/`RWin`), hardware scan codes, OEM punctuation, Numpad keys, and Context Menu (`Menu`).
+  - **App pen profiles** — Set bindings and curve profiles on a per-application basis.
+  - **Shortcuts** — inline key picker supporting side-specific modifiers (`LCtrl`/`RCtrl`, `LShift`/`RShift`, `LAlt`/`RAlt`, `LWin`/`RWin`), Numpad keys, and Context Menu (`Menu`) with tap/hold functionality.
   - **Tap/Hold Mouse buttons** — adds Back/Forward (`X1` / `X2`) alongside Left, Right, and Middle.
-  - **Run-to-completion Macros** — up to 64 steps with delays, executed on a host background worker with automatic key/button release on completion.
-  - **Hold-to-erase & Barrel switch** — New barrel switch and updated erase button behaviour to match native Windows Ink implementation.
-  - Binding changes apply live mid-session without reconnecting.
+  - **Macro support** — Create and save macros, up to 64 steps with delays, executed on a host background worker.
+  - **Hold-to-erase & Barrel switch** — New barrel switch and updated erase button behaviour to match native Surface / Wacom Feel / Windows Ink implementation.
+  - Binding changes apply mid-session without reconnecting.
 - **Interactive pressure curve & tilt sensitivity:**
-  - Drag handles on a graph to tune pressure curve (including deadzone/saturation and output min/max), switch between presets (*Linear*, *Soft*, *Firm*, *Custom*), and adjust tilt sensitivity.
+  - Graph editor to tune pressure curve (including deadzone/saturation and output min/max), switch between presets (*Linear*, *Soft*, *Firm*, *Custom*), and adjust tilt sensitivity.
 - **Distraction-free Android client & Device Owner Kiosk Mode:**
   - Keeps the tablet screen awake and suppresses floating heads-up notifications via Do Not Disturb access while drawing.
   - Optional **Device Owner Kiosk Mode** (`LOCK_TASK_FEATURE_NONE`) locks system bars and edge gestures, managed via a triple-press **Volume Down** menu (*Enter / Unlock Kiosk Mode*, *Auto-lock on open*, *Exit App*, and in-app *Remove Device Owner…* without a factory reset).
