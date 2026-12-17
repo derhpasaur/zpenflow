@@ -1,7 +1,6 @@
 import React, { useEffect, useState, useCallback, useRef, useMemo } from "react";
 import {
     Button,
-    Checkbox,
     Input,
     Switch,
     Dropdown,
@@ -10,6 +9,8 @@ import {
     SpinButton,
     Slider,
     Text,
+    Dialog,
+    DialogSurface,
     MessageBar,
     MessageBarBody,
     MessageBarTitle,
@@ -75,7 +76,8 @@ const useStyles = makeStyles({
             content: '""',
             position: "absolute",
             left: "0",
-            top: "12px",
+            top: "50%",
+            transform: "translateY(-50%)",
             width: "3px",
             height: "16px",
             ...shorthands.borderRadius("2px"),
@@ -291,149 +293,218 @@ const useStyles = makeStyles({
         ":hover": { backgroundColor: "rgba(255, 255, 255, 0.06)" },
         ":disabled": { opacity: 0.35, cursor: "default" },
     },
-    keyCapture: {
-        minWidth: "136px",
-        height: "28px",
-        ...shorthands.padding("0", "10px"),
-        ...shorthands.border("1px", "solid", tokens.colorNeutralStroke1),
-        ...shorthands.borderRadius("4px"),
-        backgroundColor: "rgba(0, 0, 0, 0.24)",
-        color: tokens.colorNeutralForeground1,
-        fontFamily: "'Cascadia Mono', Consolas, monospace",
-        fontSize: "12px",
-        cursor: "pointer",
-        textAlign: "left",
-        ":hover": {
-            ...shorthands.borderColor(tokens.colorBrandStroke1),
-            backgroundColor: "rgba(255, 255, 255, 0.06)",
-        },
-    },
     keyCaptureActive: {
         ...shorthands.borderColor(tokens.colorBrandStroke1),
         backgroundColor: tokens.colorBrandBackground2,
         color: tokens.colorBrandForeground2,
+        ":hover": {
+            ...shorthands.borderColor(tokens.colorBrandStroke1),
+            backgroundColor: tokens.colorBrandBackground2Hover,
+        },
     },
-    keyCaptureEmpty: { color: tokens.colorNeutralForeground3, fontFamily: "inherit" },
-    shortcutNestedPanel: {
-        marginTop: "4px",
-        marginBottom: "4px",
-        marginLeft: "30px",
-        ...shorthands.padding("10px", "12px"),
-        ...shorthands.borderRadius("6px"),
-        ...shorthands.border("1px", "solid", tokens.colorNeutralStroke2),
-        backgroundColor: "rgba(0, 0, 0, 0.22)",
-        display: "flex",
-        flexDirection: "column",
-        gap: "8px",
-    },
-    shortcutPreviewRow: {
-        display: "flex",
-        alignItems: "center",
-        gap: "8px",
-        minHeight: "26px",
-        paddingBottom: "6px",
-        borderBottom: `1px solid ${tokens.colorNeutralStroke2}`,
-    },
-    shortcutChips: {
-        display: "flex",
-        alignItems: "center",
-        flexWrap: "wrap",
-        gap: "6px",
-        flex: 1,
-        minWidth: 0,
-    },
-    keyChip: {
+    shortcutInlineWrap: {
         display: "inline-flex",
-        alignItems: "center",
-        gap: "5px",
-        ...shorthands.padding("2px", "8px"),
-        ...shorthands.borderRadius("4px"),
-        ...shorthands.border("1px", "solid", tokens.colorBrandStroke1),
-        backgroundColor: tokens.colorBrandBackground2,
-        color: tokens.colorBrandForeground2,
-        fontFamily: "'Cascadia Mono', Consolas, monospace",
-        fontSize: "12px",
-    },
-    keyChipRemove: {
-        ...shorthands.border("none"),
-        ...shorthands.padding("0", "2px"),
-        backgroundColor: "transparent",
-        color: "inherit",
-        cursor: "pointer",
-        fontSize: "11px",
-        opacity: 0.8,
-        ":hover": { opacity: 1 },
-    },
-    shortcutSectionLabel: {
-        fontSize: "11px",
-        fontWeight: 600,
-        textTransform: "uppercase",
-        letterSpacing: "0.04em",
-        color: tokens.colorNeutralForeground3,
-        marginBottom: "4px",
-    },
-    modifierGrid: {
-        display: "grid",
-        gridTemplateColumns: "repeat(4, minmax(0, 1fr))",
-        gap: "2px 8px",
-    },
-    shortcutFilterRow: {
-        display: "flex",
-        alignItems: "center",
-        gap: "8px",
-        flexWrap: "wrap",
-    },
-    catPills: {
-        display: "flex",
         alignItems: "center",
         gap: "4px",
         flexWrap: "wrap",
+        minWidth: 0,
     },
-    catPill: {
-        height: "24px",
-        ...shorthands.padding("0", "8px"),
-        ...shorthands.border("1px", "solid", tokens.colorNeutralStroke2),
+    shortcutTriggerBtn: {
+        display: "inline-flex",
+        alignItems: "center",
+        flexWrap: "wrap",
+        gap: "4px",
+        minHeight: "32px",
+        minWidth: "136px",
+        maxWidth: "270px",
+        ...shorthands.padding("3px", "10px"),
+        ...shorthands.border("1px", "solid", tokens.colorNeutralStroke1),
+        borderBottomColor: tokens.colorNeutralStrokeAccessible,
         ...shorthands.borderRadius("4px"),
-        backgroundColor: "rgba(255, 255, 255, 0.03)",
-        color: tokens.colorNeutralForeground2,
+        backgroundColor: tokens.colorNeutralBackground1,
+        color: tokens.colorNeutralForeground1,
         fontFamily: "inherit",
-        fontSize: "11px",
+        fontSize: "13px",
+        textAlign: "left",
         cursor: "pointer",
-        ":hover": { backgroundColor: "rgba(255, 255, 255, 0.08)" },
+        ":hover": {
+            backgroundColor: tokens.colorNeutralBackground1Hover,
+            ...shorthands.borderColor(tokens.colorNeutralStroke1Hover),
+            borderBottomColor: tokens.colorNeutralStrokeAccessibleHover,
+        },
+        ":active": {
+            backgroundColor: tokens.colorNeutralBackground1Pressed,
+        },
     },
-    catPillOn: {
+    shortcutPlaceholder: {
+        fontSize: "13px",
+        color: tokens.colorNeutralForeground3,
+    },
+    overlayBackdrop: {
+        backgroundColor: "rgba(0, 0, 0, 0.48)",
+    },
+    overlaySurface: {
+        width: "min(560px, calc(100vw - 32px))",
+        maxWidth: "calc(100vw - 32px)",
+        height: "fit-content",
+        maxHeight: "calc(100vh - 32px)",
+        display: "flex",
+        flexDirection: "column",
+        boxSizing: "border-box",
+        overflow: "hidden",
+        ...shorthands.padding("0"),
+        ...shorthands.border("1px", "solid", tokens.colorNeutralStroke2),
+        ...shorthands.borderRadius("8px"),
+        backgroundColor: "#303030",
+        color: tokens.colorNeutralForeground1,
+    },
+    overlayHeader: {
+        flexShrink: 0,
+        display: "flex",
+        alignItems: "center",
+        justifyContent: "space-between",
+        flexWrap: "wrap",
+        gap: "8px",
+        minHeight: "48px",
+        ...shorthands.padding("10px", "12px", "10px", "16px"),
+        ...shorthands.borderBottom("1px", "solid", tokens.colorNeutralStroke2),
+    },
+    overlayHeaderSummary: {
+        display: "flex",
+        alignItems: "center",
+        flexWrap: "wrap",
+        gap: "5px",
+        flex: "1 1 160px",
+        minWidth: 0,
+    },
+    overlayBody: {
+        display: "flex",
+        flexDirection: "column",
+        flex: "1 1 auto",
+        minHeight: 0,
+        overflowY: "auto",
+        ...shorthands.padding("0", "16px", "14px"),
+    },
+    overlayRow: {
+        flexShrink: 0,
+        display: "flex",
+        alignItems: "center",
+        justifyContent: "space-between",
+        flexWrap: "wrap",
+        gap: "12px",
+        minHeight: "48px",
+        ...shorthands.padding("10px", "0", "0"),
+        ...shorthands.borderTop("1px", "solid", tokens.colorNeutralStroke2),
+    },
+    overlayRowStack: {
+        display: "flex",
+        flexDirection: "column",
+        flex: "1 1 auto",
+        minHeight: 0,
+        gap: "10px",
+        ...shorthands.padding("12px", "0"),
+    },
+    keycap: {
+        display: "inline-flex",
+        alignItems: "center",
+        gap: "4px",
+        ...shorthands.padding("2px", "7px"),
+        ...shorthands.borderRadius("4px"),
+        ...shorthands.border("1px", "solid", tokens.colorNeutralStroke1),
+        backgroundColor: "rgba(255, 255, 255, 0.06)",
+        color: tokens.colorNeutralForeground1,
+        fontFamily: "inherit",
+        fontSize: "12px",
+        lineHeight: "18px",
+    },
+    keycapBtn: {
+        cursor: "pointer",
+        ":hover": {
+            backgroundColor: "rgba(255, 255, 255, 0.12)",
+            ...shorthands.borderColor(tokens.colorNeutralStroke1Hover),
+        },
+    },
+    keycapLive: {
         ...shorthands.borderColor(tokens.colorBrandStroke1),
         backgroundColor: tokens.colorBrandBackground2,
         color: tokens.colorBrandForeground2,
     },
+    keycapRemove: {
+        display: "inline-flex",
+        alignItems: "center",
+        justifyContent: "center",
+        ...shorthands.border("0"),
+        ...shorthands.padding("0", "1px"),
+        backgroundColor: "transparent",
+        color: tokens.colorNeutralForeground2,
+        fontFamily: "inherit",
+        cursor: "pointer",
+        ":hover": { color: tokens.colorNeutralForeground1 },
+    },
+    modifierRow: {
+        display: "grid",
+        gridTemplateColumns: "repeat(4, minmax(0, 1fr))",
+        gap: "6px",
+        flex: "1 1 240px",
+        maxWidth: "420px",
+    },
+    modToggle: {
+        height: "30px",
+        ...shorthands.padding("0", "8px"),
+        ...shorthands.border("1px", "solid", tokens.colorNeutralStroke1),
+        ...shorthands.borderRadius("4px"),
+        backgroundColor: "rgba(255, 255, 255, 0.04)",
+        color: tokens.colorNeutralForeground2,
+        fontFamily: "inherit",
+        fontSize: "12px",
+        cursor: "pointer",
+        ":hover": { backgroundColor: "rgba(255, 255, 255, 0.08)" },
+    },
+    modToggleOn: {
+        ...shorthands.borderColor(tokens.colorBrandStroke1),
+        backgroundColor: tokens.colorBrandBackground2,
+        color: tokens.colorBrandForeground2,
+        ":hover": { backgroundColor: tokens.colorBrandBackground2Hover },
+    },
+    shortcutFilterRow: {
+        flexShrink: 0,
+        display: "flex",
+        alignItems: "center",
+        gap: "8px",
+        flexWrap: "wrap",
+    },
     inlineKeyScroll: {
-        maxHeight: "184px",
+        flex: "1 1 auto",
+        minHeight: "100px",
+        maxHeight: "min(258px, 35vh)",
         overflowY: "auto",
         display: "flex",
         flexDirection: "column",
-        gap: "10px",
+        gap: "12px",
         paddingRight: "4px",
     },
     keyGroupTitle: {
-        fontSize: "11px",
-        fontWeight: 600,
+        fontSize: "12px",
         color: tokens.colorNeutralForeground3,
-        marginBottom: "4px",
+        marginBottom: "6px",
     },
     keyGrid: {
         display: "grid",
-        gridTemplateColumns: "repeat(auto-fill, minmax(104px, 1fr))",
-        gap: "5px",
+        gridTemplateColumns: "repeat(auto-fill, minmax(96px, 1fr))",
+        gap: "6px",
     },
     keyOptionBtn: {
         display: "flex",
-        alignItems: "center",
-        gap: "6px",
-        ...shorthands.padding("5px", "7px"),
+        flexDirection: "column",
+        justifyContent: "center",
+        minWidth: 0,
+        minHeight: "36px",
+        ...shorthands.padding("5px", "9px"),
         ...shorthands.borderRadius("4px"),
         ...shorthands.border("1px", "solid", tokens.colorNeutralStroke2),
-        backgroundColor: "rgba(255, 255, 255, 0.03)",
+        backgroundColor: "rgba(255, 255, 255, 0.04)",
         color: tokens.colorNeutralForeground1,
+        fontFamily: "inherit",
         fontSize: "12px",
         cursor: "pointer",
         textAlign: "left",
@@ -446,32 +517,16 @@ const useStyles = makeStyles({
         ...shorthands.borderColor(tokens.colorBrandStroke1),
         backgroundColor: tokens.colorBrandBackground2,
         color: tokens.colorBrandForeground2,
-    },
-    keyOptionBox: {
-        width: "13px",
-        height: "13px",
-        ...shorthands.borderRadius("3px"),
-        ...shorthands.border("1px", "solid", tokens.colorNeutralStroke1),
-        display: "inline-flex",
-        alignItems: "center",
-        justifyContent: "center",
-        fontSize: "9px",
-        flexShrink: 0,
-    },
-    keyOptionBoxSelected: {
-        ...shorthands.borderColor(tokens.colorBrandStroke1),
-        backgroundColor: tokens.colorBrandBackground,
-        color: tokens.colorNeutralForegroundOnBrand,
-    },
-    keyOptionText: {
-        display: "flex",
-        flexDirection: "column",
-        minWidth: 0,
+        ":hover": { backgroundColor: tokens.colorBrandBackground2Hover },
     },
     keyOptionToken: {
-        fontFamily: "'Cascadia Mono', Consolas, monospace",
+        fontFamily: "inherit",
         fontSize: "12px",
+        fontWeight: 500,
         lineHeight: "14px",
+        whiteSpace: "nowrap",
+        overflow: "hidden",
+        textOverflow: "ellipsis",
     },
     keyOptionDesc: {
         fontSize: "10px",
@@ -480,23 +535,16 @@ const useStyles = makeStyles({
         overflow: "hidden",
         textOverflow: "ellipsis",
     },
+    alignEnd: {
+        marginLeft: "auto",
+        flexShrink: 0,
+    },
     macroBadge: {
         fontSize: "12px",
         color: tokens.colorNeutralForeground3,
         ...shorthands.padding("2px", "8px"),
         ...shorthands.borderRadius("4px"),
         backgroundColor: "rgba(255, 255, 255, 0.05)",
-    },
-    macroPanel: {
-        marginTop: "8px",
-        marginLeft: "126px",
-        ...shorthands.padding("10px", "12px"),
-        ...shorthands.borderRadius("6px"),
-        ...shorthands.border("1px", "solid", tokens.colorNeutralStroke2),
-        backgroundColor: "rgba(0, 0, 0, 0.16)",
-        display: "flex",
-        flexDirection: "column",
-        gap: "8px",
     },
     macroStepRow: {
         display: "flex",
@@ -511,8 +559,14 @@ const useStyles = makeStyles({
         textAlign: "right",
         flexShrink: 0,
     },
-    macroStepActions: {
+    macroStepRight: {
         marginLeft: "auto",
+        display: "flex",
+        alignItems: "center",
+        gap: "8px",
+        flexShrink: 0,
+    },
+    macroStepActions: {
         display: "flex",
         alignItems: "center",
         gap: "4px",
@@ -520,6 +574,7 @@ const useStyles = makeStyles({
     macroAddBar: {
         display: "flex",
         alignItems: "center",
+        justifyContent: "flex-end",
         gap: "8px",
         flexWrap: "wrap",
         paddingTop: "2px",
@@ -552,7 +607,8 @@ const useStyles = makeStyles({
             content: '""',
             position: "absolute",
             left: "0",
-            top: "12px",
+            top: "50%",
+            transform: "translateY(-50%)",
             width: "3px",
             height: "24px",
             ...shorthands.borderRadius("2px"),
@@ -666,9 +722,20 @@ const ReconnectIcon = (p) => (
         <path d="M20 5v6h-6" />
     </Svg>
 );
-const CheckIcon = () => (
-    <Svg size={14} strokeWidth="2.2" stroke="#6ccb5f">
+const CheckIcon = ({ size = 14, stroke = "#6ccb5f", strokeWidth = "2.2" }) => (
+    <Svg size={size} strokeWidth={strokeWidth} stroke={stroke}>
         <path d="M5 12l5 5 9-10" />
+    </Svg>
+);
+const DismissIcon = ({ size = 12 }) => (
+    <Svg size={size} strokeWidth="2">
+        <path d="M6 6l12 12M18 6L6 18" />
+    </Svg>
+);
+const SearchIcon = ({ size = 14 }) => (
+    <Svg size={size} strokeWidth="1.8">
+        <circle cx="11" cy="11" r="6.5" />
+        <path d="M16 16l4.5 4.5" />
     </Svg>
 );
 
@@ -1065,9 +1132,9 @@ function stateToBinding(s) {
 
 // ---------- small building blocks ----------
 
-function Segmented({ label, value, options, onChange, compact = false, styles }) {
+function Segmented({ label, value, options, onChange, compact = false, className, styles }) {
     return (
-        <div role="radiogroup" aria-label={label} className={styles.seg}>
+        <div role="radiogroup" aria-label={label} className={mergeClasses(styles.seg, className)}>
             {options.map((o) => (
                 <button
                     key={o.value}
@@ -1108,17 +1175,234 @@ function SwitchRow({ title, desc, checked, onChange, styles }) {
     );
 }
 
-function ShortcutEditorPanel({
+function eventToPenflowKey(e) {
+    const code = e.code || "";
+    const codeMap = {
+        ControlLeft: "LCtrl",
+        ControlRight: "RCtrl",
+        ShiftLeft: "LShift",
+        ShiftRight: "RShift",
+        AltLeft: "LAlt",
+        AltRight: "RAlt",
+        MetaLeft: "LWin",
+        MetaRight: "RWin",
+        Space: "Space",
+        Enter: "Enter",
+        NumpadEnter: "Enter",
+        Tab: "Tab",
+        Backspace: "Backspace",
+        Escape: "Escape",
+        Delete: "Delete",
+        Insert: "Insert",
+        Home: "Home",
+        End: "End",
+        PageUp: "PageUp",
+        PageDown: "PageDown",
+        ArrowUp: "Up",
+        ArrowDown: "Down",
+        ArrowLeft: "Left",
+        ArrowRight: "Right",
+        BracketLeft: "[",
+        BracketRight: "]",
+        Minus: "-",
+        Equal: "=",
+        Comma: ",",
+        Period: ".",
+        Slash: "/",
+        Semicolon: ";",
+        Quote: "'",
+        Backslash: "\\",
+        Backquote: "`",
+        NumpadAdd: "NumpadAdd",
+        NumpadSubtract: "NumpadSubtract",
+        NumpadMultiply: "NumpadMultiply",
+        NumpadDivide: "NumpadDivide",
+        NumpadDecimal: "NumpadDecimal",
+        CapsLock: "CapsLock",
+        NumLock: "NumLock",
+        ScrollLock: "ScrollLock",
+        PrintScreen: "PrintScreen",
+        Pause: "Pause",
+    };
+    if (codeMap[code]) return codeMap[code];
+    if (/^Key[A-Z]$/.test(code)) return code.slice(3);
+    if (/^Digit[0-9]$/.test(code)) return code.slice(5);
+    if (/^F([1-9]|1[0-9]|2[0-4])$/.test(code)) return code;
+    if (/^Numpad[0-9]$/.test(code)) return code;
+    const key = e.key || "";
+    if (/^[a-zA-Z]$/.test(key)) return key.toUpperCase();
+    if (/^[0-9]$/.test(key)) return key;
+    if (key === "Control") return "LCtrl";
+    if (key === "Shift") return "LShift";
+    if (key === "Alt") return "LAlt";
+    if (key === "Meta") return "LWin";
+    return "";
+}
+
+function ShortcutRecordButton({
+    mode = "chord",
+    onCapture,
+    onCapturingChange,
+    onLiveKeysChange,
+    onEscapeCancel,
+    t,
+    styles,
+}) {
+    const [capturing, setCapturing] = useState(false);
+    const pressedCodesRef = useRef(new Set());
+    const heldModsRef = useRef(new Set());
+
+    const setCapturingState = useCallback(
+        (next) => {
+            setCapturing(next);
+            onCapturingChange?.(next);
+        },
+        [onCapturingChange],
+    );
+
+    const reset = useCallback(() => {
+        pressedCodesRef.current.clear();
+        heldModsRef.current.clear();
+        onLiveKeysChange?.([]);
+        setCapturingState(false);
+    }, [onLiveKeysChange, setCapturingState]);
+
+    useEffect(() => () => {
+        onLiveKeysChange?.([]);
+        onCapturingChange?.(false);
+    }, [onCapturingChange, onLiveKeysChange]);
+
+    const start = () => {
+        pressedCodesRef.current.clear();
+        heldModsRef.current.clear();
+        onLiveKeysChange?.([]);
+        setCapturingState(true);
+    };
+
+    const orderedHeldMods = (modSet) =>
+        MODIFIER_ITEMS.map((m) => m.token).filter((tok) => modSet.has(tok));
+
+    const onKeyDown = (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        if (e.repeat) return;
+
+        const noMods = !e.ctrlKey && !e.altKey && !e.shiftKey && !e.metaKey;
+        if (e.key === "Escape" && noMods) {
+            onEscapeCancel?.();
+            reset();
+            return;
+        }
+
+        const tok = eventToPenflowKey(e);
+        if (mode === "single") {
+            if (tok) onCapture(tok);
+            reset();
+            return;
+        }
+
+        pressedCodesRef.current.add(e.code || e.key);
+        const modSet = new Set(heldModsRef.current);
+        if (e.ctrlKey && !modSet.has("LCtrl") && !modSet.has("RCtrl")) modSet.add("LCtrl");
+        if (e.altKey && !modSet.has("LAlt") && !modSet.has("RAlt")) modSet.add("LAlt");
+        if (e.shiftKey && !modSet.has("LShift") && !modSet.has("RShift")) modSet.add("LShift");
+        if (e.metaKey && !modSet.has("LWin") && !modSet.has("RWin")) modSet.add("LWin");
+
+        if (MOD_ORDER.includes(tok)) {
+            modSet.add(LEGACY_MOD_TO_LEFT[tok] ?? tok);
+            heldModsRef.current = modSet;
+            onLiveKeysChange?.(orderedHeldMods(modSet));
+            return;
+        }
+
+        if (tok) {
+            onCapture([...orderedHeldMods(modSet), tok]);
+        }
+        reset();
+    };
+
+    const onKeyUp = (e) => {
+        if (mode !== "chord") return;
+        e.preventDefault();
+        e.stopPropagation();
+        pressedCodesRef.current.delete(e.code || e.key);
+        if (pressedCodesRef.current.size === 0 && heldModsRef.current.size > 0) {
+            onCapture(orderedHeldMods(heldModsRef.current));
+            reset();
+        }
+    };
+
+    const onBlur = () => {
+        if (mode === "chord" && heldModsRef.current.size > 0) {
+            onCapture(orderedHeldMods(heldModsRef.current));
+        }
+        reset();
+    };
+
+    return (
+        <button
+            type="button"
+            className={mergeClasses(styles.modBtn, capturing && styles.keyCaptureActive)}
+            onClick={capturing ? reset : start}
+            onKeyDown={capturing ? onKeyDown : undefined}
+            onKeyUp={capturing ? onKeyUp : undefined}
+            onBlur={capturing ? onBlur : undefined}
+        >
+            {capturing ? t("macroRecording") : t("macroRecord")}
+        </button>
+    );
+}
+
+function ShortcutPickerButton({
     mode = "chord",
     keys = [],
     value = "",
     onChange,
-    nested = false,
+    open,
+    onOpenChange,
     t,
     styles,
 }) {
+    const [internalOpen, setInternalOpen] = useState(false);
     const [query, setQuery] = useState("");
     const [activeCat, setActiveCat] = useState("all");
+    const [isRecording, setIsRecording] = useState(false);
+    const [liveKeys, setLiveKeys] = useState([]);
+    const isRecordingRef = useRef(false);
+    const escapeHandledRef = useRef(false);
+
+    const isControlled = open !== undefined;
+    const isOpen = isControlled ? open : internalOpen;
+
+    useEffect(() => {
+        if (!isOpen) {
+            setQuery("");
+            setActiveCat("all");
+            setIsRecording(false);
+            setLiveKeys([]);
+        }
+    }, [isOpen]);
+
+    const setIsOpen = useCallback(
+        (next) => {
+            if (!isControlled) setInternalOpen(next);
+            onOpenChange?.(next);
+        },
+        [isControlled, onOpenChange],
+    );
+
+    const handleCapturingChange = useCallback((active) => {
+        isRecordingRef.current = active;
+        setIsRecording(active);
+        if (!active) setLiveKeys([]);
+    }, []);
+
+    const handleRecordEscape = useCallback(() => {
+        escapeHandledRef.current = true;
+        setTimeout(() => {
+            escapeHandledRef.current = false;
+        }, 0);
+    }, []);
 
     const currentTokens = mode === "chord" ? keys : value ? [value] : [];
 
@@ -1143,14 +1427,14 @@ function ShortcutEditorPanel({
         onChange([...orderedMods, ...nextKeysList]);
     };
 
-    const toggleModifier = (token, checked) => {
+    const toggleModifier = (token) => {
         if (mode === "single") {
-            onChange(checked ? token : "");
+            onChange(value === token ? "" : token);
             return;
         }
         const nextMods = new Set(selectedMods);
-        if (checked) nextMods.add(token);
-        else nextMods.delete(token);
+        if (nextMods.has(token)) nextMods.delete(token);
+        else nextMods.add(token);
         emitCombo(nextMods, selectedKeys);
     };
 
@@ -1170,6 +1454,16 @@ function ShortcutEditorPanel({
         ...selectedKeys,
     ];
 
+    const categoryOptions = useMemo(
+        () => [
+            { id: "all", label: t("keyCatAll") },
+            ...KEY_GROUPS.map((g) => ({ id: g.id, label: t(g.labelKey) })),
+        ],
+        [t],
+    );
+    const activeCatLabel =
+        (categoryOptions.find((c) => c.id === activeCat) ?? categoryOptions[0]).label;
+
     const filteredGroups = useMemo(() => {
         const q = query.trim().toLowerCase();
         return KEY_GROUPS.filter((g) => activeCat === "all" || g.id === activeCat)
@@ -1188,156 +1482,225 @@ function ShortcutEditorPanel({
             .filter((g) => g.items.length > 0);
     }, [query, activeCat]);
 
-    return (
-        <div className={nested ? styles.shortcutNestedPanel : styles.macroPanel}>
-            {mode === "chord" && (
-                <div className={styles.shortcutPreviewRow}>
-                    <div className={styles.shortcutChips}>
-                        {orderedDisplayTokens.length === 0 ? (
-                            <span className={styles.rowDesc}>{t("shortcutEmptyPreview")}</span>
-                        ) : (
-                            orderedDisplayTokens.map((tok) => {
-                                const isMod = selectedMods.has(tok);
-                                return (
-                                    <span key={tok} className={styles.keyChip}>
-                                        <span>{tok}</span>
-                                        <button
-                                            type="button"
-                                            className={styles.keyChipRemove}
-                                            aria-label={`${t("clear")} ${tok}`}
-                                            onClick={() =>
-                                                isMod ? toggleModifier(tok, false) : toggleKey(tok)
-                                            }
-                                        >
-                                            ✕
-                                        </button>
-                                    </span>
-                                );
-                            })
-                        )}
-                    </div>
-                    {orderedDisplayTokens.length > 0 && (
-                        <button
-                            type="button"
-                            className={styles.modBtn}
-                            onClick={() => onChange([])}
-                        >
-                            {t("clear")}
-                        </button>
-                    )}
-                </div>
-            )}
+    const triggerSummary = orderedDisplayTokens.length === 0 ? (
+        <span className={styles.shortcutPlaceholder}>{t("setKey")}</span>
+    ) : (
+        <span>{orderedDisplayTokens.join(" + ")}</span>
+    );
 
-            <div>
-                <div className={styles.shortcutSectionLabel}>{t("shortcutModifiers")}</div>
-                <div className={styles.modifierGrid}>
-                    {MODIFIER_ITEMS.map((m) => (
-                        <Checkbox
-                            key={m.token}
-                            size="medium"
-                            checked={selectedMods.has(m.token)}
-                            onChange={(_, d) => toggleModifier(m.token, Boolean(d.checked))}
-                            label={
-                                <span
-                                    style={{
-                                        fontFamily: "'Cascadia Mono', Consolas, monospace",
-                                        fontSize: "12px",
-                                    }}
-                                >
-                                    {m.label}
-                                </span>
-                            }
-                        />
-                    ))}
-                </div>
-            </div>
-
-            <div className={styles.shortcutFilterRow}>
-                <Input
-                    size="small"
-                    style={{ width: "220px" }}
-                    placeholder={t("shortcutSearchPlaceholder")}
-                    value={query}
-                    onChange={(_, d) => setQuery(d.value)}
-                    contentAfter={
-                        query ? (
-                            <button
-                                type="button"
-                                className={styles.keyChipRemove}
-                                aria-label={t("clear")}
-                                onClick={() => setQuery("")}
-                            >
-                                ✕
-                            </button>
-                        ) : undefined
-                    }
-                />
-                <div className={styles.catPills}>
+    const headerSummary = isRecording ? (
+        liveKeys.length > 0 ? (
+            <>
+                {liveKeys.map((tok, i) => (
+                    <React.Fragment key={tok}>
+                        {i > 0 && <span className={styles.shortcutPlaceholder}>+</span>}
+                        <span className={mergeClasses(styles.keycap, styles.keycapLive)}>
+                            {tok}
+                        </span>
+                    </React.Fragment>
+                ))}
+                <span className={styles.shortcutPlaceholder}>+ …</span>
+            </>
+        ) : (
+            <span className={styles.shortcutPlaceholder}>
+                {mode === "chord" ? t("macroPressShortcut") : t("macroPressKey")}
+            </span>
+        )
+    ) : orderedDisplayTokens.length === 0 ? (
+        <span className={styles.shortcutPlaceholder}>{t("setKey")}</span>
+    ) : (
+        orderedDisplayTokens.map((tok, i) => {
+            const isMod = selectedMods.has(tok);
+            return (
+                <React.Fragment key={tok}>
+                    {i > 0 && <span className={styles.shortcutPlaceholder}>+</span>}
                     <button
                         type="button"
-                        className={mergeClasses(styles.catPill, activeCat === "all" && styles.catPillOn)}
-                        onClick={() => setActiveCat("all")}
+                        className={mergeClasses(styles.keycap, styles.keycapBtn)}
+                        aria-label={`${t("clear")} ${tok}`}
+                        onClick={() => (isMod ? toggleModifier(tok) : toggleKey(tok))}
                     >
-                        {t("keyCatAll")}
+                        <span>{tok}</span>
+                        <span style={{ display: "inline-flex", color: tokens.colorNeutralForeground2 }}>
+                            <DismissIcon size={10} />
+                        </span>
                     </button>
-                    {KEY_GROUPS.map((g) => (
-                        <button
-                            key={g.id}
-                            type="button"
-                            className={mergeClasses(styles.catPill, activeCat === g.id && styles.catPillOn)}
-                            onClick={() => setActiveCat(g.id)}
-                        >
-                            {t(g.labelKey)}
-                        </button>
-                    ))}
-                </div>
-            </div>
+                </React.Fragment>
+            );
+        })
+    );
 
-            <div className={styles.inlineKeyScroll}>
-                {filteredGroups.length === 0 ? (
-                    <div className={styles.rowDesc}>{t("shortcutNoMatches")}</div>
-                ) : (
-                    filteredGroups.map((group) => (
-                        <div key={group.id}>
-                            {activeCat === "all" && (
-                                <div className={styles.keyGroupTitle}>{t(group.labelKey)}</div>
+    return (
+        <div className={styles.shortcutInlineWrap}>
+            <button
+                type="button"
+                className={mergeClasses(
+                    styles.shortcutTriggerBtn,
+                    isOpen && styles.keyCaptureActive,
+                )}
+                onClick={() => setIsOpen(true)}
+            >
+                {triggerSummary}
+            </button>
+
+            <Dialog
+                open={isOpen}
+                onOpenChange={(e, data) => {
+                    if (
+                        !data.open &&
+                        (data.type === "escapeKeyDown" || (e?.type === "keydown" && e?.key === "Escape")) &&
+                        (isRecordingRef.current || escapeHandledRef.current)
+                    ) {
+                        return;
+                    }
+                    setIsOpen(data.open);
+                }}
+            >
+                <DialogSurface
+                    className={styles.overlaySurface}
+                    backdrop={{ className: styles.overlayBackdrop }}
+                    aria-label={t("kindShortcut")}
+                >
+                    <div className={styles.overlayHeader}>
+                        <div className={styles.overlayHeaderSummary}>{headerSummary}</div>
+                        <div className={styles.rowControl}>
+                            {orderedDisplayTokens.length > 0 && !isRecording && (
+                                <Button
+                                    appearance="subtle"
+                                    size="small"
+                                    style={{ minWidth: "auto", paddingLeft: "8px", paddingRight: "8px" }}
+                                    onClick={() => onChange(mode === "chord" ? [] : "")}
+                                >
+                                    {t("clear")}
+                                </Button>
                             )}
-                            <div className={styles.keyGrid}>
-                                {group.items.map((item) => {
-                                    const active = selectedKeys.includes(item.token);
+                            <ShortcutRecordButton
+                                mode={mode}
+                                onCapture={onChange}
+                                onCapturingChange={handleCapturingChange}
+                                onLiveKeysChange={setLiveKeys}
+                                onEscapeCancel={handleRecordEscape}
+                                t={t}
+                                styles={styles}
+                            />
+                            <Button
+                                appearance="subtle"
+                                size="small"
+                                icon={<CheckIcon size={14} stroke="currentColor" />}
+                                aria-label={t("shortcutClose")}
+                                onClick={() => setIsOpen(false)}
+                            />
+                        </div>
+                    </div>
+
+                    <div className={styles.overlayBody}>
+                        <div className={styles.overlayRowStack}>
+                            <div className={styles.shortcutFilterRow}>
+                                <Input
+                                    style={{ flex: "1 1 160px", minWidth: 0 }}
+                                    placeholder={t("shortcutSearchPlaceholder")}
+                                    value={query}
+                                    onChange={(_, d) => setQuery(d.value)}
+                                    contentBefore={<SearchIcon />}
+                                    contentAfter={
+                                        query ? (
+                                            <button
+                                                type="button"
+                                                className={styles.keycapRemove}
+                                                aria-label={t("clear")}
+                                                onClick={() => setQuery("")}
+                                            >
+                                                <DismissIcon />
+                                            </button>
+                                        ) : undefined
+                                    }
+                                />
+                                <Dropdown
+                                    aria-label={t("shortcutKeys")}
+                                    className={styles.dropdownCompact}
+                                    value={activeCatLabel}
+                                    selectedOptions={[activeCat]}
+                                    onOptionSelect={(_, d) => setActiveCat(d.optionValue)}
+                                >
+                                    {categoryOptions.map((c) => (
+                                        <Option key={c.id} value={c.id}>{c.label}</Option>
+                                    ))}
+                                </Dropdown>
+                            </div>
+
+                            <div className={styles.inlineKeyScroll}>
+                                {filteredGroups.length === 0 ? (
+                                    <div className={styles.rowDesc}>{t("shortcutNoMatches")}</div>
+                                ) : (
+                                    filteredGroups.map((group) => (
+                                        <div key={group.id}>
+                                            {activeCat === "all" && (
+                                                <div className={styles.keyGroupTitle}>{t(group.labelKey)}</div>
+                                            )}
+                                            <div className={styles.keyGrid}>
+                                                {group.items.map((item) => {
+                                                    const active = selectedKeys.includes(item.token);
+                                                    return (
+                                                        <button
+                                                            key={item.token}
+                                                            type="button"
+                                                            aria-pressed={active}
+                                                            className={mergeClasses(
+                                                                styles.keyOptionBtn,
+                                                                active && styles.keyOptionBtnSelected,
+                                                            )}
+                                                            onClick={() => toggleKey(item.token)}
+                                                        >
+                                                            <span className={styles.keyOptionToken}>{item.label}</span>
+                                                            {item.desc && (
+                                                                <span className={styles.keyOptionDesc}>{item.desc}</span>
+                                                            )}
+                                                        </button>
+                                                    );
+                                                })}
+                                            </div>
+                                        </div>
+                                    ))
+                                )}
+                            </div>
+                        </div>
+
+                        <div className={styles.overlayRow}>
+                            <span className={styles.rowText}>{t("shortcutModifiers")}</span>
+                            <div className={styles.modifierRow}>
+                                {MODIFIER_ITEMS.map((m) => {
+                                    const active = selectedMods.has(m.token);
                                     return (
                                         <button
-                                            key={item.token}
+                                            key={m.token}
                                             type="button"
                                             aria-pressed={active}
+                                            title={m.desc}
                                             className={mergeClasses(
-                                                styles.keyOptionBtn,
-                                                active && styles.keyOptionBtnSelected,
+                                                styles.modToggle,
+                                                active && styles.modToggleOn,
                                             )}
-                                            onClick={() => toggleKey(item.token)}
+                                            onClick={() => toggleModifier(m.token)}
                                         >
-                                            <span
-                                                className={mergeClasses(
-                                                    styles.keyOptionBox,
-                                                    active && styles.keyOptionBoxSelected,
-                                                )}
-                                            >
-                                                {active ? "✓" : ""}
-                                            </span>
-                                            <span className={styles.keyOptionText}>
-                                                <span className={styles.keyOptionToken}>{item.label}</span>
-                                                {item.desc && (
-                                                    <span className={styles.keyOptionDesc}>{item.desc}</span>
-                                                )}
-                                            </span>
+                                            {m.label}
                                         </button>
                                     );
                                 })}
                             </div>
                         </div>
-                    ))
-                )}
-            </div>
+                    </div>
+                </DialogSurface>
+            </Dialog>
+
+            {orderedDisplayTokens.length > 0 && (
+                <Button
+                    appearance="subtle"
+                    size="small"
+                    icon={<DismissIcon />}
+                    aria-label={t("clear")}
+                    onClick={() => onChange(mode === "chord" ? [] : "")}
+                />
+            )}
         </div>
     );
 }
@@ -1637,7 +2000,7 @@ function DisplayPage({ ctx }) {
 }
 
 function BindingRow({ label, slot, onChange, macros, onEditMacros, t, styles }) {
-    const [shortcutExpanded, setShortcutExpanded] = useState(() => (slot.keys?.length ?? 0) === 0);
+    const [shortcutOpen, setShortcutOpen] = useState(false);
 
     const kinds = [
         ["none", t("kindNone")],
@@ -1661,6 +2024,32 @@ function BindingRow({ label, slot, onChange, macros, onEditMacros, t, styles }) 
     let detail = null;
     if (slot.kind === "barrel") {
         detail = <span className={styles.rowDesc}>{t("barrelDesc")}</span>;
+    } else if (slot.kind === "shortcut") {
+        detail = (
+            <>
+                <ShortcutPickerButton
+                    mode="chord"
+                    keys={slot.keys ?? []}
+                    open={shortcutOpen}
+                    onOpenChange={setShortcutOpen}
+                    onChange={(nextKeys) => onChange({ ...slot, keys: nextKeys })}
+                    t={t}
+                    styles={styles}
+                />
+                <Segmented
+                    label={t("triggerMode")}
+                    value={slot.mode ?? "hold"}
+                    options={[
+                        { value: "tap", label: t("modeTap") },
+                        { value: "hold", label: t("modeHold") },
+                    ]}
+                    onChange={(v) => onChange({ ...slot, mode: v })}
+                    compact
+                    className={styles.alignEnd}
+                    styles={styles}
+                />
+            </>
+        );
     } else if (slot.kind === "mouse") {
         detail = (
             <>
@@ -1684,47 +2073,7 @@ function BindingRow({ label, slot, onChange, macros, onEditMacros, t, styles }) 
                     ]}
                     onChange={(v) => onChange({ ...slot, mode: v })}
                     compact
-                    styles={styles}
-                />
-            </>
-        );
-    } else if (slot.kind === "shortcut") {
-        const keys = slot.keys ?? [];
-        const display = keys.join("+");
-        detail = (
-            <>
-                <button
-                    type="button"
-                    aria-expanded={shortcutExpanded}
-                    className={mergeClasses(
-                        styles.keyCapture,
-                        shortcutExpanded && styles.keyCaptureActive,
-                        !display && !shortcutExpanded && styles.keyCaptureEmpty,
-                    )}
-                    onClick={() => setShortcutExpanded((v) => !v)}
-                >
-                    {display || t("setKey")}
-                </button>
-                {keys.length > 0 && (
-                    <button
-                        type="button"
-                        className={styles.modBtn}
-                        aria-label={t("clear")}
-                        title={t("clear")}
-                        onClick={() => onChange({ ...slot, keys: [] })}
-                    >
-                        ✕
-                    </button>
-                )}
-                <Segmented
-                    label={t("triggerMode")}
-                    value={slot.mode ?? "hold"}
-                    options={[
-                        { value: "tap", label: t("modeTap") },
-                        { value: "hold", label: t("modeHold") },
-                    ]}
-                    onChange={(v) => onChange({ ...slot, mode: v })}
-                    compact
+                    className={styles.alignEnd}
                     styles={styles}
                 />
             </>
@@ -1773,7 +2122,11 @@ function BindingRow({ label, slot, onChange, macros, onEditMacros, t, styles }) 
                         selectedOptions={[slot.kind]}
                         onOptionSelect={(_, d) => {
                             const nextKind = d.optionValue;
-                            if (nextKind === "shortcut") setShortcutExpanded(true);
+                            if (nextKind === "shortcut") {
+                                requestAnimationFrame(() => setShortcutOpen(true));
+                            } else {
+                                setShortcutOpen(false);
+                            }
                             if (nextKind === "macro") {
                                 const hasValid = macros.some((m) => m.id === slot.macroId);
                                 const nextMacroId = hasValid ? slot.macroId : (macros[0]?.id ?? "");
@@ -1790,15 +2143,6 @@ function BindingRow({ label, slot, onChange, macros, onEditMacros, t, styles }) 
                     {detail}
                 </div>
             </div>
-            {slot.kind === "shortcut" && shortcutExpanded && (
-                <ShortcutEditorPanel
-                    mode="chord"
-                    keys={slot.keys ?? []}
-                    onChange={(nextKeys) => onChange({ ...slot, keys: nextKeys })}
-                    t={t}
-                    styles={styles}
-                />
-            )}
         </div>
     );
 }
@@ -1957,178 +2301,15 @@ function PenPage({ ctx }) {
     );
 }
 
-function eventToPenflowKey(e) {
-    const code = e.code || "";
-    const codeMap = {
-        ControlLeft: "LCtrl",
-        ControlRight: "RCtrl",
-        ShiftLeft: "LShift",
-        ShiftRight: "RShift",
-        AltLeft: "LAlt",
-        AltRight: "RAlt",
-        MetaLeft: "LWin",
-        MetaRight: "RWin",
-        Space: "Space",
-        Enter: "Enter",
-        NumpadEnter: "Enter",
-        Tab: "Tab",
-        Backspace: "Backspace",
-        Escape: "Escape",
-        Delete: "Delete",
-        Insert: "Insert",
-        Home: "Home",
-        End: "End",
-        PageUp: "PageUp",
-        PageDown: "PageDown",
-        ArrowUp: "Up",
-        ArrowDown: "Down",
-        ArrowLeft: "Left",
-        ArrowRight: "Right",
-        BracketLeft: "[",
-        BracketRight: "]",
-        Minus: "-",
-        Equal: "=",
-        Comma: ",",
-        Period: ".",
-        Slash: "/",
-        Semicolon: ";",
-        Quote: "'",
-        Backslash: "\\",
-        Backquote: "`",
-        NumpadAdd: "NumpadAdd",
-        NumpadSubtract: "NumpadSubtract",
-        NumpadMultiply: "NumpadMultiply",
-        NumpadDivide: "NumpadDivide",
-        NumpadDecimal: "NumpadDecimal",
-        CapsLock: "CapsLock",
-        NumLock: "NumLock",
-        ScrollLock: "ScrollLock",
-        PrintScreen: "PrintScreen",
-        Pause: "Pause",
-    };
-    if (codeMap[code]) return codeMap[code];
-    if (/^Key[A-Z]$/.test(code)) return code.slice(3);
-    if (/^Digit[0-9]$/.test(code)) return code.slice(5);
-    if (/^F([1-9]|1[0-9]|2[0-4])$/.test(code)) return code;
-    if (/^Numpad[0-9]$/.test(code)) return code;
-    const key = e.key || "";
-    if (/^[a-zA-Z]$/.test(key)) return key.toUpperCase();
-    if (/^[0-9]$/.test(key)) return key;
-    if (key === "Control") return "LCtrl";
-    if (key === "Shift") return "LShift";
-    if (key === "Alt") return "LAlt";
-    if (key === "Meta") return "LWin";
-    return "";
-}
-
-function MacroKeyRecordButton({ mode = "chord", onCapture, onStart, t, styles }) {
-    const [capturing, setCapturing] = useState(false);
-    const [liveMods, setLiveMods] = useState([]);
-    const pressedCodesRef = useRef(new Set());
-    const heldModsRef = useRef(new Set());
-
-    const reset = useCallback(() => {
-        pressedCodesRef.current.clear();
-        heldModsRef.current.clear();
-        setLiveMods([]);
-        setCapturing(false);
-    }, []);
-
-    const start = () => {
-        pressedCodesRef.current.clear();
-        heldModsRef.current.clear();
-        setLiveMods([]);
-        setCapturing(true);
-        onStart?.();
-    };
-
-    const orderedHeldMods = (modSet) =>
-        MODIFIER_ITEMS.map((m) => m.token).filter((tok) => modSet.has(tok));
-
-    const onKeyDown = (e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        if (e.repeat) return;
-
-        const noMods = !e.ctrlKey && !e.altKey && !e.shiftKey && !e.metaKey;
-        if (e.key === "Escape" && noMods) {
-            reset();
-            return;
-        }
-
-        const tok = eventToPenflowKey(e);
-        if (mode === "single") {
-            if (tok) onCapture(tok);
-            reset();
-            return;
-        }
-
-        pressedCodesRef.current.add(e.code || e.key);
-        const modSet = new Set(heldModsRef.current);
-        if (e.ctrlKey && !modSet.has("LCtrl") && !modSet.has("RCtrl")) modSet.add("LCtrl");
-        if (e.altKey && !modSet.has("LAlt") && !modSet.has("RAlt")) modSet.add("LAlt");
-        if (e.shiftKey && !modSet.has("LShift") && !modSet.has("RShift")) modSet.add("LShift");
-        if (e.metaKey && !modSet.has("LWin") && !modSet.has("RWin")) modSet.add("LWin");
-
-        if (MOD_ORDER.includes(tok)) {
-            modSet.add(LEGACY_MOD_TO_LEFT[tok] ?? tok);
-            heldModsRef.current = modSet;
-            setLiveMods(orderedHeldMods(modSet));
-            return;
-        }
-
-        if (tok) {
-            onCapture([...orderedHeldMods(modSet), tok]);
-        }
-        reset();
-    };
-
-    const onKeyUp = (e) => {
-        if (mode !== "chord") return;
-        e.preventDefault();
-        e.stopPropagation();
-        pressedCodesRef.current.delete(e.code || e.key);
-        if (pressedCodesRef.current.size === 0 && heldModsRef.current.size > 0) {
-            onCapture(orderedHeldMods(heldModsRef.current));
-            reset();
-        }
-    };
-
-    const onBlur = () => {
-        if (mode === "chord" && heldModsRef.current.size > 0) {
-            onCapture(orderedHeldMods(heldModsRef.current));
-        }
-        reset();
-    };
-
-    const prompt = mode === "chord" ? t("macroPressShortcut") : t("macroPressKey");
-    const activePreview = capturing && mode === "chord" && liveMods.length > 0
-        ? `${liveMods.join("+")}+…`
-        : null;
-
-    return (
-        <button
-            type="button"
-            className={mergeClasses(styles.modBtn, capturing && styles.keyCaptureActive)}
-            onClick={capturing ? reset : start}
-            onKeyDown={capturing ? onKeyDown : undefined}
-            onKeyUp={capturing ? onKeyUp : undefined}
-            onBlur={capturing ? onBlur : undefined}
-        >
-            {capturing ? (activePreview ?? prompt) : t("macroRecord")}
-        </button>
-    );
-}
-
 function MacrosPage({ ctx }) {
     const {
         t, styles, macros, setMacros, draftMacros, setDraftMacros,
         slots, setSlots, selectedMacroId, setSelectedMacroId,
     } = ctx;
-    const [expandedStep, setExpandedStep] = useState(null);
+    const [openShortcutStep, setOpenShortcutStep] = useState(null);
 
     useEffect(() => {
-        setExpandedStep(null);
+        setOpenShortcutStep(null);
     }, [selectedMacroId]);
 
     const savedList = macros;
@@ -2169,9 +2350,7 @@ function MacrosPage({ ctx }) {
 
     const macroOps = [
         ["key_shortcut", t("macroStepKeyTap")],
-        ["mouse_tap", t("macroStepMouseTap")],
-        ["mouse_down", t("macroStepMouseDown")],
-        ["mouse_up", t("macroStepMouseUp")],
+        ["mouse_action", t("kindMouse")],
         ["delay_ms", t("macroStepDelay")],
     ];
 
@@ -2257,7 +2436,7 @@ function MacrosPage({ ctx }) {
 
     const handleRevertMacros = () => {
         setDraftMacros(null);
-        setExpandedStep(null);
+        setOpenShortcutStep(null);
         setSelectedMacroId((prev) =>
             savedList.some((m) => m.id === prev) ? prev : (savedList[0]?.id ?? null),
         );
@@ -2272,17 +2451,19 @@ function MacrosPage({ ctx }) {
         }));
     };
 
-    const changeStepOp = (idx, kind) => {
-        if (kind === "delay_ms" || kind.startsWith("mouse_")) {
-            setExpandedStep((prev) => (prev === idx ? null : prev));
+    const changeStepOp = (idx, op) => {
+        if (op === "delay_ms" || op === "mouse_action") {
+            setOpenShortcutStep((prev) => (prev === idx ? null : prev));
         }
         updateSelectedMacro((m) => {
             const cur = m.steps[idx];
             let nextStep;
-            if (kind === "delay_ms") {
-                nextStep = { kind, ms: cur?.ms ?? 50 };
-            } else if (kind.startsWith("mouse_")) {
-                nextStep = { kind, button: cur?.button ?? "left" };
+            if (op === "delay_ms") {
+                nextStep = { kind: "delay_ms", ms: cur?.ms ?? 50 };
+            } else if (op === "mouse_action") {
+                const nextKind =
+                    cur?.kind === "mouse_down" || cur?.kind === "mouse_up" ? cur.kind : "mouse_tap";
+                nextStep = { kind: nextKind, button: cur?.button ?? "left" };
             } else {
                 const nextKind =
                     cur?.kind === "key_down" || cur?.kind === "key_up" ? cur.kind : "key_tap";
@@ -2298,7 +2479,7 @@ function MacrosPage({ ctx }) {
     const moveStep = (idx, dir) => {
         const target = idx + dir;
         if (target < 0 || target >= steps.length) return;
-        setExpandedStep((prev) => (prev === idx ? target : prev === target ? idx : prev));
+        setOpenShortcutStep((prev) => (prev === idx ? target : prev === target ? idx : prev));
         updateSelectedMacro((m) => {
             if (target < 0 || target >= m.steps.length) return m;
             const next = [...m.steps];
@@ -2308,7 +2489,7 @@ function MacrosPage({ ctx }) {
     };
 
     const removeStep = (idx) => {
-        setExpandedStep((prev) => (prev === null || prev === idx ? null : prev > idx ? prev - 1 : prev));
+        setOpenShortcutStep((prev) => (prev === null || prev === idx ? null : prev > idx ? prev - 1 : prev));
         updateSelectedMacro((m) => ({ ...m, steps: m.steps.filter((_, i) => i !== idx) }));
     };
 
@@ -2318,7 +2499,9 @@ function MacrosPage({ ctx }) {
         updateSelectedMacro((m) =>
             m.steps.length >= MAX_MACRO_STEPS ? m : { ...m, steps: [...m.steps, step] },
         );
-        if (step.kind.startsWith("key_")) setExpandedStep(nextIdx);
+        if (step.kind.startsWith("key_")) {
+            requestAnimationFrame(() => setOpenShortcutStep(nextIdx));
+        }
     };
 
     return (
@@ -2440,118 +2623,109 @@ function MacrosPage({ ctx }) {
                             steps.map((step, idx) => {
                                 const isMouse = step.kind.startsWith("mouse_");
                                 const isDelay = step.kind === "delay_ms";
-                                const opValue = isMouse || isDelay ? step.kind : "key_shortcut";
+                                const opValue = isDelay ? "delay_ms" : isMouse ? "mouse_action" : "key_shortcut";
                                 const opLabel = (macroOps.find(([op]) => op === opValue) ?? macroOps[0])[1];
                                 const stepMouseLabel = (mouseButtons.find(([b]) => b === step.button) ?? mouseButtons[0])[1];
-                                const stepPickerOpen = !isDelay && !isMouse && expandedStep === idx;
+                                const stepPickerOpen = !isDelay && !isMouse && openShortcutStep === idx;
                                 const stepKeys = Array.isArray(step.keys) ? step.keys : (step.key ? splitKeySpecToKeys(step.key) : []);
-                                const stepKeyDisplay = stepKeys.join("+");
-                                const hasStepKeys = stepKeys.length > 0;
+                                const mouseActionValue =
+                                    step.kind === "mouse_down" || step.kind === "mouse_up" ? step.kind : "mouse_tap";
+                                const keyActionValue =
+                                    step.kind === "key_down" || step.kind === "key_up" ? step.kind : "key_tap";
                                 return (
-                                    <React.Fragment key={idx}>
-                                        <div className={styles.macroStepRow}>
-                                            <span className={styles.macroStepIdx}>{idx + 1}.</span>
+                                    <div key={idx} className={styles.macroStepRow}>
+                                        <span className={styles.macroStepIdx}>{idx + 1}.</span>
+                                        <Dropdown
+                                            aria-label={`#${idx + 1}`}
+                                            className={styles.dropdownCompact}
+                                            value={opLabel}
+                                            selectedOptions={[opValue]}
+                                            onOptionSelect={(_, d) => changeStepOp(idx, d.optionValue)}
+                                        >
+                                            {macroOps.map(([op, l]) => (
+                                                <Option key={op} value={op}>{l}</Option>
+                                            ))}
+                                        </Dropdown>
+                                        {isDelay ? (
+                                            <SpinButton
+                                                aria-label={t("macroStepDelay")}
+                                                className={styles.spin}
+                                                value={step.ms ?? 50}
+                                                min={0}
+                                                max={5000}
+                                                step={10}
+                                                onChange={(_, d) => {
+                                                    const v = numericSpinValue(d);
+                                                    if (v !== null) updateStep(idx, { ms: Math.max(0, Math.min(5000, v)) });
+                                                }}
+                                            />
+                                        ) : isMouse ? (
                                             <Dropdown
-                                                aria-label={`#${idx + 1}`}
+                                                aria-label={t("kindMouse")}
                                                 className={styles.dropdownCompact}
-                                                value={opLabel}
-                                                selectedOptions={[opValue]}
-                                                onOptionSelect={(_, d) => changeStepOp(idx, d.optionValue)}
+                                                value={stepMouseLabel}
+                                                selectedOptions={[step.button ?? "left"]}
+                                                onOptionSelect={(_, d) => updateStep(idx, { button: d.optionValue })}
                                             >
-                                                {macroOps.map(([op, l]) => (
-                                                    <Option key={op} value={op}>{l}</Option>
+                                                {mouseButtons.map(([b, l]) => (
+                                                    <Option key={b} value={b}>{l}</Option>
                                                 ))}
                                             </Dropdown>
-                                            {isDelay ? (
-                                                <SpinButton
-                                                    aria-label={t("macroStepDelay")}
-                                                    className={styles.spin}
-                                                    value={step.ms ?? 50}
-                                                    min={0}
-                                                    max={5000}
-                                                    step={10}
-                                                    onChange={(_, d) => {
-                                                        const v = numericSpinValue(d);
-                                                        if (v !== null) updateStep(idx, { ms: Math.max(0, Math.min(5000, v)) });
-                                                    }}
-                                                />
-                                            ) : isMouse ? (
-                                                <Dropdown
-                                                    aria-label={t("kindMouse")}
-                                                    className={styles.dropdownCompact}
-                                                    value={stepMouseLabel}
-                                                    selectedOptions={[step.button ?? "left"]}
-                                                    onOptionSelect={(_, d) => updateStep(idx, { button: d.optionValue })}
-                                                >
-                                                    {mouseButtons.map(([b, l]) => (
-                                                        <Option key={b} value={b}>{l}</Option>
-                                                    ))}
-                                                </Dropdown>
-                                            ) : (
-                                                <>
-                                                    <button
-                                                        type="button"
-                                                        aria-expanded={stepPickerOpen}
-                                                        className={mergeClasses(
-                                                            styles.keyCapture,
-                                                            stepPickerOpen && styles.keyCaptureActive,
-                                                            !stepKeyDisplay && !stepPickerOpen && styles.keyCaptureEmpty,
-                                                        )}
-                                                        onClick={() => setExpandedStep((prev) => (prev === idx ? null : idx))}
-                                                    >
-                                                        {stepKeyDisplay || t("setKey")}
-                                                    </button>
-                                                    {hasStepKeys && (
-                                                        <button
-                                                            type="button"
-                                                            className={styles.modBtn}
-                                                            aria-label={t("clear")}
-                                                            title={t("clear")}
-                                                            onClick={() => updateStep(idx, { keys: [] })}
-                                                        >
-                                                            ✕
-                                                        </button>
-                                                    )}
-                                                    <MacroKeyRecordButton
-                                                        mode="chord"
-                                                        onStart={() => setExpandedStep(null)}
-                                                        onCapture={(captured) =>
-                                                            updateStep(idx, { keys: captured })
-                                                        }
-                                                        t={t}
-                                                        styles={styles}
-                                                    />
-                                                    <Segmented
-                                                        label={t("macroKeyAction")}
-                                                        value={step.kind === "key_down" || step.kind === "key_up" ? step.kind : "key_tap"}
-                                                        options={[
-                                                            { value: "key_tap", label: t("macroActionTap") },
-                                                            { value: "key_down", label: t("macroActionDown") },
-                                                            { value: "key_up", label: t("macroActionUp") },
-                                                        ]}
-                                                        onChange={(nextKind) => updateStep(idx, { kind: nextKind, keys: stepKeys })}
-                                                        compact
-                                                        styles={styles}
-                                                    />
-                                                </>
-                                            )}
-                                            <div className={styles.macroStepActions}>
-                                                <button type="button" className={styles.iconBtn} disabled={idx === 0} onClick={() => moveStep(idx, -1)} aria-label="↑">↑</button>
-                                                <button type="button" className={styles.iconBtn} disabled={idx === steps.length - 1} onClick={() => moveStep(idx, 1)} aria-label="↓">↓</button>
-                                                <button type="button" className={styles.iconBtn} onClick={() => removeStep(idx)} aria-label={t("clear")} title={t("clear")}>✕</button>
-                                            </div>
-                                        </div>
-                                        {stepPickerOpen && (
-                                            <ShortcutEditorPanel
+                                        ) : (
+                                            <ShortcutPickerButton
                                                 mode="chord"
                                                 keys={stepKeys}
-                                                nested
+                                                open={stepPickerOpen}
+                                                onOpenChange={(nextOpen) =>
+                                                    setOpenShortcutStep((prev) =>
+                                                        nextOpen ? idx : (prev === idx ? null : prev),
+                                                    )
+                                                }
                                                 onChange={(nextKeys) => updateStep(idx, { keys: nextKeys })}
                                                 t={t}
                                                 styles={styles}
                                             />
                                         )}
-                                    </React.Fragment>
+                                        <div className={styles.macroStepRight}>
+                                            {isMouse && (
+                                                <Segmented
+                                                    label={t("macroMouseAction")}
+                                                    value={mouseActionValue}
+                                                    options={[
+                                                        { value: "mouse_tap", label: t("macroActionTap") },
+                                                        { value: "mouse_down", label: t("macroActionDown") },
+                                                        { value: "mouse_up", label: t("macroActionUp") },
+                                                    ]}
+                                                    onChange={(nextKind) =>
+                                                        updateStep(idx, { kind: nextKind, button: step.button ?? "left" })
+                                                    }
+                                                    compact
+                                                    styles={styles}
+                                                />
+                                            )}
+                                            {!isDelay && !isMouse && (
+                                                <Segmented
+                                                    label={t("macroKeyAction")}
+                                                    value={keyActionValue}
+                                                    options={[
+                                                        { value: "key_tap", label: t("macroActionTap") },
+                                                        { value: "key_down", label: t("macroActionDown") },
+                                                        { value: "key_up", label: t("macroActionUp") },
+                                                    ]}
+                                                    onChange={(nextKind) =>
+                                                        updateStep(idx, { kind: nextKind, keys: stepKeys })
+                                                    }
+                                                    compact
+                                                    styles={styles}
+                                                />
+                                            )}
+                                            <div className={styles.macroStepActions}>
+                                                <button type="button" className={styles.iconBtn} disabled={idx === 0} onClick={() => moveStep(idx, -1)} aria-label="↑">↑</button>
+                                                <button type="button" className={styles.iconBtn} disabled={idx === steps.length - 1} onClick={() => moveStep(idx, 1)} aria-label="↓">↓</button>
+                                                <button type="button" className={styles.iconBtn} onClick={() => removeStep(idx)} aria-label={t("clear")}>✕</button>
+                                            </div>
+                                        </div>
+                                    </div>
                                 );
                             })
                         )}

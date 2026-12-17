@@ -12,8 +12,8 @@
         "windows": [
             {
                 "title": "Penflow",
-                "width": 900,
-                "height": 620,
+                "width": 1000,
+                "height": 800,
                 "minWidth": 760,
                 "minHeight": 540,
                 "resizable": true,
