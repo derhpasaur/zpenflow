@@ -262,4 +262,45 @@ class PenInputCaptureTest {
         assertEquals(0f, out[3].tiltX, 1e-3f)
         assertEquals(-30f, out[3].tiltY, 1e-3f)
     }
+
+    /**
+     * Diagonal leans must invert Android's 3D tangent projection rather than
+     * multiplying `tiltDeg` linearly by `sin/cos(orient)`.
+     */
+    @Test
+    fun tiltDecomposesDiagonalsWithTangentProjection() {
+        // 1. 60° polar lean on a 45° diagonal (barrel right + down -> tip up-left, -pi/4):
+        //    atan(tan(60°) * cos(45°)) = atan(sqrt(1.5)) ≈ 50.768° (linear would drop to 42.43°).
+        val tilt60 = Math.toRadians(60.0).toFloat()
+        val negQuarterPi = (-Math.PI / 4.0).toFloat()
+        send(MotionEvent.ACTION_HOVER_MOVE, tiltRad = tilt60, orientRad = negQuarterPi)
+        assertEquals(50.768f, out[0].tiltX, 0.01f)
+        assertEquals(50.768f, out[0].tiltY, 0.01f)
+
+        // 2. Real MovinkPad dumpsys input sample:
+        //    raw ABS_TILT_X=-5200 (-52.0°), ABS_TILT_Y=-5500 (-55.0°)
+        //    cooked tilt=1.090 rad, orientation=2.411 rad
+        send(MotionEvent.ACTION_HOVER_MOVE, tiltRad = 1.090f, orientRad = 2.411f)
+        assertEquals(-52.0f, out[1].tiltX, 0.1f)
+        assertEquals(-55.0f, out[1].tiltY, 0.1f)
+    }
+
+    @Test
+    fun tiltHandlesZeroNonFiniteAndRightAngleSafely() {
+        // Zero tilt short-circuits cleanly regardless of orientation
+        send(MotionEvent.ACTION_HOVER_MOVE, tiltRad = 0f, orientRad = 1.23f)
+        assertEquals(0f, out[0].tiltX, 1e-6f)
+        assertEquals(0f, out[0].tiltY, 1e-6f)
+
+        // Non-finite inputs fall back to zero instead of leaking NaN over the wire
+        send(MotionEvent.ACTION_HOVER_MOVE, tiltRad = Float.NaN, orientRad = 0f)
+        assertEquals(0f, out[1].tiltX, 1e-6f)
+        assertEquals(0f, out[1].tiltY, 1e-6f)
+
+        // Exact Float π/2 tilt along a cardinal axis stays near (-90°, 0°) without flipping Y
+        val halfPi = (Math.PI / 2.0).toFloat()
+        send(MotionEvent.ACTION_HOVER_MOVE, tiltRad = halfPi, orientRad = halfPi)
+        assertEquals(-90f, out[2].tiltX, 0.05f)
+        assertEquals(0f, out[2].tiltY, 0.05f)
+    }
 }

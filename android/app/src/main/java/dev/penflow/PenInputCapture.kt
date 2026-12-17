@@ -165,21 +165,16 @@ class PenInputCapture(
 
         // pressure & orientation/tilt are reported per-pointer
         val pressure = ev.pressure(penIndex).coerceIn(0f, 1f)
-        // Android reports AXIS_TILT in **radians** (0..π/2; 0 = perpendicular,
-        // π/2 = laying flat) and AXIS_ORIENTATION in **radians** for the
-        // azimuth. The wire protocol carries Tilt-X / Tilt-Y in **degrees**
-        // (signed, ±90 max) — that's what the PC injector forwards verbatim
-        // to `POINTER_PEN_INFO.tiltX/tiltY`, which Win32 also documents as
-        // degrees. Decompose tilt into X/Y components AND convert to degrees
-        // here; the previous code skipped the radians→degrees step, which
-        // meant we were sending values in the [-1.57, +1.57] range as if
-        // they were degrees and tilt-aware brushes (Rebelle, Clip Studio
-        // Paint) saw effectively zero tilt (issue #5).
-        val tiltRad = ev.tilt(penIndex)
-        val orient = ev.orientation(penIndex)
-        val tiltDeg = Math.toDegrees(tiltRad.toDouble())
-        val tiltX = (-Math.sin(orient.toDouble()) * tiltDeg).toFloat()
-        val tiltY = (Math.cos(orient.toDouble()) * tiltDeg).toFloat()
+        // Android's TouchInputMapper projects kernel ABS_TILT_X / ABS_TILT_Y
+        // into polar (AXIS_TILT, AXIS_ORIENTATION) using the 3D tangent cone:
+        //   tilt   = atan(hypot(tan(tiltX), tan(tiltY)))
+        //   orient = atan2(-tan(tiltX), tan(tiltY))
+        // Invert that projection back into signed Windows HID /
+        // POINTER_PEN_INFO degrees (±90 max).
+        val (tiltX, tiltY) = decomposeTilt(
+            ev.tilt(penIndex),
+            ev.orientation(penIndex)
+        )
 
         val rawButtons = ev.buttonState
         val newPrimary = (rawButtons and MotionEvent.BUTTON_STYLUS_PRIMARY) != 0
@@ -328,6 +323,32 @@ class PenInputCapture(
         private const val DEAD_ZONE_MS = 80L
         /** How long a HOVER_EXIT waits for a DOWN before it counts as a leave. */
         const val LEAVE_GRACE_MS = 50L
+
+        /**
+         * Cap just below π/2 (89.99°) so `cos(tilt)` never hits zero and
+         * single-precision float rounding of `orient = ±π/2` cannot flip the
+         * perpendicular axis to ±90° at the 90° singularity.
+         */
+        private val MAX_TILT_RAD = Math.toRadians(89.99)
+
+        /**
+         * Exact inverse of Android's 3D tangent tilt projection using `atan2`
+         * (avoids `tan(π/2) = ∞` hazards):
+         *   tiltX = atan2(-sin(tilt) * sin(orient), cos(tilt))
+         *   tiltY = atan2( sin(tilt) * cos(orient), cos(tilt))
+         */
+        internal fun decomposeTilt(tiltRad: Float, orientRad: Float): Pair<Float, Float> {
+            if (!tiltRad.isFinite() || !orientRad.isFinite() || tiltRad <= 0f) {
+                return 0f to 0f
+            }
+            val clampedTilt = tiltRad.toDouble().coerceIn(0.0, MAX_TILT_RAD)
+            val orient = orientRad.toDouble()
+            val sinTilt = Math.sin(clampedTilt)
+            val cosTilt = Math.cos(clampedTilt)
+            val tx = Math.toDegrees(Math.atan2(-sinTilt * Math.sin(orient), cosTilt)).toFloat()
+            val ty = Math.toDegrees(Math.atan2(sinTilt * Math.cos(orient), cosTilt)).toFloat()
+            return (if (tx == 0f) 0f else tx) to (if (ty == 0f) 0f else ty)
+        }
     }
 }
 

@@ -123,6 +123,20 @@ pub const VMULTI_LOGICAL_MAX: u16 = 32767;
 /// strict superset.
 pub const VMULTI_PRESSURE_MAX_EXTENDED: u16 = 16383;
 
+/// Logical tilt maximum declared in VMulti's HID descriptor (`[-127, 127]`
+/// maps linearly onto physical `[-90°, 90°]`).
+pub const VMULTI_TILT_LOGICAL_MAX: i8 = 127;
+
+/// Convert signed tilt degrees (`[-90, 90]`) into VMulti's `[-127, 127]`
+/// HID logical byte.
+#[inline]
+fn encode_tilt_deg(deg: i8) -> u8 {
+    let clamped = deg.clamp(-90, 90) as f32;
+    ((clamped * VMULTI_TILT_LOGICAL_MAX as f32 / 90.0)
+        .round()
+        .clamp(-127.0, 127.0) as i8) as u8
+}
+
 /// One pen sample, already in VMulti's logical units. Caller is
 /// responsible for the affine mapping from tablet-side normalized
 /// coordinates onto `[0, VMULTI_LOGICAL_MAX]` over the destination
@@ -300,8 +314,8 @@ impl VMultiPen {
         self.buf[OFF_X..OFF_X + 2].copy_from_slice(&x.to_le_bytes());
         self.buf[OFF_Y..OFF_Y + 2].copy_from_slice(&y.to_le_bytes());
         self.buf[OFF_PRESSURE..OFF_PRESSURE + 2].copy_from_slice(&pressure.to_le_bytes());
-        self.buf[OFF_XTILT] = s.tilt_x_deg as u8;
-        self.buf[OFF_YTILT] = s.tilt_y_deg as u8;
+        self.buf[OFF_XTILT] = encode_tilt_deg(s.tilt_x_deg);
+        self.buf[OFF_YTILT] = encode_tilt_deg(s.tilt_y_deg);
 
         let mut written = 0u32;
         unsafe {
@@ -545,8 +559,8 @@ mod tests {
         buf[OFF_X..OFF_X + 2].copy_from_slice(&sample.x.to_le_bytes());
         buf[OFF_Y..OFF_Y + 2].copy_from_slice(&sample.y.to_le_bytes());
         buf[OFF_PRESSURE..OFF_PRESSURE + 2].copy_from_slice(&sample.pressure.to_le_bytes());
-        buf[OFF_XTILT] = sample.tilt_x_deg as u8;
-        buf[OFF_YTILT] = sample.tilt_y_deg as u8;
+        buf[OFF_XTILT] = encode_tilt_deg(sample.tilt_x_deg);
+        buf[OFF_YTILT] = encode_tilt_deg(sample.tilt_y_deg);
 
         // Header: VMultiID, Length=11, ReportID=0x06, Buttons=Tip|InRange
         assert_eq!(buf[0], 0x40);
@@ -558,9 +572,13 @@ mod tests {
         assert_eq!(&buf[6..8], &[0x78, 0x56]);
         // Pressure 16383 = 0x3FFF.
         assert_eq!(&buf[8..10], &[0xFF, 0x3F]);
-        // Tilts as signed bytes.
-        assert_eq!(buf[10], (-30i8) as u8); // 0xE2
-        assert_eq!(buf[11], 45u8);
+        // Tilts scaled from [-90°, 90°] to VMulti logical [-127, 127]:
+        //   -30° -> -42 (0xD6), +45° -> +64 (0x40).
+        assert_eq!(buf[10], (-42i8) as u8);
+        assert_eq!(buf[11], 64u8);
+        assert_eq!(encode_tilt_deg(-90), (-127i8) as u8);
+        assert_eq!(encode_tilt_deg(90), 127u8);
+        assert_eq!(encode_tilt_deg(0), 0u8);
         // Trailing padding all zero.
         assert!(buf[12..].iter().all(|&b| b == 0));
     }

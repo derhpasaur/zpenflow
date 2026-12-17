@@ -1639,13 +1639,21 @@ pub fn pen_sample_from_event(
         x_logical,
         y_logical,
         pressure: pe.pressure,
-        tilt_x_deg: pe.tilt_x as i32,
-        tilt_y_deg: pe.tilt_y as i32,
+        tilt_x_deg: round_tilt_deg(pe.tilt_x),
+        tilt_y_deg: round_tilt_deg(pe.tilt_y),
         in_range: pe.in_range(),
         in_contact: pe.in_contact(),
         eraser: pe.is_eraser(),
         buttons: pe.buttons,
         captured_at: None,
+    }
+}
+
+fn round_tilt_deg(deg: f32) -> i32 {
+    if deg.is_finite() {
+        deg.round().clamp(-90.0, 90.0) as i32
+    } else {
+        0
     }
 }
 
