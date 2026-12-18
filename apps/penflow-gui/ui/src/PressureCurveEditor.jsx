@@ -22,7 +22,13 @@ export function normalizeCurve(c) {
     if (!c) return { ...DEFAULT_PRESSURE_CURVE };
     const clamp01 = (v, fb) => (typeof v === "number" && Number.isFinite(v) ? Math.min(1, Math.max(0, v)) : fb);
     const input_min = Math.min(0.99, clamp01(c.input_min, 0.0));
-    const input_max = Math.min(1.0, Math.max(input_min + 0.01, clamp01(c.input_max, 1.0)));
+    const rawInMax = clamp01(c.input_max, 1.0);
+    // Tolerance avoids bumping valid 0.01-gap pairs like (0.05, 0.06) or (0.14, 0.15)
+    // due to IEEE 754 representation of decimal tenths/hundredths.
+    const input_max =
+        rawInMax < input_min + 0.01 - 1e-6
+            ? Math.min(1.0, Number((input_min + 0.01).toFixed(2)))
+            : rawInMax;
     const output_min = clamp01(c.output_min, 0.0);
     const output_max = Math.max(output_min, clamp01(c.output_max, 1.0));
     return {
@@ -38,21 +44,22 @@ export function normalizeCurve(c) {
 }
 
 export function curvePresetKey(c) {
+    const nc = normalizeCurve(c);
     const eps = 0.005;
     if (
-        Math.abs(c.input_min) > eps ||
-        Math.abs(c.input_max - 1) > eps ||
-        Math.abs(c.output_min) > eps ||
-        Math.abs(c.output_max - 1) > eps
+        Math.abs(nc.input_min) > eps ||
+        Math.abs(nc.input_max - 1) > eps ||
+        Math.abs(nc.output_min) > eps ||
+        Math.abs(nc.output_max - 1) > eps
     ) {
         return "custom";
     }
     const match = CURVE_PRESETS.find(
         (p) =>
-            Math.abs(c.x1 - p.x1) <= eps &&
-            Math.abs(c.y1 - p.y1) <= eps &&
-            Math.abs(c.x2 - p.x2) <= eps &&
-            Math.abs(c.y2 - p.y2) <= eps,
+            Math.abs(nc.x1 - p.x1) <= eps &&
+            Math.abs(nc.y1 - p.y1) <= eps &&
+            Math.abs(nc.x2 - p.x2) <= eps &&
+            Math.abs(nc.y2 - p.y2) <= eps,
     );
     return match ? match.key : "custom";
 }
@@ -63,6 +70,8 @@ function cubicCoord(c1, c2, t) {
 }
 
 function evalBezierAtX(c, u) {
+    if (u <= 0) return 0;
+    if (u >= 1) return 1;
     let lo = 0;
     let hi = 1;
     for (let i = 0; i < 20; i++) {
@@ -75,6 +84,7 @@ function evalBezierAtX(c, u) {
 
 export default function PressureCurveEditor({ curve, onChange, onPreview, t }) {
     const svgRef = useRef(null);
+    const activePointerRef = useRef(null);
     const [dragging, setDragging] = useState(null); // "h1" | "h2" | "p0" | "p3" | null
 
     const pad = 16;
@@ -117,11 +127,29 @@ export default function PressureCurveEditor({ curve, onChange, onPreview, t }) {
         [onChange, onPreview],
     );
 
+    const endDrag = useCallback((e) => {
+        if (e && activePointerRef.current !== null && e.pointerId !== activePointerRef.current) {
+            return;
+        }
+        activePointerRef.current = null;
+        setDragging(null);
+    }, []);
+
+    const startDrag = (id, e) => {
+        if (e.pointerType === "mouse" && e.button !== 0) return;
+        if (activePointerRef.current !== null) return;
+        e.stopPropagation();
+        activePointerRef.current = e.pointerId;
+        e.currentTarget.setPointerCapture(e.pointerId);
+        setDragging(id);
+    };
+
     const updateFromClientXY = useCallback(
         (target, clientX, clientY) => {
             const el = svgRef.current;
             if (!el) return;
             const rect = el.getBoundingClientRect();
+            if (!rect.width || !rect.height) return;
             const svgX = ((clientX - rect.left) / rect.width) * (size + pad * 2);
             const svgY = ((clientY - rect.top) / rect.height) * (size + pad * 2);
             const graphX = Math.min(1, Math.max(0, (svgX - pad) / size));
@@ -218,9 +246,13 @@ export default function PressureCurveEditor({ curve, onChange, onPreview, t }) {
                     ref={svgRef}
                     viewBox={`0 0 ${size + pad * 2} ${size + pad * 2}`}
                     style={{ width: "260px", height: "260px", touchAction: "none", overflow: "visible" }}
-                    onPointerMove={(e) => dragging && updateFromClientXY(dragging, e.clientX, e.clientY)}
-                    onPointerUp={() => setDragging(null)}
-                    onPointerCancel={() => setDragging(null)}
+                    onPointerMove={(e) => {
+                        if (dragging && e.pointerId === activePointerRef.current) {
+                            updateFromClientXY(dragging, e.clientX, e.clientY);
+                        }
+                    }}
+                    onPointerUp={endDrag}
+                    onPointerCancel={endDrag}
                 >
                     {/* Plot frame */}
                     <rect
@@ -229,19 +261,19 @@ export default function PressureCurveEditor({ curve, onChange, onPreview, t }) {
                         width={size}
                         height={size}
                         rx="6"
-                        fill="rgba(0, 0, 0, 0.24)"
-                        stroke="rgba(255, 255, 255, 0.14)"
+                        fill="var(--pf-curve-plot-bg)"
+                        stroke="var(--pf-curve-plot-stroke)"
                     />
                     {/* 4x4 grid */}
                     {[0.25, 0.5, 0.75].map((g) => (
-                        <g key={g} stroke="rgba(255, 255, 255, 0.07)" strokeWidth="1">
+                        <g key={g} stroke="var(--pf-curve-grid)" strokeWidth="1">
                             <line x1={toSvgX(g)} y1={pad} x2={toSvgX(g)} y2={pad + size} />
                             <line x1={pad} y1={toSvgY(g)} x2={pad + size} y2={toSvgY(g)} />
                         </g>
                     ))}
                     {/* Deadzone shaded regions */}
                     {curve.input_min > 0 && (
-                        <rect x={pad} y={pad} width={curve.input_min * size} height={size} fill="rgba(255, 255, 255, 0.05)" />
+                        <rect x={pad} y={pad} width={curve.input_min * size} height={size} fill="var(--pf-curve-deadzone)" />
                     )}
                     {curve.input_max < 1 && (
                         <rect
@@ -249,7 +281,7 @@ export default function PressureCurveEditor({ curve, onChange, onPreview, t }) {
                             y={pad}
                             width={(1 - curve.input_max) * size}
                             height={size}
-                            fill="rgba(255, 255, 255, 0.05)"
+                            fill="var(--pf-curve-deadzone)"
                         />
                     )}
                     {curve.output_min > 0 && (
@@ -258,7 +290,7 @@ export default function PressureCurveEditor({ curve, onChange, onPreview, t }) {
                             y={toSvgY(curve.output_min)}
                             width={size}
                             height={curve.output_min * size}
-                            fill="rgba(255, 255, 255, 0.05)"
+                            fill="var(--pf-curve-deadzone)"
                         />
                     )}
                     {curve.output_max < 1 && (
@@ -267,7 +299,7 @@ export default function PressureCurveEditor({ curve, onChange, onPreview, t }) {
                             y={pad}
                             width={size}
                             height={(1 - curve.output_max) * size}
-                            fill="rgba(255, 255, 255, 0.05)"
+                            fill="var(--pf-curve-deadzone)"
                         />
                     )}
                     {/* Linear diagonal reference */}
@@ -276,7 +308,7 @@ export default function PressureCurveEditor({ curve, onChange, onPreview, t }) {
                         y1={toSvgY(0)}
                         x2={toSvgX(1)}
                         y2={toSvgY(1)}
-                        stroke="rgba(255, 255, 255, 0.2)"
+                        stroke="var(--pf-curve-diag)"
                         strokeDasharray="4 4"
                     />
                     {/* Input deadzone zero-floor segment & activation step */}
@@ -319,7 +351,7 @@ export default function PressureCurveEditor({ curve, onChange, onPreview, t }) {
                             y1={p0.y}
                             x2={p0.x}
                             y2={p0.y}
-                            stroke="rgba(255, 255, 255, 0.22)"
+                            stroke="var(--pf-curve-guide)"
                             strokeWidth="1"
                             strokeDasharray="3 3"
                         />
@@ -330,21 +362,21 @@ export default function PressureCurveEditor({ curve, onChange, onPreview, t }) {
                             y1={p3.y}
                             x2={p3.x}
                             y2={toSvgY(0)}
-                            stroke="rgba(255, 255, 255, 0.22)"
+                            stroke="var(--pf-curve-guide)"
                             strokeWidth="1"
                             strokeDasharray="3 3"
                         />
                     )}
                     {/* Tangent lines */}
-                    <line x1={p0.x} y1={p0.y} x2={h1.x} y2={h1.y} stroke="rgba(255, 255, 255, 0.35)" strokeWidth="1.2" />
-                    <line x1={p3.x} y1={p3.y} x2={h2.x} y2={h2.y} stroke="rgba(255, 255, 255, 0.35)" strokeWidth="1.2" />
+                    <line x1={p0.x} y1={p0.y} x2={h1.x} y2={h1.y} stroke="var(--pf-curve-tangent)" strokeWidth="1.2" />
+                    <line x1={p3.x} y1={p3.y} x2={h2.x} y2={h2.y} stroke="var(--pf-curve-tangent)" strokeWidth="1.2" />
                     {/* Active Bézier response curve */}
                     <path d={activePath} fill="none" stroke={tokens.colorBrandStroke1} strokeWidth="2.5" strokeLinecap="round" />
                     {/* Draggable endpoint handles (input deadzone / saturation & output min / max) */}
                     {[
-                        { id: "p0", pt: p0, label: t("curveStartPoint") },
-                        { id: "p3", pt: p3, label: t("curveEndPoint") },
-                    ].map(({ id, pt, label }) => (
+                        { id: "p0", pt: p0, nx: curve.input_min, ny: curve.output_min, label: t("curveStartPoint") },
+                        { id: "p3", pt: p3, nx: curve.input_max, ny: curve.output_max, label: t("curveEndPoint") },
+                    ].map(({ id, pt, nx, ny, label }) => (
                         <circle
                             key={id}
                             cx={pt.x}
@@ -356,20 +388,21 @@ export default function PressureCurveEditor({ curve, onChange, onPreview, t }) {
                             tabIndex={0}
                             role="slider"
                             aria-label={label}
+                            aria-valuemin={0}
+                            aria-valuemax={100}
+                            aria-valuenow={Math.round(nx * 100)}
+                            aria-valuetext={`${pct(nx)}, ${pct(ny)}`}
                             style={{ cursor: dragging === id ? "grabbing" : "grab" }}
-                            onPointerDown={(e) => {
-                                e.stopPropagation();
-                                e.currentTarget.setPointerCapture(e.pointerId);
-                                setDragging(id);
-                            }}
+                            onPointerDown={(e) => startDrag(id, e)}
+                            onLostPointerCapture={endDrag}
                             onKeyDown={(e) => onHandleKeyDown(id, e)}
                         />
                     ))}
                     {/* Draggable Bézier control handles */}
                     {[
-                        { id: "h1", pt: h1, label: "Control point 1" },
-                        { id: "h2", pt: h2, label: "Control point 2" },
-                    ].map(({ id, pt, label }) => (
+                        { id: "h1", pt: h1, nx: curve.x1, ny: curve.y1, label: t("curveControlPoint1") },
+                        { id: "h2", pt: h2, nx: curve.x2, ny: curve.y2, label: t("curveControlPoint2") },
+                    ].map(({ id, pt, nx, ny, label }) => (
                         <circle
                             key={id}
                             cx={pt.x}
@@ -381,12 +414,13 @@ export default function PressureCurveEditor({ curve, onChange, onPreview, t }) {
                             tabIndex={0}
                             role="slider"
                             aria-label={label}
+                            aria-valuemin={0}
+                            aria-valuemax={100}
+                            aria-valuenow={Math.round(nx * 100)}
+                            aria-valuetext={`${pct(nx)}, ${pct(ny)}`}
                             style={{ cursor: dragging === id ? "grabbing" : "grab" }}
-                            onPointerDown={(e) => {
-                                e.stopPropagation();
-                                e.currentTarget.setPointerCapture(e.pointerId);
-                                setDragging(id);
-                            }}
+                            onPointerDown={(e) => startDrag(id, e)}
+                            onLostPointerCapture={endDrag}
                             onKeyDown={(e) => onHandleKeyDown(id, e)}
                         />
                     ))}

@@ -1,17 +1,123 @@
-/* Page-level layer — keep totally transparent so the host window's Mica
- * shows through. FluentProvider's outer div will paint its own Fluent
- * surface on top via the `webDarkTheme` tokens. */
+/* Flat opaque surfaces matching Windows 11's unfocused Mica fallback
+ * (#202020 dark / #f3f3f3 light). No window or element transparency. */
+
+:root,
+:root[data-theme="dark"] {
+    color-scheme: dark;
+    --pf-window-bg: #202020;
+    --pf-card-bg: #2a2a2a;
+    --pf-surface-bg: #383838;
+    --pf-subtle-bg: #353535;
+    --pf-hover-bg: #2d2d2d;
+    --pf-card-hover-bg: #373737;
+    --pf-dialog-hover-bg: #3c3c3c;
+    --pf-active-bg: #323232;
+    --pf-strong-hover-bg: #494949;
+    --pf-icon-idle-bg: #393939;
+    --pf-backdrop-bg: #111111;
+    --pf-dialog-bg: #303030;
+    --pf-pause-bg: #f3f3f3;
+    --pf-pause-bg-hover: #e6e6e6;
+    --pf-pause-bg-active: #dadada;
+    --pf-pause-fg: #1b1b1b;
+    --pf-hero-ok-bg: #233a22;
+    --pf-hero-ok-fg: #8fdc84;
+    --pf-hero-err-bg: #3d2226;
+    --pf-hero-err-fg: #f1909a;
+    --pf-badge-new-fg: #6ccb5f;
+    --pf-badge-new-bg: #334131;
+    --pf-badge-del-fg: #ff99a4;
+    --pf-badge-del-bg: #483a3b;
+    --pf-check-fg: #6ccb5f;
+    --pf-phase-connected: #6ccb5f;
+    --pf-phase-waiting: #e8b44c;
+    --pf-phase-idle: #a0a0a0;
+    --pf-phase-error: #f1707b;
+    --pf-curve-plot-bg: #202020;
+    --pf-curve-plot-stroke: #484848;
+    --pf-curve-grid: #303030;
+    --pf-curve-deadzone: #2b2b2b;
+    --pf-curve-diag: #4d4d4d;
+    --pf-curve-guide: #515151;
+    --pf-curve-tangent: #6e6e6e;
+    --pf-slider-rail-bg: #5a5a5a;
+}
+
+:root[data-theme="light"] {
+    color-scheme: light;
+    --pf-window-bg: #f3f3f3;
+    --pf-card-bg: #fcfcfc;
+    --pf-surface-bg: #f7f7f7;
+    --pf-subtle-bg: #f2f2f2;
+    --pf-hover-bg: #e7e7e7;
+    --pf-card-hover-bg: #efefef;
+    --pf-dialog-hover-bg: #f2f2f2;
+    --pf-active-bg: #e0e0e0;
+    --pf-strong-hover-bg: #e3e3e3;
+    --pf-icon-idle-bg: #ededed;
+    --pf-backdrop-bg: #a5a5a5;
+    --pf-dialog-bg: #ffffff;
+    --pf-pause-bg: #1b1b1b;
+    --pf-pause-bg-hover: #2d2d2d;
+    --pf-pause-bg-active: #3a3a3a;
+    --pf-pause-fg: #ffffff;
+    --pf-hero-ok-bg: #dff6dd;
+    --pf-hero-ok-fg: #107c10;
+    --pf-hero-err-bg: #fde7e9;
+    --pf-hero-err-fg: #c50f1f;
+    --pf-badge-new-fg: #107c10;
+    --pf-badge-new-bg: #e0ede0;
+    --pf-badge-del-fg: #c50f1f;
+    --pf-badge-del-bg: #f5e0e1;
+    --pf-check-fg: #107c10;
+    --pf-phase-connected: #107c10;
+    --pf-phase-waiting: #b87300;
+    --pf-phase-idle: #767676;
+    --pf-phase-error: #c50f1f;
+    --pf-curve-plot-bg: #f3f3f3;
+    --pf-curve-plot-stroke: #d4d4d4;
+    --pf-curve-grid: #e0e0e0;
+    --pf-curve-deadzone: #e4e4e4;
+    --pf-curve-diag: #bebebe;
+    --pf-curve-guide: #b4b4b4;
+    --pf-curve-tangent: #8d8d8d;
+    --pf-slider-rail-bg: #c4c4c4;
+}
 
 html, body, #root {
     margin: 0;
     padding: 0;
-    background: transparent !important;
-    background-color: transparent !important;
-    color-scheme: dark;
+    background: var(--pf-window-bg);
+    background-color: var(--pf-window-bg);
     height: 100%;
     overflow: hidden;
     user-select: none;
     font-family:
         "Segoe UI Variable Display", "Segoe UI Variable", "Segoe UI",
         system-ui, sans-serif;
+}
+
+/* Scope brand-tinted macro row states to FluentProvider where
+ * --colorBrandBackground is actually defined. Mix against --pf-card-bg
+ * so the resulting surface stays completely opaque. */
+:root .fui-FluentProvider,
+:root[data-theme="dark"] .fui-FluentProvider {
+    --pf-macro-hover-bg: color-mix(in srgb, var(--colorBrandBackground) 10%, var(--pf-card-bg));
+    --pf-macro-active-bg: color-mix(in srgb, var(--colorBrandBackground) 16%, var(--pf-card-bg));
+    --pf-macro-active-hover-bg: color-mix(in srgb, var(--colorBrandBackground) 22%, var(--pf-card-bg));
+    --pf-seg-on-bg: var(--colorBrandBackground2);
+    --pf-seg-on-hover-bg: var(--colorBrandBackground2Hover);
+}
+
+:root[data-theme="light"] .fui-FluentProvider {
+    --pf-macro-hover-bg: color-mix(in srgb, var(--colorBrandBackground) 4%, var(--pf-card-bg));
+    --pf-macro-active-bg: color-mix(in srgb, var(--colorBrandBackground) 7%, var(--pf-card-bg));
+    --pf-macro-active-hover-bg: color-mix(in srgb, var(--colorBrandBackground) 10%, var(--pf-card-bg));
+    --pf-seg-on-bg: color-mix(in srgb, var(--colorBrandBackground) 7%, var(--pf-card-bg));
+    --pf-seg-on-hover-bg: color-mix(in srgb, var(--colorBrandBackground) 12%, var(--pf-card-bg));
+}
+
+:root .fui-FluentProvider .fui-Slider {
+    --fui-Slider__rail--color: var(--pf-slider-rail-bg);
+    --colorNeutralStrokeAccessible: var(--pf-slider-rail-bg);
 }

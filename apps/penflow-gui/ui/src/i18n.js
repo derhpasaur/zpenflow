@@ -186,6 +186,8 @@ const en = {
     curveAxisOutput: "Output",
     curveStartPoint: "Start point (input deadzone and output minimum)",
     curveEndPoint: "End point (input saturation and output maximum)",
+    curveControlPoint1: "Control point 1",
+    curveControlPoint2: "Control point 2",
     curveInputRange: "Input: {min}–{max}",
     curveOutputRange: "Output: {min}–{max}",
 
@@ -198,6 +200,10 @@ const en = {
     hudDesc: "Frame rate and latency in a corner of the tablet; applies at the next connection",
     language: "Language",
     languageSystem: "System default",
+    theme: "Appearance",
+    themeSystem: "System default",
+    themeLight: "Light",
+    themeDark: "Dark",
     aboutDesc: "If something goes wrong, attach the log file to a GitHub issue.",
     openLogs: "Open log folder",
 };
@@ -336,7 +342,7 @@ const zh = {
     macroStepMouseDown: "按下鼠标",
     macroStepMouseUp: "松开鼠标",
     macroStepDelay: "延时 (ms)",
-    macroEmpty: "暂无宏步骤，可在右方添加快捷键、鼠标点击或延时。",
+    macroEmpty: "暂无宏步骤，可添加快捷键、鼠标点击或延时。",
     macroRecord: "录制",
     macroRecording: "正在录制…",
     macroPressShortcut: "请按下快捷键…",
@@ -383,6 +389,8 @@ const zh = {
     curveAxisOutput: "输出",
     curveStartPoint: "起点（输入死区与输出下限）",
     curveEndPoint: "终点（输入饱和与输出上限）",
+    curveControlPoint1: "控制点 1",
+    curveControlPoint2: "控制点 2",
     curveInputRange: "输入：{min}–{max}",
     curveOutputRange: "输出：{min}–{max}",
 
@@ -395,6 +403,10 @@ const zh = {
     hudDesc: "在平板角落显示帧率和延迟，下次连接时生效",
     language: "语言",
     languageSystem: "跟随系统",
+    theme: "外观主题",
+    themeSystem: "跟随系统",
+    themeLight: "浅色",
+    themeDark: "深色",
     aboutDesc: "遇到问题时，把日志文件附在 GitHub issue 里。",
     openLogs: "打开日志文件夹",
 };
@@ -411,10 +423,10 @@ export function resolveLanguage(setting, systemIsChinese) {
 export function translator(lang) {
     const table = STRINGS[lang] ?? en;
     return (key, vars) => {
-        let s = table[key] ?? en[key] ?? key;
-        if (vars) {
-            for (const [k, v] of Object.entries(vars)) s = s.replace(`{${k}}`, String(v));
-        }
-        return s;
+        const s = table[key] ?? en[key] ?? key;
+        if (!vars) return s;
+        return s.replace(/\{(\w+)\}/g, (match, k) =>
+            Object.hasOwn(vars, k) ? String(vars[k]) : match
+        );
     };
 }

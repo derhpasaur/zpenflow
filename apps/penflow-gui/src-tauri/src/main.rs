@@ -9,6 +9,7 @@ mod service;
 mod settings;
 mod single_instance;
 
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, RwLock};
 
 use tauri::{
@@ -18,7 +19,7 @@ use tauri::{
 };
 
 use crate::service::{Service, ServiceState};
-use crate::settings::{PressureCurveSettings, Settings, SharedSettings};
+use crate::settings::{PressureCurveSettings, Settings, SharedSettings, ThemePreference};
 
 /// Ask NVIDIA's Optimus driver to run Penflow on the dedicated GPU of a
 /// two-GPU laptop. There the virtual display is on the NVIDIA adapter, so
@@ -37,9 +38,54 @@ pub static NvOptimusEnablement: u32 = 1;
 #[used]
 pub static AmdPowerXpressRequestHighPerformance: u32 = 1;
 
+fn theme_to_u8(theme: ThemePreference) -> u8 {
+    match theme {
+        ThemePreference::System => 0,
+        ThemePreference::Light => 1,
+        ThemePreference::Dark => 2,
+    }
+}
+
 struct AppState {
     settings: SharedSettings,
     service: Arc<Service>,
+    system_is_dark: AtomicBool,
+    active_theme: AtomicU8,
+    save_lock: tokio::sync::Mutex<()>,
+}
+
+fn resolve_os_is_dark(window: &tauri::WebviewWindow) -> bool {
+    read_os_theme_is_dark().unwrap_or_else(|| matches!(window.theme(), Ok(tauri::Theme::Dark)))
+}
+
+/// Apply the requested light/dark/system theme to the main Tauri window
+/// (Win32 titlebar + WebView2 `prefers-color-scheme`). Returns whether
+/// the resolved appearance is dark.
+fn apply_window_theme(
+    window: &tauri::WebviewWindow,
+    state: &AppState,
+    theme: ThemePreference,
+) -> bool {
+    // Store active_theme before calling set_theme so any synchronous
+    // WindowEvent::ThemeChanged triggered by an override is ignored.
+    state
+        .active_theme
+        .store(theme_to_u8(theme), Ordering::Relaxed);
+    let target = match theme {
+        ThemePreference::System => None,
+        ThemePreference::Light => Some(tauri::Theme::Light),
+        ThemePreference::Dark => Some(tauri::Theme::Dark),
+    };
+    let _ = window.set_theme(target);
+    match theme {
+        ThemePreference::Dark => true,
+        ThemePreference::Light => false,
+        ThemePreference::System => {
+            let is_dark = resolve_os_is_dark(window);
+            state.system_is_dark.store(is_dark, Ordering::Relaxed);
+            is_dark
+        }
+    }
 }
 
 #[tauri::command]
@@ -68,6 +114,171 @@ fn system_language_is_chinese() -> bool {
     settings::system_language_is_chinese()
 }
 
+/// Whether the OS currently prefers dark mode (for `theme: system`).
+#[tauri::command]
+fn system_theme_is_dark(app: tauri::AppHandle, state: tauri::State<'_, AppState>) -> bool {
+    let is_dark = read_os_theme_is_dark()
+        .or_else(|| {
+            (state.active_theme.load(Ordering::Relaxed) == theme_to_u8(ThemePreference::System))
+                .then(|| {
+                    app.get_webview_window("main")
+                        .map(|w| matches!(w.theme(), Ok(tauri::Theme::Dark)))
+                })
+                .flatten()
+        })
+        .unwrap_or_else(|| state.system_is_dark.load(Ordering::Relaxed));
+    state.system_is_dark.store(is_dark, Ordering::Relaxed);
+    is_dark
+}
+
+/// Immediately apply a theme preference to the native window.
+#[tauri::command]
+fn set_window_theme(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    theme: ThemePreference,
+) {
+    if let Some(window) = app.get_webview_window("main") {
+        let is_dark = apply_window_theme(&window, &state, theme);
+        if theme == ThemePreference::System {
+            let _ = app.emit("system-theme-changed", is_dark);
+        }
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn accent_abgr_to_hex(abgr: u32) -> String {
+    let r = (abgr & 0xff) as u8;
+    let g = ((abgr >> 8) & 0xff) as u8;
+    let b = ((abgr >> 16) & 0xff) as u8;
+    format!("#{r:02x}{g:02x}{b:02x}")
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn colorization_argb_to_hex(argb: u32) -> String {
+    let r = ((argb >> 16) & 0xff) as u8;
+    let g = ((argb >> 8) & 0xff) as u8;
+    let b = (argb & 0xff) as u8;
+    format!("#{r:02x}{g:02x}{b:02x}")
+}
+
+#[cfg(target_os = "windows")]
+fn read_hkcu_dword(
+    subkey: windows::core::PCWSTR,
+    value_name: windows::core::PCWSTR,
+) -> Option<u32> {
+    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+
+    let mut value: u32 = 0;
+    let mut len: u32 = std::mem::size_of::<u32>() as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey,
+            value_name,
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&mut value as *mut u32).cast()),
+            Some(&mut len),
+        )
+    };
+    (status == ERROR_SUCCESS).then_some(value)
+}
+
+#[cfg(target_os = "windows")]
+fn read_os_theme_is_dark() -> Option<bool> {
+    use windows::core::w;
+
+    read_hkcu_dword(
+        w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"),
+        w!("AppsUseLightTheme"),
+    )
+    .map(|v| v == 0)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn read_os_theme_is_dark() -> Option<bool> {
+    None
+}
+
+#[cfg(target_os = "windows")]
+fn read_system_accent_color() -> Option<String> {
+    use windows::core::w;
+
+    let dwm = w!(r"Software\Microsoft\Windows\DWM");
+    if let Some(abgr) = read_hkcu_dword(dwm, w!("AccentColor")) {
+        return Some(accent_abgr_to_hex(abgr));
+    }
+    read_hkcu_dword(dwm, w!("ColorizationColor")).map(colorization_argb_to_hex)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn read_system_accent_color() -> Option<String> {
+    None
+}
+
+/// Watch `HKCU\Software\Microsoft\Windows\DWM` for live Windows accent color
+/// changes and push `#rrggbb` updates to the frontend.
+#[cfg(target_os = "windows")]
+fn spawn_accent_watcher(app: tauri::AppHandle) {
+    use windows::core::w;
+    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegNotifyChangeKeyValue, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER, KEY_NOTIFY,
+        KEY_QUERY_VALUE, REG_NOTIFY_CHANGE_LAST_SET,
+    };
+
+    struct RegKeyGuard(HKEY);
+    impl Drop for RegKeyGuard {
+        fn drop(&mut self) {
+            let _ = unsafe { RegCloseKey(self.0) };
+        }
+    }
+
+    let _ = std::thread::Builder::new()
+        .name("penflow-accent-watch".into())
+        .spawn(move || {
+            let mut hkey = HKEY::default();
+            let status = unsafe {
+                RegOpenKeyExW(
+                    HKEY_CURRENT_USER,
+                    w!(r"Software\Microsoft\Windows\DWM"),
+                    Some(0),
+                    KEY_NOTIFY | KEY_QUERY_VALUE,
+                    &mut hkey,
+                )
+            };
+            if status != ERROR_SUCCESS {
+                eprintln!("[gui] DWM accent watch unavailable ({status:?})");
+                return;
+            }
+            let guard = RegKeyGuard(hkey);
+            let mut last = read_system_accent_color();
+
+            loop {
+                let wait = unsafe {
+                    RegNotifyChangeKeyValue(guard.0, false, REG_NOTIFY_CHANGE_LAST_SET, None, false)
+                };
+                if wait != ERROR_SUCCESS {
+                    eprintln!("[gui] DWM accent watch stopped ({wait:?})");
+                    break;
+                }
+                let next = read_system_accent_color();
+                if next != last {
+                    last = next.clone();
+                    let _ = app.emit("system-accent-changed", next);
+                }
+            }
+        });
+}
+
+/// Windows' current `#rrggbb` accent color (from `HKCU\Software\Microsoft\Windows\DWM`).
+#[tauri::command]
+fn system_accent_color() -> Option<String> {
+    read_system_accent_color()
+}
+
 /// Open %APPDATA%\Penflow\logs in Explorer.
 #[tauri::command]
 fn open_log_folder() -> Result<(), String> {
@@ -90,6 +301,7 @@ async fn save_settings(
     new: Settings,
 ) -> Result<(), String> {
     settings::validate(&new)?;
+    let _save_guard = state.save_lock.lock().await;
     let saved = new.clone();
     tokio::task::spawn_blocking(move || {
         apply_os_settings(&saved)?;
@@ -98,20 +310,56 @@ async fn save_settings(
     .await
     .map_err(|e| format!("join error: {e}"))??;
 
-    let old_language = state.settings.read().expect("settings poisoned").language;
-    *state.settings.write().expect("settings poisoned") = new.clone();
+    let (old_language, old_theme, session_changed) = {
+        let mut cur = state.settings.write().expect("settings poisoned");
+        let changed = cur.vdd_resolution != new.vdd_resolution
+            || cur.bitrate_bps != new.bitrate_bps
+            || cur.fps != new.fps
+            || cur.codec != new.codec
+            || cur.hud_enabled != new.hud_enabled
+            || cur.topology != new.topology
+            || cur.screen_off != new.screen_off
+            || cur.disable_touch != new.disable_touch;
+        let old_lang = cur.language;
+        let old_theme = cur.theme;
+        *cur = new.clone();
+        (old_lang, old_theme, changed)
+    };
     state
         .service
         .update_pressure_curve(new.pressure_curve.to_core());
     state
         .service
         .update_pen_profile(crate::service::build_pen_profile(&new));
+    drop(_save_guard);
+
     if new.language != old_language {
-        if let Some(items) = app.try_state::<TrayItems>() {
-            let (show, quit) = tray_labels(new.language.is_chinese());
-            let _ = items.show.set_text(show);
-            let _ = items.quit.set_text(quit);
-        }
+        let app_for_tray = app.clone();
+        let is_zh = new.language.is_chinese();
+        let _ = app.run_on_main_thread(move || {
+            if let Some(items) = app_for_tray.try_state::<TrayItems>() {
+                let (show, quit) = tray_labels(is_zh);
+                let _ = items.show.set_text(show);
+                let _ = items.quit.set_text(quit);
+            }
+        });
+    }
+    if new.theme != old_theme {
+        let app_for_theme = app.clone();
+        let next_theme = new.theme;
+        let _ = app.run_on_main_thread(move || {
+            if let Some(window) = app_for_theme.get_webview_window("main") {
+                let st = app_for_theme.state::<AppState>();
+                let is_dark = apply_window_theme(&window, &st, next_theme);
+                if next_theme == ThemePreference::System {
+                    let _ = app_for_theme.emit("system-theme-changed", is_dark);
+                }
+            }
+        });
+    }
+    if session_changed && matches!(state.service.current_state().await, ServiceState::Listening) {
+        state.service.stop().await;
+        state.service.start().await;
     }
     Ok(())
 }
@@ -137,8 +385,8 @@ fn preview_tilt_sensitivity(
     state: tauri::State<'_, AppState>,
     tilt_sensitivity: f32,
 ) -> Result<(), String> {
-    if !tilt_sensitivity.is_finite() || !(0.0..=2.5).contains(&tilt_sensitivity) {
-        return Err("tilt_sensitivity must be between 0.0 and 2.5".into());
+    if !tilt_sensitivity.is_finite() || !(0.0..=2.0).contains(&tilt_sensitivity) {
+        return Err("tilt_sensitivity must be between 0.0 and 2.0".into());
     }
     let mut s = state.settings.read().expect("settings poisoned").clone();
     s.tilt_sensitivity = tilt_sensitivity;
@@ -260,7 +508,6 @@ async fn vmulti_other_driver() -> Option<String> {
 /// is one. Triggers one UAC prompt. Ok(()) iff devcon exits 0.
 #[tauri::command]
 async fn install_vmulti(app: tauri::AppHandle) -> Result<(), String> {
-    use tauri::Manager;
     let resource_dir = app
         .path()
         .resource_dir()
@@ -304,7 +551,6 @@ async fn install_vdd(
     app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
 ) -> Result<(), String> {
-    use tauri::Manager;
     let resource_dir = app
         .path()
         .resource_dir()
@@ -316,21 +562,19 @@ async fn install_vdd(
             inf.display()
         ));
     }
-    // Run the install on a blocking thread so the elevated helper can
-    // block on UAC + pnputil without freezing the tokio runtime.
-    let inf_clone = inf.clone();
-    tokio::task::spawn_blocking(move || penflow_server::install_driver(&inf_clone))
-        .await
-        .map_err(|e| format!("join error: {e}"))?
-        .map_err(|e| format!("install_driver: {e}"))?;
-
-    // After install, write the GUI-selected VDD settings over the driver's
-    // default install location so the next enable publishes the requested
-    // resolution.
+    // Run the install and config write on a blocking thread so the elevated
+    // helper can block on UAC + pnputil without freezing the tokio runtime.
     let s = state.settings.read().expect("settings poisoned").clone();
-    settings::write_installed_vdd_settings(&s)
-        .map_err(|e| format!("VDD settings write failed: {e}"))?;
-    Ok(())
+    tokio::task::spawn_blocking(move || {
+        penflow_server::install_driver(&inf).map_err(|e| format!("install_driver: {e}"))?;
+        // After install, write the GUI-selected VDD settings over the driver's
+        // default install location so the next enable publishes the requested
+        // resolution.
+        settings::write_installed_vdd_settings(&s)
+            .map_err(|e| format!("VDD settings write failed: {e}"))
+    })
+    .await
+    .map_err(|e| format!("join error: {e}"))?
 }
 
 /// Whether the HKCU Run entry should exist: for autostart, unless the
@@ -348,6 +592,7 @@ fn wants_run_key(s: &Settings, task_allowed: bool) -> bool {
 fn uses_admin_task(s: &Settings, task_allowed: bool) -> bool {
     s.run_as_admin && task_allowed
 }
+
 /// Restore + focus the main window after a tray click or the "Show"
 /// menu item. Handles the un-minimized + hidden combo (clicking X
 /// hides; if the user had also minimized first the window is both
@@ -363,12 +608,9 @@ fn show_main_window(app: &tauri::AppHandle) {
 #[tauri::command]
 fn relaunch_as_admin(app: tauri::AppHandle) -> Result<(), String> {
     // Same hand-off ladder as startup: prefer the no-UAC scheduled
-    // task if it exists, fall back to ShellExecuteW(runas) only when
-    // the task isn't there. This way, after the first time the user
-    // enables run_as_admin (which creates the task and burns one UAC
-    // for that creation), every subsequent admin re-launch — settings
-    // edits, fresh launches — costs zero prompts.
-    if os::has_admin_task() {
+    // task only when allowed (Program Files) and present, falling back
+    // to ShellExecuteW(runas) otherwise.
+    if os::admin_task_allowed() && os::has_admin_task() {
         if let Err(e) = os::run_admin_task() {
             eprintln!("[gui] schtasks /Run failed: {e}; falling back to UAC");
             os::relaunch_elevated().map_err(|e| e.to_string())?;
@@ -531,6 +773,7 @@ fn main() -> std::process::ExitCode {
         }
     }
 
+    let initial_theme = initial_settings.theme;
     let settings: SharedSettings = Arc::new(RwLock::new(initial_settings));
     let service = Arc::new(Service::new(Arc::clone(&settings)));
 
@@ -538,36 +781,47 @@ fn main() -> std::process::ExitCode {
         .manage(AppState {
             settings: Arc::clone(&settings),
             service: Arc::clone(&service),
+            system_is_dark: AtomicBool::new(true),
+            active_theme: AtomicU8::new(theme_to_u8(initial_theme)),
+            save_lock: tokio::sync::Mutex::new(()),
         })
         .setup({
             let service = Arc::clone(&service);
             let settings = Arc::clone(&settings);
             move |app| {
-                // Apply Win11 Mica to the main window. Falls back silently
-                // on Win10 or older where Mica isn't supported (apply_mica
-                // returns Err but it's not fatal).
-                #[cfg(target_os = "windows")]
+                // Record OS theme before overriding, apply saved theme,
+                // keep the window alive on close (hide to tray), and track
+                // OS theme flips when `theme` is set to `system`.
                 if let Some(window) = app.get_webview_window("main") {
-                    match window_vibrancy::apply_mica(&window, Some(true)) {
-                        Ok(()) => eprintln!("[gui] Win11 Mica applied"),
-                        Err(e) => eprintln!("[gui] Mica unavailable ({e}); window will be opaque"),
-                    }
-                }
+                    let state = app.state::<AppState>();
+                    let os_dark = resolve_os_is_dark(&window);
+                    state.system_is_dark.store(os_dark, Ordering::Relaxed);
+                    apply_window_theme(&window, &state, initial_theme);
 
-                // Close-to-tray: clicking the window's X must hide the
-                // window, not exit the process. Otherwise the background
-                // service dies the moment the user closes the settings
-                // panel — exactly the bug the user hit. Only the tray's
-                // explicit Quit menu (or app.exit) actually shuts down.
-                if let Some(window) = app.get_webview_window("main") {
                     let w = window.clone();
-                    window.on_window_event(move |event| {
-                        if let WindowEvent::CloseRequested { api, .. } = event {
+                    let app_for_theme = app.handle().clone();
+                    window.on_window_event(move |event| match event {
+                        WindowEvent::CloseRequested { api, .. } => {
                             api.prevent_close();
                             let _ = w.hide();
                         }
+                        WindowEvent::ThemeChanged(theme) => {
+                            let st = app_for_theme.state::<AppState>();
+                            if st.active_theme.load(Ordering::Relaxed)
+                                == theme_to_u8(ThemePreference::System)
+                            {
+                                let is_dark = read_os_theme_is_dark()
+                                    .unwrap_or_else(|| matches!(theme, tauri::Theme::Dark));
+                                st.system_is_dark.store(is_dark, Ordering::Relaxed);
+                                let _ = app_for_theme.emit("system-theme-changed", is_dark);
+                            }
+                        }
+                        _ => {}
                     });
                 }
+
+                #[cfg(target_os = "windows")]
+                spawn_accent_watcher(app.handle().clone());
 
                 // System tray. Left-click toggles window visibility;
                 // menu has explicit "Show" + "Quit". Quit exits the app
@@ -663,24 +917,30 @@ fn main() -> std::process::ExitCode {
             vmulti_other_driver,
             install_vmulti,
             system_language_is_chinese,
+            system_theme_is_dark,
+            system_accent_color,
+            set_window_theme,
             open_log_folder,
         ])
         .build(tauri::generate_context!())
         .expect("failed to build Penflow GUI");
 
     let cleanup_service = Arc::clone(&service);
+    let cleanup_done = AtomicBool::new(false);
     app.run(move |_app_handle, event| match event {
         tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit => {
-            // Stop the service synchronously before exit so the
+            // Stop the service synchronously once before exit so the
             // VddController inside the running session gets dropped on
             // a live tokio runtime — its Drop impl spawns the elevated
             // helper that disables the virtual display device. Skipping
             // this leaves the virtual monitor attached to the desktop
             // until the next `enable + disable` cycle.
-            let svc = Arc::clone(&cleanup_service);
-            tauri::async_runtime::block_on(async move {
-                svc.stop().await;
-            });
+            if !cleanup_done.swap(true, Ordering::AcqRel) {
+                let svc = Arc::clone(&cleanup_service);
+                tauri::async_runtime::block_on(async move {
+                    svc.stop().await;
+                });
+            }
         }
         _ => {}
     });
@@ -713,5 +973,17 @@ mod autostart_tests {
                 "autostart={autostart} admin={admin} task_allowed={task_allowed}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod accent_tests {
+    use super::*;
+
+    #[test]
+    fn dwm_accent_decoders_handle_abgr_and_argb() {
+        // Windows default blue #0078d4: ABGR = 0xffd47800, ARGB = 0xc40078d4.
+        assert_eq!(accent_abgr_to_hex(0xffd4_7800), "#0078d4");
+        assert_eq!(colorization_argb_to_hex(0xc400_78d4), "#0078d4");
     }
 }

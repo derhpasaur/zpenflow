@@ -33,20 +33,17 @@ import PressureCurveEditor, {
 } from "./PressureCurveEditor.jsx";
 import pkg from "../package.json";
 
-// Surfaces are translucent so the window's Mica backdrop shows through
-// (opaque on Windows 10, where there is no Mica).
-const CARD_BG = "rgba(255, 255, 255, 0.045)";
-const RAIL_BG = "rgba(0, 0, 0, 0.22)";
+const CARD_BG = "var(--pf-card-bg)";
 
 const useStyles = makeStyles({
     shell: {
         display: "grid",
         gridTemplateColumns: "200px minmax(0, 1fr)",
         height: "100vh",
+        backgroundColor: "var(--pf-window-bg)",
         color: tokens.colorNeutralForeground1,
     },
     rail: {
-        backgroundColor: RAIL_BG,
         display: "flex",
         flexDirection: "column",
         gap: "2px",
@@ -67,10 +64,10 @@ const useStyles = makeStyles({
         fontFamily: "inherit",
         textAlign: "left",
         cursor: "pointer",
-        ":hover": { backgroundColor: "rgba(255, 255, 255, 0.06)" },
+        ":hover": { backgroundColor: "var(--pf-hover-bg)" },
     },
     navItemOn: {
-        backgroundColor: "rgba(255, 255, 255, 0.08)",
+        backgroundColor: "var(--pf-active-bg)",
         color: tokens.colorNeutralForeground1,
         "::before": {
             content: '""',
@@ -146,11 +143,18 @@ const useStyles = makeStyles({
         whiteSpace: "nowrap",
     },
     pauseBtn: {
-        backgroundColor: "#f3f3f3",
-        color: "#1b1b1b",
-        ...shorthands.borderColor("#f3f3f3"),
-        ":hover": { backgroundColor: "#e6e6e6", color: "#1b1b1b", ...shorthands.borderColor("#e6e6e6") },
-        ":hover:active": { backgroundColor: "#dadada", color: "#1b1b1b" },
+        backgroundColor: "var(--pf-pause-bg)",
+        color: "var(--pf-pause-fg)",
+        ...shorthands.borderColor("var(--pf-pause-bg)"),
+        ":hover": {
+            backgroundColor: "var(--pf-pause-bg-hover)",
+            color: "var(--pf-pause-fg)",
+            ...shorthands.borderColor("var(--pf-pause-bg-hover)"),
+        },
+        ":hover:active": {
+            backgroundColor: "var(--pf-pause-bg-active)",
+            color: "var(--pf-pause-fg)",
+        },
     },
     tiles: {
         display: "grid",
@@ -211,7 +215,7 @@ const useStyles = makeStyles({
         fontFamily: "inherit",
         fontSize: "14px",
         cursor: "pointer",
-        ":hover": { backgroundColor: "rgba(255, 255, 255, 0.06)" },
+        ":hover": { backgroundColor: "var(--pf-card-hover-bg)" },
         ":not(:first-child)": { ...shorthands.borderLeft("1px", "solid", tokens.colorNeutralStroke1) },
     },
     segBtnCompact: {
@@ -221,15 +225,32 @@ const useStyles = makeStyles({
         fontSize: "12px",
     },
     segBtnOn: {
-        backgroundColor: tokens.colorBrandBackground2,
+        backgroundColor: "var(--pf-seg-on-bg)",
         color: tokens.colorBrandForeground2,
-        ":hover": { backgroundColor: tokens.colorBrandBackground2Hover },
+        ":hover": { backgroundColor: "var(--pf-seg-on-hover-bg)" },
     },
     dropdown: { minWidth: "160px" },
     dropdownCompact: { minWidth: "136px" },
     spin: { width: "96px" },
     times: { color: tokens.colorNeutralForeground3 },
     slider: { width: "200px" },
+    sliderWrap: {
+        position: "relative",
+        display: "inline-flex",
+        alignItems: "center",
+        width: "200px",
+    },
+    sliderCenterNotch: {
+        position: "absolute",
+        left: "50%",
+        top: "50%",
+        transform: "translate(-50%, -50%)",
+        width: "2px",
+        height: "12px",
+        ...shorthands.borderRadius("1px"),
+        backgroundColor: tokens.colorNeutralStroke1,
+        pointerEvents: "none",
+    },
     sliderValue: { width: "76px", textAlign: "right" },
     footer: {
         marginTop: "auto",
@@ -273,7 +294,7 @@ const useStyles = makeStyles({
         fontFamily: "inherit",
         fontSize: "12px",
         cursor: "pointer",
-        ":hover": { backgroundColor: "rgba(255, 255, 255, 0.06)" },
+        ":hover": { backgroundColor: "var(--pf-card-hover-bg)" },
         ":disabled": { opacity: 0.4, cursor: "default" },
     },
     iconBtn: {
@@ -290,7 +311,7 @@ const useStyles = makeStyles({
         display: "inline-flex",
         alignItems: "center",
         justifyContent: "center",
-        ":hover": { backgroundColor: "rgba(255, 255, 255, 0.06)" },
+        ":hover": { backgroundColor: "var(--pf-card-hover-bg)" },
         ":disabled": { opacity: 0.35, cursor: "default" },
     },
     keyCaptureActive: {
@@ -341,7 +362,7 @@ const useStyles = makeStyles({
         color: tokens.colorNeutralForeground3,
     },
     overlayBackdrop: {
-        backgroundColor: "rgba(0, 0, 0, 0.48)",
+        backgroundColor: "var(--pf-backdrop-bg)",
     },
     overlaySurface: {
         width: "min(560px, calc(100vw - 32px))",
@@ -355,7 +376,7 @@ const useStyles = makeStyles({
         ...shorthands.padding("0"),
         ...shorthands.border("1px", "solid", tokens.colorNeutralStroke2),
         ...shorthands.borderRadius("8px"),
-        backgroundColor: "#303030",
+        backgroundColor: "var(--pf-dialog-bg)",
         color: tokens.colorNeutralForeground1,
     },
     overlayHeader: {
@@ -411,7 +432,7 @@ const useStyles = makeStyles({
         ...shorthands.padding("2px", "7px"),
         ...shorthands.borderRadius("4px"),
         ...shorthands.border("1px", "solid", tokens.colorNeutralStroke1),
-        backgroundColor: "rgba(255, 255, 255, 0.06)",
+        backgroundColor: "var(--pf-dialog-hover-bg)",
         color: tokens.colorNeutralForeground1,
         fontFamily: "inherit",
         fontSize: "12px",
@@ -420,7 +441,7 @@ const useStyles = makeStyles({
     keycapBtn: {
         cursor: "pointer",
         ":hover": {
-            backgroundColor: "rgba(255, 255, 255, 0.12)",
+            backgroundColor: "var(--pf-strong-hover-bg)",
             ...shorthands.borderColor(tokens.colorNeutralStroke1Hover),
         },
     },
@@ -453,12 +474,12 @@ const useStyles = makeStyles({
         ...shorthands.padding("0", "8px"),
         ...shorthands.border("1px", "solid", tokens.colorNeutralStroke1),
         ...shorthands.borderRadius("4px"),
-        backgroundColor: "rgba(255, 255, 255, 0.04)",
+        backgroundColor: "var(--pf-surface-bg)",
         color: tokens.colorNeutralForeground2,
         fontFamily: "inherit",
         fontSize: "12px",
         cursor: "pointer",
-        ":hover": { backgroundColor: "rgba(255, 255, 255, 0.08)" },
+        ":hover": { backgroundColor: "var(--pf-dialog-active-bg)" },
     },
     modToggleOn: {
         ...shorthands.borderColor(tokens.colorBrandStroke1),
@@ -502,14 +523,14 @@ const useStyles = makeStyles({
         ...shorthands.padding("5px", "9px"),
         ...shorthands.borderRadius("4px"),
         ...shorthands.border("1px", "solid", tokens.colorNeutralStroke2),
-        backgroundColor: "rgba(255, 255, 255, 0.04)",
+        backgroundColor: "var(--pf-surface-bg)",
         color: tokens.colorNeutralForeground1,
         fontFamily: "inherit",
         fontSize: "12px",
         cursor: "pointer",
         textAlign: "left",
         ":hover": {
-            backgroundColor: "rgba(255, 255, 255, 0.08)",
+            backgroundColor: "var(--pf-dialog-active-bg)",
             ...shorthands.borderColor(tokens.colorNeutralStroke1),
         },
     },
@@ -544,7 +565,7 @@ const useStyles = makeStyles({
         color: tokens.colorNeutralForeground3,
         ...shorthands.padding("2px", "8px"),
         ...shorthands.borderRadius("4px"),
-        backgroundColor: "rgba(255, 255, 255, 0.05)",
+        backgroundColor: "var(--pf-subtle-bg)",
     },
     macroStepRow: {
         display: "flex",
@@ -599,10 +620,11 @@ const useStyles = makeStyles({
         margin: "4px -10px",
         ...shorthands.borderRadius("6px"),
         cursor: "pointer",
-        ":hover": { backgroundColor: "rgba(255, 255, 255, 0.05)" },
+        ":hover": { backgroundColor: "var(--pf-macro-hover-bg)" },
     },
     macroListRowOn: {
-        backgroundColor: "rgba(255, 255, 255, 0.08)",
+        backgroundColor: "var(--pf-macro-active-bg)",
+        ":hover": { backgroundColor: "var(--pf-macro-active-hover-bg)" },
         "::before": {
             content: '""',
             position: "absolute",
@@ -635,16 +657,16 @@ const useStyles = makeStyles({
         gap: "8px",
     },
     macroBadgeNew: {
-        color: "#6ccb5f",
-        backgroundColor: "rgba(108, 203, 95, 0.14)",
+        color: "var(--pf-badge-new-fg)",
+        backgroundColor: "var(--pf-badge-new-bg)",
     },
     macroBadgeDirty: {
         color: tokens.colorBrandForeground1,
         backgroundColor: tokens.colorBrandBackground2,
     },
     macroBadgeDelete: {
-        color: "#ff99a4",
-        backgroundColor: "rgba(255, 153, 164, 0.14)",
+        color: "var(--pf-badge-del-fg)",
+        backgroundColor: "var(--pf-badge-del-bg)",
     },
     macroListRowDeleted: {
         opacity: 0.72,
@@ -722,7 +744,7 @@ const ReconnectIcon = (p) => (
         <path d="M20 5v6h-6" />
     </Svg>
 );
-const CheckIcon = ({ size = 14, stroke = "#6ccb5f", strokeWidth = "2.2" }) => (
+const CheckIcon = ({ size = 14, stroke = "var(--pf-check-fg)", strokeWidth = "2.2" }) => (
     <Svg size={size} strokeWidth={strokeWidth} stroke={stroke}>
         <path d="M5 12l5 5 9-10" />
     </Svg>
@@ -931,12 +953,12 @@ function phase(state) {
 }
 
 const PHASE_COLOR = {
-    connected: "#6ccb5f",
-    waiting: "#e8b44c",
-    connecting: "#e8b44c",
-    preparing: "#a0a0a0",
-    stopped: "#a0a0a0",
-    error: "#f1707b",
+    connected: "var(--pf-phase-connected)",
+    waiting: "var(--pf-phase-waiting)",
+    connecting: "var(--pf-phase-waiting)",
+    preparing: "var(--pf-phase-idle)",
+    stopped: "var(--pf-phase-idle)",
+    error: "var(--pf-phase-error)",
 };
 
 function splitKeySpecToKeys(spec) {
@@ -1742,9 +1764,9 @@ function HomePage({ ctx }) {
         error: t("subError"),
     }[ph];
     const iconColors = {
-        connected: ["#233a22", "#8fdc84"],
-        error: ["#3d2226", "#f1909a"],
-    }[ph] ?? ["rgba(255,255,255,0.07)", tokens.colorNeutralForeground2];
+        connected: ["var(--pf-hero-ok-bg)", "var(--pf-hero-ok-fg)"],
+        error: ["var(--pf-hero-err-bg)", "var(--pf-hero-err-fg)"],
+    }[ph] ?? ["var(--pf-icon-idle-bg)", tokens.colorNeutralForeground2];
     // Pause while running (including retrying after an error), Resume when
     // paused, nothing to press while starting up.
     const actionable = ph === "connected" || ph === "error" || ph === "waiting" || ph === "stopped";
@@ -1979,12 +2001,12 @@ function DisplayPage({ ctx }) {
                     <Row title={t("bitrate")} styles={styles}>
                         <Slider
                             aria-label={t("bitrate")}
+                            aria-valuetext={`${mbps} Mbps`}
                             className={styles.slider}
-                            min={5}
-                            max={200}
-                            step={5}
-                            value={Math.min(200, Math.max(5, mbps))}
-                            onChange={(_, d) => setSettings({ ...settings, bitrate_bps: d.value * 1_000_000 })}
+                            min={1}
+                            max={40}
+                            value={Math.min(40, Math.max(1, Math.round(mbps / 5)))}
+                            onChange={(_, d) => setSettings({ ...settings, bitrate_bps: d.value * 5 * 1_000_000 })}
                         />
                         <span className={styles.sliderValue}>{mbps} Mbps</span>
                     </Row>
@@ -2176,7 +2198,7 @@ function PenPage({ ctx }) {
     const rawTilt = typeof settings.tilt_sensitivity === "number" && Number.isFinite(settings.tilt_sensitivity)
         ? settings.tilt_sensitivity
         : 1.0;
-    const tilt = Math.min(2.5, Math.max(0, rawTilt));
+    const tilt = Math.min(2.0, Math.max(0, rawTilt));
 
     const applyTilt = (next) => {
         previewTiltSensitivity(next);
@@ -2284,15 +2306,18 @@ function PenPage({ ctx }) {
                     </div>
                 </div>
                 <Row title={t("tiltSensitivity")} styles={styles}>
-                    <Slider
-                        aria-label={t("tiltSensitivity")}
-                        className={styles.slider}
-                        min={0}
-                        max={250}
-                        step={5}
-                        value={Math.round(tilt * 100)}
-                        onChange={(_, d) => applyTilt(Number((d.value / 100).toFixed(2)))}
-                    />
+                    <div className={styles.sliderWrap}>
+                        <span className={styles.sliderCenterNotch} aria-hidden="true" />
+                        <Slider
+                            aria-label={t("tiltSensitivity")}
+                            aria-valuetext={`${tilt.toFixed(2)}×`}
+                            className={styles.slider}
+                            min={0}
+                            max={40}
+                            value={Math.round(tilt * 20)}
+                            onChange={(_, d) => applyTilt(Number((d.value * 0.05).toFixed(2)))}
+                        />
+                    </div>
                     <span className={styles.sliderValue}>{tilt.toFixed(2)}×</span>
                     <Button onClick={() => applyTilt(1.0)}>{t("resetTilt")}</Button>
                 </Row>
@@ -2763,7 +2788,13 @@ function SystemPage({ ctx }) {
         ["en", "English"],
         ["zh", "简体中文"],
     ];
+    const themes = [
+        ["system", t("themeSystem")],
+        ["light", t("themeLight")],
+        ["dark", t("themeDark")],
+    ];
     const language = settings.language ?? "system";
+    const theme = settings.theme ?? "system";
     return (
         <>
             <h1 className={styles.pageTitle}>{t("navSystem")}</h1>
@@ -2801,6 +2832,19 @@ function SystemPage({ ctx }) {
                         ))}
                     </Dropdown>
                 </Row>
+                <Row title={t("theme")} styles={styles}>
+                    <Dropdown
+                        aria-label={t("theme")}
+                        className={styles.dropdown}
+                        value={(themes.find(([k]) => k === theme) ?? themes[0])[1]}
+                        selectedOptions={[theme]}
+                        onOptionSelect={(_, d) => setSettings({ ...settings, theme: d.optionValue })}
+                    >
+                        {themes.map(([k, l]) => (
+                            <Option key={k} value={k}>{l}</Option>
+                        ))}
+                    </Dropdown>
+                </Row>
             </section>
             <section className={mergeClasses(styles.card, styles.about)}>
                 <div style={{ flex: 1 }}>
@@ -2823,7 +2867,7 @@ const PAGES = [
     { id: "system", label: "navSystem", Icon: SlidersIcon, Page: SystemPage },
 ];
 
-export default function App() {
+export default function App({ onThemeChange }) {
     const styles = useStyles();
     const [page, setPage] = useState("home");
     const [status, setStatus] = useState({ state: "stopped" });
@@ -2866,6 +2910,13 @@ export default function App() {
     useEffect(() => {
         document.documentElement.lang = lang === "zh" ? "zh-CN" : "en";
     }, [lang]);
+
+    const themePref = settings ? (settings.theme ?? "system") : null;
+    useEffect(() => {
+        if (!themePref) return;
+        onThemeChange?.(themePref);
+        invoke("set_window_theme", { theme: themePref }).catch(() => {});
+    }, [themePref, onThemeChange]);
 
     useEffect(() => {
         (async () => {

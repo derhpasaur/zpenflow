@@ -40,7 +40,7 @@ pub struct Settings {
     /// to active sessions as well as persisted across restarts.
     #[serde(default)]
     pub pressure_curve: PressureCurveSettings,
-    /// Pen tilt sensitivity multiplier (`0.0..=2.5`, default `1.0`). Applied
+    /// Pen tilt sensitivity multiplier (`0.0..=2.0`, default `1.0`). Applied
     /// live to active sessions alongside pen-button bindings.
     #[serde(default = "default_tilt_sensitivity")]
     pub tilt_sensitivity: f32,
@@ -76,6 +76,10 @@ pub struct Settings {
     /// Windows display language (Chinese if it is Chinese, else English).
     #[serde(default)]
     pub language: Language,
+    /// Color theme of the GUI window, backdrop, and titlebar.
+    /// `System` follows Windows' light/dark app mode.
+    #[serde(default)]
+    pub theme: ThemePreference,
 }
 
 fn default_hud_enabled() -> bool {
@@ -104,6 +108,7 @@ impl Default for Settings {
             screen_off: false,
             disable_touch: false,
             language: Language::default(),
+            theme: ThemePreference::default(),
         }
     }
 }
@@ -140,6 +145,16 @@ pub fn system_language_is_chinese() -> bool {
 #[cfg(not(windows))]
 pub fn system_language_is_chinese() -> bool {
     false
+}
+
+/// UI color theme preference. See `Settings::theme`.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemePreference {
+    #[default]
+    System,
+    Light,
+    Dark,
 }
 
 /// VDD-on (Extend) vs. VDD-off (Duplicate). See `Settings::topology`.
@@ -318,8 +333,8 @@ impl From<PressureCurveSettings> for penflow_core::inject::pressure::PressureCur
 pub fn validate(s: &Settings) -> Result<(), String> {
     s.vdd_resolution.validate()?;
     s.pressure_curve.validate()?;
-    if !s.tilt_sensitivity.is_finite() || !(0.0..=2.5).contains(&s.tilt_sensitivity) {
-        return Err("tilt_sensitivity must be between 0.0 and 2.5".into());
+    if !s.tilt_sensitivity.is_finite() || !(0.0..=2.0).contains(&s.tilt_sensitivity) {
+        return Err("tilt_sensitivity must be between 0.0 and 2.0".into());
     }
     let mut seen_ids = std::collections::HashSet::with_capacity(s.macros.len());
     for m in &s.macros {
@@ -1100,7 +1115,7 @@ mod tests {
             ..Default::default()
         };
         assert!(validate(&s).is_err());
-        s.tilt_sensitivity = 2.6;
+        s.tilt_sensitivity = 2.1;
         assert!(validate(&s).is_err());
         s.tilt_sensitivity = f32::NAN;
         assert!(validate(&s).is_err());
