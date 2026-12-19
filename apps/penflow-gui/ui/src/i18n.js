@@ -172,7 +172,6 @@ const en = {
     macroWillUnassign: "Will unassign: {buttons}",
     macroUnsavedHint: "You have unsaved macro changes",
     tiltSensitivity: "Tilt sensitivity",
-    resetTilt: "Reset",
 
     pressureCurve: "Pressure curve",
     curveLinear: "Linear",
@@ -375,7 +374,6 @@ const zh = {
     macroWillUnassign: "保存后解除绑定：{buttons}",
     macroUnsavedHint: "宏有未保存的更改",
     tiltSensitivity: "倾斜灵敏度",
-    resetTilt: "重置",
 
     pressureCurve: "压感曲线",
     curveLinear: "线性",

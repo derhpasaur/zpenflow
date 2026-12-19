@@ -2205,6 +2205,38 @@ function PenPage({ ctx }) {
         setSettings((prev) => ({ ...prev, tilt_sensitivity: next }));
     };
 
+    const tiltSliderWrapRef = useRef(null);
+    const tiltDoubleClickArmedRef = useRef(false);
+
+    const isPointOnSliderThumb = (e) => {
+        const thumb = tiltSliderWrapRef.current?.querySelector(".fui-Slider__thumb");
+        if (!thumb) return false;
+        const r = thumb.getBoundingClientRect();
+        const pad = 4;
+        return (
+            e.clientX >= r.left - pad &&
+            e.clientX <= r.right + pad &&
+            e.clientY >= r.top - pad &&
+            e.clientY <= r.bottom + pad
+        );
+    };
+
+    const onTiltSliderMouseDown = (e) => {
+        if (e.button !== 0) return;
+        if (e.detail === 1) {
+            tiltDoubleClickArmedRef.current = isPointOnSliderThumb(e);
+        }
+    };
+
+    const onTiltSliderDoubleClick = (e) => {
+        const armed = tiltDoubleClickArmedRef.current;
+        tiltDoubleClickArmedRef.current = false;
+        if (armed && isPointOnSliderThumb(e)) {
+            e.preventDefault();
+            applyTilt(1.0);
+        }
+    };
+
     const previewAndSetDraft = (next) => {
         previewPressureCurve(next);
         setDraftCurve(next);
@@ -2306,7 +2338,12 @@ function PenPage({ ctx }) {
                     </div>
                 </div>
                 <Row title={t("tiltSensitivity")} styles={styles}>
-                    <div className={styles.sliderWrap}>
+                    <div
+                        ref={tiltSliderWrapRef}
+                        className={styles.sliderWrap}
+                        onMouseDownCapture={onTiltSliderMouseDown}
+                        onDoubleClick={onTiltSliderDoubleClick}
+                    >
                         <span className={styles.sliderCenterNotch} aria-hidden="true" />
                         <Slider
                             aria-label={t("tiltSensitivity")}
@@ -2319,7 +2356,6 @@ function PenPage({ ctx }) {
                         />
                     </div>
                     <span className={styles.sliderValue}>{tilt.toFixed(2)}×</span>
-                    <Button onClick={() => applyTilt(1.0)}>{t("resetTilt")}</Button>
                 </Row>
             </section>
         </>
