@@ -19,12 +19,11 @@ use std::collections::VecDeque;
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Condvar, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use thiserror::Error;
 use tokio::io::AsyncRead;
-use tokio::sync::Mutex;
 
 use penflow_core::encoder::{Codec, EncodedPacket};
 use penflow_core::inject::coords::AffineTransform;
@@ -316,8 +315,8 @@ impl Default for SessionConfig {
 }
 
 /// Runtime counters; the telemetry pump samples this each tick. `dropped`
-/// is read from `queue.stats()` directly (it's the authoritative source) so
-/// we only track frames-out + queue depth + a rolling encode-cost ring here.
+/// deltas are tracked per-stream in `telemetry_pump` from `queue.stats()`
+/// plus `frames_skipped`.
 ///
 /// The encode-cost ring is bounded at `ENCODE_RING_CAPACITY` samples so
 /// per-second p99 is computed over a stable window regardless of frame rate.
@@ -327,9 +326,8 @@ impl Default for SessionConfig {
 struct Stats {
     frames: AtomicU32,
     /// Frames `frame_pump` skipped while waiting for a keyframe after the
-    /// queue dropped frames. Reported as dropped in the telemetry.
+    /// queue dropped frames. Swapped each telemetry tick.
     frames_skipped: AtomicU32,
-    queue_depth: AtomicU32,
     encode_us_ring: StdMutex<VecDeque<u32>>,
 }
 
@@ -533,7 +531,10 @@ impl Session {
             None => return Ok(()),
             Some(Err(_)) => return Err(SessionError::HelloTimeout(HELLO_TIMEOUT)),
             Some(Ok(Err(penflow_protocol::ProtocolError::Io(e))))
-                if e.kind() == std::io::ErrorKind::UnexpectedEof =>
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset
+                ) =>
             {
                 eprintln!("[session] {} closed before HELLO_ANDROID", link.peer);
                 return Ok(());
@@ -573,9 +574,25 @@ impl Session {
         android: HelloAndroid,
     ) -> Result<(), SessionError> {
         let mut vdd = self.cfg.vdd.take();
+        let mut vdd_in_flight: Option<tokio::task::JoinHandle<VddController>> = None;
+        let vdd_cancel = Arc::new(AtomicBool::new(false));
         let result = self
-            .stream_video(link, reader, finish, android, &mut vdd)
+            .stream_video(
+                link,
+                reader,
+                finish,
+                android,
+                &mut vdd,
+                &mut vdd_in_flight,
+                &vdd_cancel,
+            )
             .await;
+        if let Some(handle) = vdd_in_flight.take() {
+            vdd_cancel.store(true, Ordering::Release);
+            if let Ok(v) = handle.await {
+                let _ = tokio::task::spawn_blocking(move || drop(v)).await;
+            }
+        }
         if let Some(v) = vdd {
             let _ = tokio::task::spawn_blocking(move || drop(v)).await;
         }
@@ -588,6 +605,8 @@ impl Session {
     async fn bring_up_vdd(
         &self,
         vdd: &mut Option<VddController>,
+        vdd_in_flight: &mut Option<tokio::task::JoinHandle<VddController>>,
+        vdd_cancel: &Arc<AtomicBool>,
         android: &HelloAndroid,
     ) -> Result<MonitorInfo, SessionError> {
         let target_res = self.cfg.vdd_target_resolution.map(|(req_w, req_h)| {
@@ -616,11 +635,22 @@ impl Session {
         );
         let instance_id = v.instance_id().to_string();
         let prepare = self.cfg.vdd_prepare_settings.clone();
-        let (v, enabled) = tokio::task::spawn_blocking(move || {
+        let cancel = vdd_cancel.clone();
+        let (res_tx, res_rx) = tokio::sync::oneshot::channel();
+        let handle = tokio::task::spawn_blocking(move || {
+            if cancel.load(Ordering::Acquire) {
+                return v;
+            }
             if let (Some(prepare), Some((w, h))) = (prepare, target_res) {
                 if let Err(e) = (prepare.0)(w, h) {
-                    eprintln!("[session] VDD settings update failed for {w}x{h}: {e}");
+                    let _ = res_tx.send(Err(SessionError::Io(std::io::Error::other(format!(
+                        "VDD settings update failed for {w}x{h}: {e}"
+                    )))));
+                    return v;
                 }
+            }
+            if cancel.load(Ordering::Acquire) {
+                return v;
             }
             if matches!(v.is_disabled(), Ok(false)) {
                 eprintln!(
@@ -633,10 +663,21 @@ impl Session {
                 v.enable()?;
                 Ok(baseline)
             });
-            (v, enabled)
-        })
-        .await
-        .map_err(|e| std::io::Error::other(format!("VDD enable: {e}")))?;
+            let _ = res_tx.send(enabled.map_err(SessionError::from));
+            v
+        });
+        *vdd_in_flight = Some(handle);
+        let enabled = res_rx.await.map_err(|_| {
+            SessionError::Io(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "VDD enable task terminated before reporting a result",
+            ))
+        })?;
+        let v = vdd_in_flight
+            .take()
+            .expect("VDD enable handle missing")
+            .await
+            .map_err(|e| std::io::Error::other(format!("VDD enable: {e}")))?;
         *vdd = Some(v);
         let baseline_attached = enabled?;
 
@@ -722,9 +763,14 @@ impl Session {
         finish: &mut Finish,
         android: HelloAndroid,
         vdd: &mut Option<VddController>,
+        vdd_in_flight: &mut Option<tokio::task::JoinHandle<VddController>>,
+        vdd_cancel: &Arc<AtomicBool>,
     ) -> Result<(), SessionError> {
         let capture_monitor = if vdd.is_some() {
-            match finish.unless(self.bring_up_vdd(vdd, &android)).await {
+            match finish
+                .unless(self.bring_up_vdd(vdd, vdd_in_flight, vdd_cancel, &android))
+                .await
+            {
                 None => return Ok(()),
                 Some(m) => m?,
             }
@@ -812,31 +858,33 @@ impl Session {
         engine: &mut Option<Engine>,
     ) -> Result<(), SessionError> {
         let out = &link.out;
+        // Build the injector before starting the engine: it sets
+        // PER_MONITOR_AWARE_V2 process-wide (keeping captured and injected
+        // coordinates in physical pixels) and keeps synthetic-pointer / VMulti
+        // HID setup out of the unconsumed-queue window where a busy desktop
+        // can evict the encoder's first keyframe before `wait_for_keyframe`.
+        let mut injector = self.make_injector()?;
+        let mut pressure_curve_watch = self.cfg.pressure_curve_watch.clone();
+        let mut pen_profile_watch = self.cfg.pen_profile_watch.clone();
+        injector.set_release_bindings_on_leave(
+            android.protocol_version >= CLIENT_PROTOCOL_REAL_LEAVE,
+        );
+        let initial_profile = pen_profile_watch
+            .as_mut()
+            .map(|rx| rx.borrow_and_update().clone())
+            .unwrap_or_else(|| self.cfg.pen_profile.clone());
+        injector.set_pen_profile(initial_profile);
+        let initial_curve = pressure_curve_watch
+            .as_mut()
+            .map(|rx| *rx.borrow_and_update())
+            .unwrap_or(self.cfg.pressure_curve);
+        injector.set_pressure_curve(initial_curve);
         match self.start_engine(link, finish, monitor, android).await {
             None => return Ok(()),
             Some(e) => *engine = Some(e?),
         }
-        // The injector sets PER_MONITOR_AWARE_V2 process-wide, so captured
-        // and injected coordinates are both physical pixels.
-        let injector = Arc::new(Mutex::new(self.make_injector()?));
-        let mut pressure_curve_watch = self.cfg.pressure_curve_watch.clone();
-        let mut pen_profile_watch = self.cfg.pen_profile_watch.clone();
-        {
-            let mut inj = injector.lock().await;
-            inj.set_release_bindings_on_leave(
-                android.protocol_version >= CLIENT_PROTOCOL_REAL_LEAVE,
-            );
-            let initial_profile = pen_profile_watch
-                .as_mut()
-                .map(|rx| rx.borrow_and_update().clone())
-                .unwrap_or_else(|| self.cfg.pen_profile.clone());
-            inj.set_pen_profile(initial_profile);
-            let initial_curve = pressure_curve_watch
-                .as_mut()
-                .map(|rx| *rx.borrow_and_update())
-                .unwrap_or(self.cfg.pressure_curve);
-            inj.set_pressure_curve(initial_curve);
-        }
+        let input_worker = InputWorker::spawn(injector)?;
+        let input_tx = input_worker.handle();
         let can_restart = android.protocol_version >= CLIENT_PROTOCOL_STREAM_RESTART;
         let mut restarts = Restarts::default();
         let stats = Arc::new(Stats::default());
@@ -867,12 +915,20 @@ impl Session {
             let running = engine.as_ref().expect("an engine is running");
             let queue = running.packet_queue();
             // The first packet is the keyframe that carries the parameter
-            // sets.
+            // sets. If it was evicted before we started reading, ask the
+            // engine for a fresh IDR instead of timing out after 5 s.
             let first_pkt = match finish
-                .unless(wait_for_keyframe(&queue, Duration::from_secs(5)))
+                .unless(wait_for_keyframe(&queue, Duration::from_secs(5), || {
+                    running.request_idr();
+                }))
                 .await
             {
                 None => break Ok(()),
+                Some(Err(SessionError::EngineStopped(msg))) => {
+                    break Err(SessionError::EngineStopped(
+                        running.failure().unwrap_or(msg),
+                    ));
+                }
                 Some(Err(e)) => break Err(e),
                 Some(Ok(p)) => p,
             };
@@ -887,12 +943,18 @@ impl Session {
             if csd0.is_empty() {
                 // A keyframe without parameter sets breaks the encoder
                 // contract; fail loudly.
-                break Err(SessionError::NoKeyframe(Duration::from_secs(5)));
+                break Err(SessionError::EngineStopped(
+                    "first keyframe contained no codec parameter sets (SPS/PPS/VPS)".into(),
+                ));
             }
 
             // HELLO_PC (CLIENT_CONFIG on the first stream only),
             // VIDEO_CONFIG and the first frame. The video's size is the
             // mode's unrotated size on a rotated display.
+            if dispatch.is_some() {
+                // Drop any trailing old-stream video frame before sending the new header.
+                out.clear_video();
+            }
             let (video_w, video_h) = running.frame_size();
             let hello_pc = HelloPc {
                 protocol_version: 0,
@@ -913,11 +975,15 @@ impl Session {
                 out.send(MSG_CLIENT_CONFIG, ClientConfig { flags }.encode());
             }
             out.send(MSG_VIDEO_CONFIG, csd0);
+            let mut first_flags = FRAME_FLAG_KEYFRAME;
+            if first_pkt.encode_us.is_some() {
+                first_flags |= FRAME_FLAG_EXTENDED;
+            }
             let first_vf = VideoFrame {
                 pts_ns: first_pkt.pts_ns,
-                flags: FRAME_FLAG_KEYFRAME,
+                flags: first_flags,
                 capture_us: None,
-                encode_us: None,
+                encode_us: first_pkt.encode_us,
                 coded: first_pkt.bytes,
             };
             out.send(MSG_VIDEO_FRAME, first_vf.encode());
@@ -942,7 +1008,7 @@ impl Session {
                     let _ = tx.send(mapping);
                 }
                 (None, Some(reader)) => {
-                    let pen_backend = injector.lock().await.pen_backend();
+                    let pen_backend = input_worker.pen_backend();
                     notify(
                         &link.events,
                         SessionEvent::Connected {
@@ -957,13 +1023,15 @@ impl Session {
                     let tx = Arc::new(tx);
                     arrangement = Some(tokio::spawn(follow_arrangement(
                         m.device_name.clone(),
+                        m.adapter_luid,
+                        false,
                         tx.clone(),
                     )));
                     mapping_tx = Some(tx);
                     dispatch = Some(tokio::spawn(read_loop(
                         reader,
                         out.clone(),
-                        injector.clone(),
+                        input_tx.clone(),
                         rx,
                         self.open_trace(android, mapping.target, mapping.vscreen),
                         idr_tx.clone(),
@@ -978,6 +1046,7 @@ impl Session {
             }
 
             // This stream's pumps.
+            stats.frames_skipped.store(0, Ordering::Relaxed);
             let stop = Arc::new(tokio::sync::Notify::new());
             let stop_frames = Arc::new(AtomicBool::new(false));
             let mut frame_pump = tokio::task::spawn_blocking({
@@ -1001,15 +1070,24 @@ impl Session {
                 stop.clone(),
             ));
             let read = dispatch.as_mut().expect("the read loop runs");
-            let mut pump_done = false;
             // `Err(why)`: the engine failed.
             let end: Result<Result<(), SessionError>, String> = loop {
                 tokio::select! {
-                    // The video pump only ends early when the engine died.
-                    _ = &mut frame_pump, if !pump_done => {
-                        pump_done = true;
-                        if let Some(why) = running.failure() {
-                            break Err(why);
+                    r = &mut frame_pump => {
+                        match r {
+                            Ok(true) => {
+                                break Err(running
+                                    .failure()
+                                    .unwrap_or_else(|| "video packet queue closed unexpectedly".into()));
+                            }
+                            Ok(false) => {
+                                break Ok(Err(out.take_error().unwrap_or_else(|| {
+                                    SessionError::Io(std::io::ErrorKind::BrokenPipe.into())
+                                })));
+                            }
+                            Err(join_err) => {
+                                break Err(format!("frame_pump join: {join_err}"));
+                            }
                         }
                     }
                     r = &mut *read => break Ok(r.unwrap_or_else(|join_err| {
@@ -1031,18 +1109,21 @@ impl Session {
             };
             stop.notify_waiters();
             stop_frames.store(true, Ordering::Release);
-            for pump in [&mut frame_pump, &mut telemetry_pump] {
-                if pump.is_finished() {
-                    continue;
-                }
-                // (A blocking frame pump can't be aborted; it sees the flag
-                // within one pop timeout and is left to end on its own.)
-                if tokio::time::timeout(Duration::from_millis(500), &mut *pump)
+            // (A blocking frame pump can't be aborted; it sees the flag
+            // within one pop timeout and is left to end on its own.)
+            if !frame_pump.is_finished()
+                && tokio::time::timeout(Duration::from_millis(500), &mut frame_pump)
                     .await
                     .is_err()
-                {
-                    pump.abort();
-                }
+            {
+                frame_pump.abort();
+            }
+            if !telemetry_pump.is_finished()
+                && tokio::time::timeout(Duration::from_millis(500), &mut telemetry_pump)
+                    .await
+                    .is_err()
+            {
+                telemetry_pump.abort();
             }
             match end {
                 Ok(r) => break r,
@@ -1082,7 +1163,7 @@ impl Session {
         for task in [periodic_idr, arrangement].into_iter().flatten() {
             task.abort();
         }
-        drop(injector);
+        input_worker.shutdown().await;
         result
     }
 
@@ -1103,25 +1184,24 @@ impl Session {
 
         // The injector sets PER_MONITOR_AWARE_V2 process-wide; build it
         // before re-enumerating, or DXGI reports DIPs on scaled displays.
-        let injector = Arc::new(Mutex::new(self.make_injector()?));
+        let mut injector = self.make_injector()?;
         let mut pressure_curve_watch = self.cfg.pressure_curve_watch.clone();
         let mut pen_profile_watch = self.cfg.pen_profile_watch.clone();
-        {
-            let mut inj = injector.lock().await;
-            let initial_profile = pen_profile_watch
-                .as_mut()
-                .map(|rx| rx.borrow_and_update().clone())
-                .unwrap_or_else(|| self.cfg.pen_profile.clone());
-            inj.set_pen_profile(initial_profile);
-            inj.set_release_bindings_on_leave(
-                android.protocol_version >= CLIENT_PROTOCOL_REAL_LEAVE,
-            );
-            let initial_curve = pressure_curve_watch
-                .as_mut()
-                .map(|rx| *rx.borrow_and_update())
-                .unwrap_or(self.cfg.pressure_curve);
-            inj.set_pressure_curve(initial_curve);
-        }
+        let initial_profile = pen_profile_watch
+            .as_mut()
+            .map(|rx| rx.borrow_and_update().clone())
+            .unwrap_or_else(|| self.cfg.pen_profile.clone());
+        injector.set_pen_profile(initial_profile);
+        injector.set_release_bindings_on_leave(
+            android.protocol_version >= CLIENT_PROTOCOL_REAL_LEAVE,
+        );
+        let initial_curve = pressure_curve_watch
+            .as_mut()
+            .map(|rx| *rx.borrow_and_update())
+            .unwrap_or(self.cfg.pressure_curve);
+        injector.set_pressure_curve(initial_curve);
+        let input_worker = InputWorker::spawn(injector)?;
+        let input_tx = input_worker.handle();
         let monitor = match Engine::list_monitors() {
             Ok(mons) => mons
                 .into_iter()
@@ -1178,7 +1258,7 @@ impl Session {
             ClientConfig { flags: cfg_flags }.encode(),
         );
 
-        let pen_backend = injector.lock().await.pen_backend();
+        let pen_backend = input_worker.pen_backend();
         notify(
             &link.events,
             SessionEvent::Connected {
@@ -1196,12 +1276,14 @@ impl Session {
         let (tx, rx) = tokio::sync::watch::channel(mapping);
         let arrangement = AbortOnDrop(tokio::spawn(follow_arrangement(
             monitor.device_name.clone(),
+            monitor.adapter_luid,
+            true,
             Arc::new(tx),
         )));
         let read = read_loop(
             reader,
             out.clone(),
-            injector,
+            input_tx,
             rx,
             trace,
             idr_tx,
@@ -1212,7 +1294,7 @@ impl Session {
             pen_profile_watch,
         );
         let _arrangement = arrangement;
-        tokio::select! {
+        let result = tokio::select! {
             r = read => r,
             _ = out.closed() => Err(out.take_error().unwrap_or_else(|| {
                 SessionError::Io(std::io::ErrorKind::BrokenPipe.into())
@@ -1221,7 +1303,9 @@ impl Session {
                 eprintln!("[session] finish signal (screen_off) — ending the session");
                 Ok(())
             }
-        }
+        };
+        input_worker.shutdown().await;
+        result
     }
 }
 
@@ -1247,28 +1331,73 @@ const ARRANGEMENT_POLL: Duration = Duration::from_millis(500);
 /// Follow the display arrangement. Moving a display or changing the
 /// primary moves the target's desktop corner and the virtual screen
 /// without a mode change, so the capture carries on and only the pen
-/// mapping has to follow. (A mode or rotation change restarts the stream,
-/// which sends a new mapping.)
-async fn follow_arrangement(device: String, mapping: Arc<tokio::sync::watch::Sender<Mapping>>) {
+/// mapping has to follow. When `full_mode` is true (`screen_off`), size
+/// and rotation are tracked too because there is no video stream restart.
+async fn follow_arrangement(
+    device: String,
+    adapter_luid: i64,
+    full_mode: bool,
+    mapping: Arc<tokio::sync::watch::Sender<Mapping>>,
+) {
     let mut tick = tokio::time::interval(ARRANGEMENT_POLL);
     loop {
         tick.tick().await;
         if mapping.is_closed() {
             return;
         }
-        let Some((x, y)) = penflow_core::monitors::desktop_origin(&device) else {
-            continue;
-        };
-        let vscreen = virtual_screen();
-        mapping.send_if_modified(|m| {
-            let moved = m.rearrange((x, y), vscreen);
-            if moved {
+        if full_mode {
+            let dev = device.clone();
+            let Ok(Ok(mons)) = tokio::task::spawn_blocking(Engine::list_monitors).await else {
+                continue;
+            };
+            let Some(mon) = mons
+                .into_iter()
+                .find(|m| m.adapter_luid == adapter_luid && m.device_name == dev)
+            else {
+                continue;
+            };
+            let rot_deg: u32 = match mon.rotation {
+                2 => 90,
+                3 => 180,
+                4 => 270,
+                _ => 0,
+            };
+            let next = Mapping {
+                target: (
+                    mon.desktop_coords.0,
+                    mon.desktop_coords.1,
+                    mon.width,
+                    mon.height,
+                    rot_deg,
+                ),
+                vscreen: virtual_screen(),
+            };
+            mapping.send_if_modified(|m| {
+                if *m == next {
+                    return false;
+                }
                 eprintln!(
-                    "[session] display arrangement changed: {device} now at ({x}, {y}), virtual screen {vscreen:?}"
+                    "[session] screen_off display changed: {device} now {:?}, virtual screen {:?}",
+                    next.target, next.vscreen
                 );
-            }
-            moved
-        });
+                *m = next;
+                true
+            });
+        } else {
+            let Some((x, y)) = penflow_core::monitors::desktop_origin(&device) else {
+                continue;
+            };
+            let vscreen = virtual_screen();
+            mapping.send_if_modified(|m| {
+                let moved = m.rearrange((x, y), vscreen);
+                if moved {
+                    eprintln!(
+                        "[session] display arrangement changed: {device} now at ({x}, {y}), virtual screen {vscreen:?}"
+                    );
+                }
+                moved
+            });
+        }
     }
 }
 
@@ -1416,34 +1545,78 @@ fn codec_order(preferred: Codec, caps: u8) -> Vec<Codec> {
 async fn wait_for_keyframe(
     queue: &Arc<penflow_core::packet_queue::PacketQueue<EncodedPacket>>,
     timeout: Duration,
+    mut request_idr: impl FnMut(),
 ) -> Result<EncodedPacket, SessionError> {
     let trace = std::env::var_os("PENFLOW_PIPELINE_TRACE").is_some();
     let start = Instant::now();
     let deadline = start + timeout;
     let mut popped_total: u32 = 0;
-    while Instant::now() < deadline {
+    let mut idr_requests: u32 = 0;
+    let mut last_idr_req: Option<Instant> = None;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let slice = remaining.min(Duration::from_millis(100));
         let q = queue.clone();
-        let pkt = tokio::task::spawn_blocking(move || q.pop_timeout(Duration::from_millis(100)))
+        let pkt = tokio::task::spawn_blocking(move || q.pop_timeout(slice))
             .await
             .map_err(|e| std::io::Error::other(format!("blocking pop join: {e}")))?;
-        if let Some(p) = pkt {
-            popped_total += 1;
-            if p.is_keyframe {
-                if trace {
-                    eprintln!(
-                        "[wait_for_keyframe] got keyframe after {:.2}s, total={}",
-                        start.elapsed().as_secs_f64(),
-                        popped_total
-                    );
+        match pkt {
+            Some(p) => {
+                popped_total += 1;
+                if p.is_keyframe {
+                    if trace || idr_requests > 0 {
+                        eprintln!(
+                            "[wait_for_keyframe] got keyframe after {:.2}s, total={}, idr_requests={}",
+                            start.elapsed().as_secs_f64(),
+                            popped_total,
+                            idr_requests
+                        );
+                    }
+                    return Ok(p);
                 }
-                return Ok(p);
+                // Drop non-keyframes that arrived before an IDR and ask the
+                // engine for a fresh keyframe (retrying periodically in case
+                // an earlier request was coalesced).
+                let need_idr = match last_idr_req {
+                    None => {
+                        eprintln!(
+                            "[wait_for_keyframe] first packet was not a keyframe (likely evicted before wait); requesting IDR"
+                        );
+                        true
+                    }
+                    Some(t) => t.elapsed() >= RESYNC_IDR_RETRY,
+                };
+                if need_idr {
+                    request_idr();
+                    last_idr_req = Some(Instant::now());
+                    idr_requests += 1;
+                }
             }
-            // Drop non-keyframes that arrived before the IDR.
+            None if queue.stats().closed => {
+                return Err(SessionError::EngineStopped(
+                    "video packet queue closed before first keyframe".into(),
+                ));
+            }
+            None => {
+                if let Some(t) = last_idr_req {
+                    if t.elapsed() >= RESYNC_IDR_RETRY {
+                        request_idr();
+                        last_idr_req = Some(Instant::now());
+                        idr_requests += 1;
+                    }
+                }
+            }
         }
     }
     eprintln!(
-        "[wait_for_keyframe] TIMEOUT after {:?}: popped {} non-keyframe packets, queue depth on exit: {}",
-        timeout, popped_total, queue.stats().depth
+        "[wait_for_keyframe] TIMEOUT after {:?}: popped {} non-keyframe packets, idr_requests={}, queue depth on exit: {}",
+        timeout,
+        popped_total,
+        idr_requests,
+        queue.stats().depth
     );
     Err(SessionError::NoKeyframe(timeout))
 }
@@ -1451,6 +1624,7 @@ async fn wait_for_keyframe(
 /// Moves packets from the engine's queue to the writer. Runs on its own
 /// blocking thread for the whole stream (the queue blocks), and ends when
 /// the queue closes (the engine stopped), the writer ends, or `stop` is set.
+/// Returns `true` when the packet queue closed, `false` otherwise.
 #[allow(clippy::too_many_arguments)]
 fn frame_pump(
     queue: Arc<penflow_core::packet_queue::PacketQueue<EncodedPacket>>,
@@ -1460,20 +1634,20 @@ fn frame_pump(
     idr_tx: tokio::sync::mpsc::UnboundedSender<()>,
     motion_idr_threshold_bytes: Option<usize>,
     motion_idr_min_interval: Duration,
-) {
-    let mut last_motion_idr = Instant::now() - motion_idr_min_interval;
+) -> bool {
+    let mut last_motion_idr: Option<Instant> = None;
     // Set when overflow dropped frames: everything up to the next keyframe
     // references a frame the tablet never got, so it would smear the
     // picture until the encoder's next natural IDR. Skip it instead (the
     // tablet holds the last good frame) and ask for an IDR right away.
     let mut resync_since: Option<Instant> = None;
-    let mut last_resync_idr = Instant::now();
+    let mut last_resync_idr: Option<Instant> = None;
     while !stop.load(Ordering::Acquire) {
         let (pkt, gap) = match queue.pop_timeout_marked(Duration::from_millis(200)) {
             Some(p) => p,
             // Closed = the producer is gone for good (engine stopped or
             // failed); an open, empty queue just means no new frame yet.
-            None if queue.stats().closed => return,
+            None if queue.stats().closed => return true,
             None => continue,
         };
         if pkt.is_keyframe {
@@ -1489,14 +1663,14 @@ fn frame_pump(
                     "[frame_pump] frames dropped (consumer too slow); skipping to the next keyframe"
                 );
                 resync_since = Some(Instant::now());
-                last_resync_idr = Instant::now() - RESYNC_IDR_RETRY;
+                last_resync_idr = None;
             }
             if resync_since.is_some() {
                 // The engine coalesces requests; re-ask now and then in
                 // case one was swallowed by a pending IDR.
-                if last_resync_idr.elapsed() >= RESYNC_IDR_RETRY {
+                if last_resync_idr.map_or(true, |t| t.elapsed() >= RESYNC_IDR_RETRY) {
                     let _ = idr_tx.send(());
-                    last_resync_idr = Instant::now();
+                    last_resync_idr = Some(Instant::now());
                 }
                 stats.frames_skipped.fetch_add(1, Ordering::Relaxed);
                 continue;
@@ -1518,29 +1692,31 @@ fn frame_pump(
         };
         // Waits while the previous frame is still waiting to be written;
         // meanwhile the packet queue drops and we resync above.
+        if stop.load(Ordering::Acquire) {
+            return false;
+        }
         if !out.video_blocking(vf.encode_message()) {
-            return;
+            return false;
         }
         if let Some(threshold) = motion_idr_threshold_bytes {
             if !is_keyframe
                 && coded_len >= threshold
-                && last_motion_idr.elapsed() >= motion_idr_min_interval
+                && last_motion_idr.map_or(true, |t| t.elapsed() >= motion_idr_min_interval)
             {
                 eprintln!(
                     "[frame_pump] large P-frame ({} B >= {} B); requesting recovery IDR",
                     coded_len, threshold
                 );
                 let _ = idr_tx.send(());
-                last_motion_idr = Instant::now();
+                last_motion_idr = Some(Instant::now());
             }
         }
         stats.frames.fetch_add(1, Ordering::Relaxed);
         if let Some(us) = encode_us {
             stats.record_encode_us(us);
         }
-        let depth = queue.stats().depth as u32;
-        stats.queue_depth.store(depth, Ordering::Relaxed);
     }
+    false
 }
 
 async fn telemetry_pump(
@@ -1549,6 +1725,7 @@ async fn telemetry_pump(
     queue: Arc<penflow_core::packet_queue::PacketQueue<EncodedPacket>>,
     stop: Arc<tokio::sync::Notify>,
 ) {
+    let mut prev_dropped_overflow = queue.stats().dropped_overflow as u64;
     let mut interval = tokio::time::interval(Duration::from_secs(1));
     interval.tick().await; // skip the immediate first tick
     loop {
@@ -1557,10 +1734,13 @@ async fn telemetry_pump(
             _ = interval.tick() => {
                 let frames = stats.frames.swap(0, Ordering::Relaxed);
                 let queue_stats = queue.stats();
-                // Cumulative: dropped by the queue plus skipped while
-                // waiting for a keyframe; both never reach the tablet.
-                let dropped = (queue_stats.dropped_overflow as u32)
-                    .saturating_add(stats.frames_skipped.load(Ordering::Relaxed));
+                let cur_overflow = queue_stats.dropped_overflow as u64;
+                let overflow_delta = cur_overflow.saturating_sub(prev_dropped_overflow);
+                prev_dropped_overflow = cur_overflow;
+                let skipped_delta = stats.frames_skipped.swap(0, Ordering::Relaxed) as u64;
+                let dropped = overflow_delta
+                    .saturating_add(skipped_delta)
+                    .min(u32::MAX as u64) as u32;
                 let depth = queue_stats.depth.min(u8::MAX as usize) as u8;
                 let (encode_us_avg, encode_us_p99) = stats.encode_us_summary();
                 let t = Telemetry {
@@ -1578,9 +1758,8 @@ async fn telemetry_pump(
 }
 
 #[allow(clippy::too_many_arguments)]
-/// Virtual-screen rect `(x, y, w, h)`. Captured once per session —
-/// topology changes need a session restart for the rest of the engine
-/// anyway.
+/// Virtual-screen rect `(x, y, w, h)`. Re-polled every `ARRANGEMENT_POLL`
+/// by `follow_arrangement` so topology moves update input mapping live.
 fn virtual_screen() -> (i32, i32, u32, u32) {
     #[cfg(windows)]
     unsafe {
@@ -1595,30 +1774,188 @@ fn virtual_screen() -> (i32, i32, u32, u32) {
     (0, 0, 1, 1)
 }
 
+const INPUT_QUEUE_CAPACITY: usize = 512;
+
+enum InputItem {
+    Pen(PenSample),
+    Touch(Vec<TouchPoint>),
+}
+
+#[derive(Default)]
+struct InputMailbox {
+    queue: VecDeque<InputItem>,
+    pending_profile: Option<penflow_core::inject::binding::PenButtonProfile>,
+    pending_curve: Option<penflow_core::inject::pressure::PressureCurve>,
+    stop: bool,
+}
+
+#[derive(Clone)]
+struct InputHandle {
+    shared: Arc<(StdMutex<InputMailbox>, Condvar)>,
+}
+
+impl InputHandle {
+    fn push_pen(&self, sample: PenSample, errors: &mut ErrorLog) {
+        let (lock, cv) = &*self.shared;
+        let mut m = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if m.queue.len() >= INPUT_QUEUE_CAPACITY {
+            // Never block read_loop/READ_IDLE_TIMEOUT on a stalled HID driver.
+            if let Some(pos) = m
+                .queue
+                .iter()
+                .position(|item| matches!(item, InputItem::Pen(s) if s.in_range))
+            {
+                m.queue.remove(pos);
+                errors.report("input queue", &"dropped buffered pen sample (worker stalled)");
+            } else {
+                m.queue.pop_front();
+                errors.report("input queue", &"dropped oldest input item (worker stalled)");
+            }
+        }
+        m.queue.push_back(InputItem::Pen(sample));
+        cv.notify_one();
+    }
+
+    fn push_touch(&self, snapshot: Vec<TouchPoint>, errors: &mut ErrorLog) {
+        let (lock, cv) = &*self.shared;
+        let mut m = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if m.queue.len() >= INPUT_QUEUE_CAPACITY {
+            m.queue.pop_front();
+            errors.report("input queue", &"dropped oldest input item (worker stalled)");
+        }
+        m.queue.push_back(InputItem::Touch(snapshot));
+        cv.notify_one();
+    }
+
+    fn set_profile(&self, profile: penflow_core::inject::binding::PenButtonProfile) {
+        let (lock, cv) = &*self.shared;
+        let mut m = lock.lock().unwrap_or_else(|e| e.into_inner());
+        m.pending_profile = Some(profile);
+        cv.notify_one();
+    }
+
+    fn set_curve(&self, curve: penflow_core::inject::pressure::PressureCurve) {
+        let (lock, cv) = &*self.shared;
+        let mut m = lock.lock().unwrap_or_else(|e| e.into_inner());
+        m.pending_curve = Some(curve);
+        cv.notify_one();
+    }
+}
+
+/// Dedicated OS thread owning `InputInjector` so blocking Win32/HID calls
+/// never stall Tokio worker threads or `read_loop`'s idle timeout.
+struct InputWorker {
+    shared: Arc<(StdMutex<InputMailbox>, Condvar)>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    backend: PenBackendKind,
+}
+
+impl InputWorker {
+    fn spawn(mut injector: InputInjector) -> Result<Self, SessionError> {
+        let backend = injector.pen_backend();
+        let shared = Arc::new((StdMutex::new(InputMailbox::default()), Condvar::new()));
+        let worker_shared = shared.clone();
+        let thread = std::thread::Builder::new()
+            .name("penflow-input".into())
+            .spawn(move || {
+                let (mut pen_errors, mut touch_errors) = (ErrorLog::default(), ErrorLog::default());
+                let (lock, cv) = &*worker_shared;
+                loop {
+                    let (profile, curve, item, stop) = {
+                        let mut m = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        while m.pending_profile.is_none()
+                            && m.pending_curve.is_none()
+                            && m.queue.is_empty()
+                            && !m.stop
+                        {
+                            m = cv.wait(m).unwrap_or_else(|e| e.into_inner());
+                        }
+                        (
+                            m.pending_profile.take(),
+                            m.pending_curve.take(),
+                            m.queue.pop_front(),
+                            m.stop,
+                        )
+                    };
+                    if let Some(p) = profile {
+                        injector.set_pen_profile(p);
+                    }
+                    if let Some(c) = curve {
+                        injector.set_pressure_curve(c);
+                    }
+                    match item {
+                        Some(InputItem::Pen(sample)) => {
+                            if let Err(e) = injector.inject_pen(&sample) {
+                                pen_errors.report("pen inject", &e);
+                            }
+                        }
+                        Some(InputItem::Touch(snapshot)) => {
+                            if let Err(e) = injector.inject_touch(&snapshot) {
+                                touch_errors.report("touch inject", &e);
+                            }
+                        }
+                        None if stop => break,
+                        None => {}
+                    }
+                }
+                drop(injector);
+            })
+            .map_err(|e| SessionError::Io(std::io::Error::other(format!("spawn input worker: {e}"))))?;
+        Ok(Self {
+            shared,
+            thread: Some(thread),
+            backend,
+        })
+    }
+
+    fn handle(&self) -> InputHandle {
+        InputHandle {
+            shared: self.shared.clone(),
+        }
+    }
+
+    fn pen_backend(&self) -> PenBackendKind {
+        self.backend
+    }
+
+    async fn shutdown(mut self) {
+        {
+            let (lock, cv) = &*self.shared;
+            let mut m = lock.lock().unwrap_or_else(|e| e.into_inner());
+            m.stop = true;
+            cv.notify_all();
+        }
+        if let Some(thread) = self.thread.take() {
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = thread.join();
+            })
+            .await;
+        }
+    }
+}
+
 /// Pass on a held `leave` before the read loop ends.
-async fn flush_leave(
+fn flush_leave(
     filter: &mut LeaveFilter,
-    injector: &Mutex<InputInjector>,
+    input: &InputHandle,
     coords: &AffineTransform,
     vscreen: (i32, i32, u32, u32),
     errors: &mut ErrorLog,
 ) {
     if let Some(leave) = filter.flush() {
-        inject_pen_event(injector, &leave, coords, vscreen, errors).await;
+        enqueue_pen_event(input, &leave, coords, vscreen, errors);
     }
 }
 
-async fn inject_pen_event(
-    injector: &Mutex<InputInjector>,
+fn enqueue_pen_event(
+    input: &InputHandle,
     ev: &PenEvent,
     coords: &AffineTransform,
     vscreen: (i32, i32, u32, u32),
     errors: &mut ErrorLog,
 ) {
     let sample = pen_sample_from_event(ev, coords, vscreen);
-    if let Err(e) = injector.lock().await.inject_pen(&sample) {
-        errors.report("pen inject", &e);
-    }
+    input.push_pen(sample, errors);
 }
 
 /// Wire pen event → injector sample. Pure, so trace replay maps events
@@ -1700,11 +2037,18 @@ async fn wait_profile_change(
     std::future::pending().await
 }
 
+async fn wait_deadline(deadline: Option<Instant>) {
+    match deadline {
+        Some(d) => tokio::time::sleep_until(d.into()).await,
+        None => std::future::pending().await,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
     mut reader: R,
     out: Outbound,
-    injector: Arc<Mutex<InputInjector>>,
+    input: InputHandle,
     mapping: tokio::sync::watch::Receiver<Mapping>,
     mut trace: Option<TraceWriter>,
     idr_tx: tokio::sync::mpsc::UnboundedSender<()>,
@@ -1739,6 +2083,7 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
 
     let (mut pen_errors, mut touch_errors) = (ErrorLog::default(), ErrorLog::default());
     let mut leave_filter = LeaveFilter::new();
+    let mut touch_may_be_down = false;
     // Clients from protocol 1 on send only real proximity exits; older
     // ones also send the HOVER_EXIT before every touch-down, which the
     // filter holds back. PENFLOW_DISABLE_LEAVE_FILTER=1 turns it off for
@@ -1755,18 +2100,17 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
         let next = tokio::select! {
             r = frame_rx.recv() => r,
             curve = wait_curve_change(&mut pressure_curve) => {
-                injector.lock().await.set_pressure_curve(curve);
+                input.set_curve(curve);
                 continue;
             }
             profile = wait_profile_change(&mut pen_profile) => {
-                injector.lock().await.set_pen_profile(profile);
+                input.set_profile(profile);
                 continue;
             }
-            _ = tokio::time::sleep_until(deadline.unwrap_or_else(Instant::now).into()),
-                if deadline.is_some() =>
+            _ = wait_deadline(deadline) =>
             {
                 if let Some(leave) = leave_filter.flush() {
-                    inject_pen_event(&injector, &leave, &coords, vscreen, &mut pen_errors).await;
+                    enqueue_pen_event(&input, &leave, &coords, vscreen, &mut pen_errors);
                 }
                 continue;
             }
@@ -1781,34 +2125,31 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
             {
                 flush_leave(
                     &mut leave_filter,
-                    &injector,
+                    &input,
                     &coords,
                     vscreen,
                     &mut pen_errors,
-                )
-                .await;
+                );
                 return Ok(());
             }
             Some(Err(e)) => {
                 flush_leave(
                     &mut leave_filter,
-                    &injector,
+                    &input,
                     &coords,
                     vscreen,
                     &mut pen_errors,
-                )
-                .await;
+                );
                 return Err(e);
             }
             None => {
                 flush_leave(
                     &mut leave_filter,
-                    &injector,
+                    &input,
                     &coords,
                     vscreen,
                     &mut pen_errors,
-                )
-                .await;
+                );
                 return Ok(());
             }
         };
@@ -1822,35 +2163,51 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
 
         match msg_id {
             MSG_PEN_EVENT => {
-                let pe = PenEvent::decode(&payload)?;
+                let pe = match PenEvent::decode(&payload) {
+                    Ok(pe) => pe,
+                    Err(e) => {
+                        flush_leave(&mut leave_filter, &input, &coords, vscreen, &mut pen_errors);
+                        return Err(e.into());
+                    }
+                };
                 if filter_leaves {
                     for ev in leave_filter.push(pe, Instant::now()) {
-                        inject_pen_event(&injector, &ev, &coords, vscreen, &mut pen_errors).await;
+                        enqueue_pen_event(&input, &ev, &coords, vscreen, &mut pen_errors);
                     }
                 } else {
-                    inject_pen_event(&injector, &pe, &coords, vscreen, &mut pen_errors).await;
+                    enqueue_pen_event(&input, &pe, &coords, vscreen, &mut pen_errors);
                 }
             }
             MSG_TOUCH_EVENT => {
-                let te = TouchEvent::decode(&payload)?;
+                let te = match TouchEvent::decode(&payload) {
+                    Ok(te) => te,
+                    Err(e) => {
+                        flush_leave(&mut leave_filter, &input, &coords, vscreen, &mut pen_errors);
+                        return Err(e.into());
+                    }
+                };
                 if disable_touch {
                     // Release any fingers that were touching the tablet
                     // when the toggle flipped on; otherwise the OS would
                     // see them as stuck-pressed until the next session.
-                    let mut inj = injector.lock().await;
-                    if let Err(e) = inj.inject_touch(&[]) {
-                        touch_errors.report("touch lift (disable_touch)", &e);
+                    if touch_may_be_down {
+                        input.push_touch(Vec::new(), &mut touch_errors);
+                        touch_may_be_down = false;
                     }
                     continue;
                 }
                 let snapshot = touch_points_from_event(&te, &coords);
-                let mut inj = injector.lock().await;
-                if let Err(e) = inj.inject_touch(&snapshot) {
-                    touch_errors.report("touch inject", &e);
-                }
+                touch_may_be_down = !snapshot.is_empty();
+                input.push_touch(snapshot, &mut touch_errors);
             }
             MSG_TIME_SYNC_REQ => {
-                let req = TimeSyncReq::decode(&payload)?;
+                let req = match TimeSyncReq::decode(&payload) {
+                    Ok(req) => req,
+                    Err(e) => {
+                        flush_leave(&mut leave_filter, &input, &coords, vscreen, &mut pen_errors);
+                        return Err(e.into());
+                    }
+                };
                 out.time_sync(req.android_t1_ns, session_start.elapsed().as_nanos() as i64);
             }
             MSG_REQUEST_IDR => {
@@ -1861,12 +2218,11 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                 eprintln!("[read_loop] android sent goodbye");
                 flush_leave(
                     &mut leave_filter,
-                    &injector,
+                    &input,
                     &coords,
                     vscreen,
                     &mut pen_errors,
-                )
-                .await;
+                );
                 return Ok(());
             }
             other => {
@@ -2044,5 +2400,45 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(written_pts(&buf), vec![5, 6]);
+    }
+
+    /// If the encoder's initial keyframe was evicted from the bounded queue
+    /// before `wait_for_keyframe` began popping, it must ask for a fresh IDR
+    /// and return it rather than discarding P-frames until the 5 s timeout.
+    #[tokio::test]
+    async fn wait_for_keyframe_requests_idr_when_initial_keyframe_was_evicted() {
+        let queue = penflow_core::packet_queue::PacketQueue::<EncodedPacket>::new(2);
+        // Capacity 2: pushing 1..=3 evicts 1 (the initial keyframe).
+        queue.push(packet(1, true));
+        queue.push(packet(2, false));
+        queue.push(packet(3, false));
+        let mut idr_requests = 0u32;
+        let pkt = wait_for_keyframe(&queue, Duration::from_secs(2), || {
+            idr_requests += 1;
+            queue.push(packet(4, true));
+        })
+        .await
+        .expect("should recover on forced IDR");
+        assert!(pkt.is_keyframe);
+        assert_eq!(pkt.pts_ns, 4);
+        assert_eq!(idr_requests, 1);
+    }
+
+    /// A closed queue during startup must fail immediately instead of waiting
+    /// out the full keyframe timeout.
+    #[tokio::test]
+    async fn wait_for_keyframe_exits_promptly_when_queue_closes() {
+        let queue = penflow_core::packet_queue::PacketQueue::<EncodedPacket>::new(2);
+        queue.close();
+        let res = tokio::time::timeout(
+            Duration::from_secs(1),
+            wait_for_keyframe(&queue, Duration::from_secs(5), || {}),
+        )
+        .await
+        .expect("wait_for_keyframe stalled after the queue closed");
+        assert!(
+            matches!(res, Err(SessionError::EngineStopped(_))),
+            "expected EngineStopped when queue closes"
+        );
     }
 }
