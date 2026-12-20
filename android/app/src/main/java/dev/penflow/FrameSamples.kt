@@ -12,21 +12,37 @@ import java.util.concurrent.ConcurrentHashMap
  * `presentationTimeUs * 1000` matched only one frame in ten and the HUD
  * lost most of its samples.
  */
-class FrameSamples<T>(private val maxAgeUs: Long = 1_000_000L) {
+class FrameSamples<T>(
+    private val maxAgeUs: Long = 1_000_000L,
+    private val maxEntries: Int = 256,
+) {
+    init {
+        require(maxAgeUs >= 0L) { "maxAgeUs must be non-negative: $maxAgeUs" }
+        require(maxEntries > 0) { "maxEntries must be positive: $maxEntries" }
+    }
+
     private val pending = ConcurrentHashMap<Long, T>()
 
     /** Record the sample for the frame with PC timestamp [ptsNs]; drops
-     *  samples older than [maxAgeUs] so the map stays bounded if the decoder
-     *  never returns some frames. */
+     *  samples older than [maxAgeUs] (and any stale future-timestamp entries
+     *  left over after a backward PTS reset) so the map stays bounded if the
+     *  decoder never returns some frames. */
     fun put(ptsNs: Long, sample: T) {
-        val us = ptsNs / 1000
+        val us = ptsNs / 1000L
+        val cutoff = if (us < Long.MIN_VALUE + maxAgeUs) Long.MIN_VALUE else us - maxAgeUs
+        pending.keys.removeAll { it < cutoff || it > us }
+        while (pending.size >= maxEntries) {
+            val oldest = pending.keys.minOrNull() ?: break
+            pending.remove(oldest)
+        }
         pending[us] = sample
-        val cutoff = us - maxAgeUs
-        pending.keys.removeAll { it < cutoff }
     }
 
     /** The sample for the decoded frame with [presentationTimeUs], if any. */
     fun take(presentationTimeUs: Long): T? = pending.remove(presentationTimeUs)
+
+    /** Drop all pending samples (call on disconnect or mid-session stream restart). */
+    fun clear() = pending.clear()
 
     val size: Int get() = pending.size
 }

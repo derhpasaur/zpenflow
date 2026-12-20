@@ -20,9 +20,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY;
 use windows::Win32::UI::Input::Pointer::{
-    POINTER_FLAGS, POINTER_FLAG_DOWN, POINTER_FLAG_FIRSTBUTTON, POINTER_FLAG_INCONTACT,
-    POINTER_FLAG_INRANGE, POINTER_FLAG_NEW, POINTER_FLAG_PRIMARY, POINTER_FLAG_SECONDBUTTON,
-    POINTER_FLAG_UP, POINTER_FLAG_UPDATE,
+    POINTER_FLAGS, POINTER_FLAG_CONFIDENCE, POINTER_FLAG_DOWN, POINTER_FLAG_FIRSTBUTTON,
+    POINTER_FLAG_INCONTACT, POINTER_FLAG_INRANGE, POINTER_FLAG_NEW, POINTER_FLAG_PRIMARY,
+    POINTER_FLAG_SECONDBUTTON, POINTER_FLAG_UP, POINTER_FLAG_UPDATE,
 };
 
 use crate::error::EngineResult;
@@ -137,9 +137,8 @@ impl InputSink for RecordingSink {
 /// Contacts injected per touch frame at most (the touch device's size).
 pub const MAX_TOUCH_CONTACTS: usize = 10;
 
-/// Touch state saved before a batch, to roll back if it is rejected:
-/// contacts down and the primary one.
-pub type SavedTouch = (BTreeMap<u32, (i32, i32)>, Option<u32>);
+/// Touch state saved before a batch, to roll back if it is rejected.
+pub type SavedTouch = BTreeMap<u32, (i32, i32)>;
 
 /// The state machine.
 #[derive(Clone, Debug)]
@@ -165,9 +164,6 @@ pub struct InputModel {
 
     // touch
     last_touch_pos: BTreeMap<u32, (i32, i32)>,
-    /// The gesture's first contact while it stays down; Windows treats a
-    /// primary flag that moves to another finger as a new gesture.
-    touch_primary: Option<u32>,
 }
 
 /// Pointer-lifecycle part of the pen state, restorable after a failed
@@ -193,7 +189,6 @@ impl InputModel {
             last_pen_buttons: 0,
             release_on_leave: false,
             last_touch_pos: BTreeMap::new(),
-            touch_primary: None,
         }
     }
 
@@ -259,28 +254,40 @@ impl InputModel {
 
     /// Snapshot of the touch contacts the OS has been told about.
     pub fn touch_state(&self) -> SavedTouch {
-        (self.last_touch_pos.clone(), self.touch_primary)
+        self.last_touch_pos.clone()
     }
 
     /// Roll touch state back after a rejected touch batch.
     pub fn restore_touch_state(&mut self, s: SavedTouch) {
-        (self.last_touch_pos, self.touch_primary) = s;
+        self.last_touch_pos = s;
     }
 
     pub fn pen_in_contact(&self) -> bool {
         self.last_pen_in_contact
     }
 
-    /// Replace the binding profile, releasing whatever the old profile holds.
+    /// Replace the binding profile, releasing held slots whose binding changed.
     pub fn set_pen_profile(&mut self, profile: PenButtonProfile) -> Vec<OsAction> {
         let mut out = Vec::new();
-        self.release_held_buttons(&mut out);
+        for slot in 0u8..3 {
+            let mask = 1u8 << slot;
+            if self.last_pen_buttons & mask == 0 {
+                continue;
+            }
+            let old = self.binding(slot);
+            let new = profile_binding(&profile, slot);
+            if !same_binding(old, new) {
+                release_binding(old, &mut out);
+                self.last_pen_buttons &= !mask;
+            }
+        }
         self.pen_profile = profile;
         out
     }
 
     /// One pen sample.
     pub fn pen(&mut self, sample: &PenSample) -> Vec<OsAction> {
+        let raw_sample = *sample;
         let mut sample = *sample;
         let tilt_scale = if self.pen_profile.tilt_sensitivity.is_finite() {
             self.pen_profile.tilt_sensitivity.clamp(0.0, 2.5)
@@ -298,7 +305,7 @@ impl InputModel {
         if sample.in_range && sample.in_contact {
             let mapped = self.pressure_curve.eval(sample.pressure);
             let (input_min, _) = self.pressure_curve.input_deadzone();
-            if input_min > 0.0 && mapped <= 0.0 {
+            if input_min > 0.0 && sample.pressure <= input_min {
                 // Sub-threshold touch (pressure <= input_min): suppress contact
                 // into hover so Windows Ink / drawing apps do not register a
                 // zero-pressure stroke down-event.
@@ -308,6 +315,7 @@ impl InputModel {
                 sample.pressure = mapped;
             }
         } else {
+            sample.in_contact = false;
             sample.pressure = 0.0;
         }
         let sample = &sample;
@@ -388,7 +396,7 @@ impl InputModel {
         self.last_pen_eraser = effective_eraser;
         self.last_pen_in_range = sample.in_range;
         self.last_pen_in_contact = sample.in_contact;
-        self.last_pen_sample = Some(*sample);
+        self.last_pen_sample = Some(raw_sample);
         out
     }
 
@@ -397,25 +405,98 @@ impl InputModel {
         if snapshot.is_empty() && self.last_touch_pos.is_empty() {
             return Vec::new();
         }
-        // A touch device takes at most MAX_TOUCH_CONTACTS per injection.
-        let snapshot = &snapshot[..snapshot.len().min(MAX_TOUCH_CONTACTS)];
-        if self.last_touch_pos.is_empty() {
-            self.touch_primary = snapshot.first().map(|tp| tp.id);
+        // Deduplicate by contact ID (last entry wins) while preserving order.
+        let mut dedup: Vec<TouchPoint> = Vec::with_capacity(snapshot.len());
+        let mut seen_idx: BTreeMap<u32, usize> = BTreeMap::new();
+        for &tp in snapshot {
+            if let Some(&idx) = seen_idx.get(&tp.id) {
+                dedup[idx] = tp;
+            } else {
+                seen_idx.insert(tp.id, dedup.len());
+                dedup.push(tp);
+            }
         }
-        let mut frames = Vec::new();
-        let mut current_ids = BTreeSet::new();
+        // A touch device takes at most MAX_TOUCH_CONTACTS per injection;
+        // retain already-tracked contacts before admitting new IDs.
+        let active = if dedup.len() <= MAX_TOUCH_CONTACTS {
+            dedup
+        } else {
+            let mut kept = Vec::with_capacity(MAX_TOUCH_CONTACTS);
+            for &tp in &dedup {
+                if kept.len() == MAX_TOUCH_CONTACTS {
+                    break;
+                }
+                if self.last_touch_pos.contains_key(&tp.id) {
+                    kept.push(tp);
+                }
+            }
+            for &tp in &dedup {
+                if kept.len() == MAX_TOUCH_CONTACTS {
+                    break;
+                }
+                if !self.last_touch_pos.contains_key(&tp.id) {
+                    kept.push(tp);
+                }
+            }
+            kept
+        };
+        let snapshot = active.as_slice();
+        let current_ids: BTreeSet<u32> = snapshot.iter().map(|tp| tp.id).collect();
+        let lifted: Vec<(u32, (i32, i32))> = self
+            .last_touch_pos
+            .iter()
+            .filter(|(id, _)| !current_ids.contains(id))
+            .map(|(&id, &pos)| (id, pos))
+            .collect();
+        let has_surviving = snapshot
+            .iter()
+            .any(|tp| self.last_touch_pos.contains_key(&tp.id));
+        let full_replacement =
+            !self.last_touch_pos.is_empty() && !has_surviving && !snapshot.is_empty();
+        let split = full_replacement || snapshot.len() + lifted.len() > MAX_TOUCH_CONTACTS;
+
+        let mut actions = Vec::new();
+        if split {
+            // Batch 1: hold surviving contacts steady (UPDATE) and lift outgoing
+            // contacts (UP). Always `<= MAX_TOUCH_CONTACTS` because surviving +
+            // lifted == last_touch_pos.len().
+            let mut lift_batch = Vec::with_capacity(self.last_touch_pos.len());
+            for tp in snapshot {
+                if let Some(&(px, py)) = self.last_touch_pos.get(&tp.id) {
+                    let flags = POINTER_FLAG_INRANGE
+                        | POINTER_FLAG_INCONTACT
+                        | POINTER_FLAG_CONFIDENCE
+                        | POINTER_FLAG_UPDATE;
+                    lift_batch.push(TouchFrame {
+                        id: tp.id,
+                        x: px,
+                        y: py,
+                        flags,
+                    });
+                }
+            }
+            for &(id, (x, y)) in &lifted {
+                lift_batch.push(TouchFrame {
+                    id,
+                    x,
+                    y,
+                    flags: POINTER_FLAG_UP,
+                });
+            }
+            if !lift_batch.is_empty() {
+                actions.push(OsAction::SyntheticTouch(lift_batch));
+            }
+        }
+
+        let mut frames = Vec::with_capacity(snapshot.len() + if split { 0 } else { lifted.len() });
         for tp in snapshot {
-            current_ids.insert(tp.id);
             let was_down = self.last_touch_pos.contains_key(&tp.id);
             let mut flags =
-                POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_FIRSTBUTTON;
+                POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_CONFIDENCE;
             if was_down {
                 flags |= POINTER_FLAG_UPDATE;
             } else {
-                flags |= POINTER_FLAG_NEW | POINTER_FLAG_DOWN;
-            }
-            if self.touch_primary == Some(tp.id) {
-                flags |= POINTER_FLAG_PRIMARY;
+                flags |= POINTER_FLAG_DOWN;
             }
             frames.push(TouchFrame {
                 id: tp.id,
@@ -424,34 +505,24 @@ impl InputModel {
                 flags,
             });
         }
-        for (id, (x, y)) in &self.last_touch_pos {
-            if !current_ids.contains(id) {
-                let primary = if self.touch_primary == Some(*id) {
-                    POINTER_FLAG_PRIMARY
-                } else {
-                    POINTER_FLAGS(0)
-                };
+        if !split {
+            for &(id, (x, y)) in &lifted {
                 frames.push(TouchFrame {
-                    id: *id,
-                    x: *x,
-                    y: *y,
-                    flags: POINTER_FLAG_UP | primary,
+                    id,
+                    x,
+                    y,
+                    flags: POINTER_FLAG_UP,
                 });
             }
+        }
+        if !frames.is_empty() {
+            actions.push(OsAction::SyntheticTouch(frames));
         }
         self.last_touch_pos.clear();
         for tp in snapshot {
             self.last_touch_pos.insert(tp.id, (tp.x, tp.y));
         }
-        // Once the first finger lifts, the rest of the gesture has no
-        // primary contact.
-        if !current_ids.contains(&self.touch_primary.unwrap_or(u32::MAX)) {
-            self.touch_primary = None;
-        }
-        if frames.is_empty() {
-            return Vec::new();
-        }
-        vec![OsAction::SyntheticTouch(frames)]
+        actions
     }
 
     /// Everything needed to leave the OS with nothing held: binding keys /
@@ -502,7 +573,7 @@ impl InputModel {
         // (issue #49). Treat leave as "all buttons up"; if the button is
         // still pressed when the pen returns, the rising edge presses again.
         let now_bits = if sample.in_range || !self.release_on_leave {
-            sample.buttons
+            sample.buttons & 0b111
         } else {
             0
         };
@@ -510,20 +581,21 @@ impl InputModel {
         let pressed_now = !prev & now_bits;
         let released_now = prev & !now_bits;
 
-        let sync_mouse_to_pen = (0u8..3).any(|slot| {
-            let mask = 1u8 << slot;
-            match self.binding(slot) {
-                Binding::Mouse {
-                    mode: TriggerMode::Tap,
-                    ..
-                } => pressed_now & mask != 0,
-                Binding::Mouse {
-                    mode: TriggerMode::Hold,
-                    ..
-                } => now_bits & mask != 0 || released_now & mask != 0,
-                _ => false,
-            }
-        });
+        let sync_mouse_to_pen = sample.in_range
+            && (0u8..3).any(|slot| {
+                let mask = 1u8 << slot;
+                match self.binding(slot) {
+                    Binding::Mouse {
+                        mode: TriggerMode::Tap,
+                        ..
+                    } => pressed_now & mask != 0,
+                    Binding::Mouse {
+                        mode: TriggerMode::Hold,
+                        ..
+                    } => now_bits & mask != 0 || released_now & mask != 0,
+                    _ => false,
+                }
+            });
         if sync_mouse_to_pen {
             out.push(OsAction::MouseMove {
                 x: sample.x,
@@ -631,6 +703,44 @@ impl InputModel {
     }
 }
 
+fn profile_binding(profile: &PenButtonProfile, slot: u8) -> &Binding {
+    match slot {
+        0 => &profile.barrel_1,
+        1 => &profile.barrel_2,
+        _ => &profile.tertiary,
+    }
+}
+
+fn same_binding(a: &Binding, b: &Binding) -> bool {
+    match (a, b) {
+        (Binding::None, Binding::None)
+        | (Binding::EraserToggle, Binding::EraserToggle)
+        | (Binding::Barrel, Binding::Barrel) => true,
+        (
+            Binding::Shortcut { keys: ak, mode: am },
+            Binding::Shortcut { keys: bk, mode: bm },
+        ) => {
+            ak == bk
+                && matches!(
+                    (am, bm),
+                    (TriggerMode::Tap, TriggerMode::Tap) | (TriggerMode::Hold, TriggerMode::Hold)
+                )
+        }
+        (
+            Binding::Mouse { button: ab, mode: am },
+            Binding::Mouse { button: bb, mode: bm },
+        ) => {
+            ab == bb
+                && matches!(
+                    (am, bm),
+                    (TriggerMode::Tap, TriggerMode::Tap) | (TriggerMode::Hold, TriggerMode::Hold)
+                )
+        }
+        (Binding::Macro(a_steps), Binding::Macro(b_steps)) => a_steps == b_steps,
+        _ => false,
+    }
+}
+
 fn release_binding(binding: &Binding, out: &mut Vec<OsAction>) {
     match binding {
         Binding::Shortcut {
@@ -671,9 +781,9 @@ fn vmulti_report(sample: &PenSample, eraser: bool, barrel: bool) -> VMultiPenSam
         tip_down: !eraser && in_contact,
         // Barrel switch (HID Usage 0x44) is asserted only when a slot is
         // explicitly bound to `Binding::Barrel`, never from raw wire bits.
-        barrel,
+        barrel: sample.in_range && barrel,
         eraser: eraser && in_contact,
-        inverted: eraser,
+        inverted: sample.in_range && eraser,
         in_range: sample.in_range,
     }
 }

@@ -32,6 +32,7 @@ enum Control {
         pc_t2_ns: i64,
     },
     Goodbye,
+    ClearVideo,
 }
 
 /// Handle to the writer task. Cheap to clone; the task ends after a
@@ -91,6 +92,11 @@ impl Outbound {
         let _ = self.control.send(Control::Goodbye);
     }
 
+    /// Drop any queued VIDEO_FRAME ahead of a new stream header.
+    pub fn clear_video(&self) {
+        let _ = self.control.send(Control::ClearVideo);
+    }
+
     /// Queue an encoded `VIDEO_FRAME` message (header included). Waits while
     /// the previous frame is still waiting. `false` once the writer ended.
     pub async fn video(&self, framed: Vec<u8>) -> bool {
@@ -135,6 +141,10 @@ async fn write_loop(
                 }
                 Some(Control::Goodbye) => {
                     return write(&mut w, &encode_frame(MSG_PC_GOODBYE, &[])).await;
+                }
+                Some(Control::ClearVideo) => {
+                    while video.try_recv().is_ok() {}
+                    continue;
                 }
                 None => return Ok(()),
             },

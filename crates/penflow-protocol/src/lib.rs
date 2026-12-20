@@ -123,10 +123,19 @@ pub enum ProtocolError {
 /// Encode a single framed message into a freshly-allocated `Vec<u8>`.
 /// Convenience for "encode then write" callers; for hot paths prefer
 /// [`write_frame`] which streams directly into the `AsyncWrite`.
+///
+/// # Panics
+/// Panics if `payload.len() > MAX_PAYLOAD_LEN`.
 pub fn encode_frame(msg_id: u8, payload: &[u8]) -> Vec<u8> {
+    assert!(
+        payload.len() <= MAX_PAYLOAD_LEN,
+        "framed message payload length {} exceeds MAX_PAYLOAD_LEN ({MAX_PAYLOAD_LEN})",
+        payload.len()
+    );
+    let len = u32::try_from(payload.len()).expect("payload length exceeds u32::MAX");
     let mut buf = Vec::with_capacity(5 + payload.len());
     buf.push(msg_id);
-    buf.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    buf.extend_from_slice(&len.to_be_bytes());
     buf.extend_from_slice(payload);
     buf
 }
@@ -149,6 +158,11 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(
     msg_id: u8,
     payload: &[u8],
 ) -> Result<(), ProtocolError> {
+    if payload.len() > MAX_PAYLOAD_LEN {
+        return Err(ProtocolError::PayloadTooLarge(
+            u32::try_from(payload.len()).unwrap_or(u32::MAX),
+        ));
+    }
     let bytes = encode_frame(msg_id, payload);
     w.write_all(&bytes).await?;
     Ok(())
@@ -225,7 +239,8 @@ impl HelloPc {
 /// Client → server handshake payload. Sent right after the socket connects.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HelloAndroid {
-    /// Wire-protocol version. Currently 0.
+    /// Wire-protocol version. Currently 2 ([`CLIENT_PROTOCOL_STREAM_RESTART`]);
+    /// older versions (`0`, `1` = [`CLIENT_PROTOCOL_REAL_LEAVE`]) remain accepted.
     pub protocol_version: u8,
     /// Display width in physical pixels.
     pub display_width: u16,
@@ -268,12 +283,19 @@ impl HelloAndroid {
     }
 
     /// Decode the payload of a `MSG_HELLO_ANDROID` frame. Accepts both legacy
-    /// 13-byte payloads (`top_inset_px = 0`) and 15+-byte payloads.
+    /// 13-byte payloads (`top_inset_px = 0`) and 15+-byte payloads; rejects
+    /// truncated 14-byte payloads.
     pub fn decode(payload: &[u8]) -> Result<Self, ProtocolError> {
         if payload.len() < Self::MIN_SIZE {
             return Err(ProtocolError::Malformed {
                 msg: MSG_HELLO_ANDROID,
                 detail: "HELLO_ANDROID must be at least 13 bytes",
+            });
+        }
+        if payload.len() == Self::MIN_SIZE + 1 {
+            return Err(ProtocolError::Malformed {
+                msg: MSG_HELLO_ANDROID,
+                detail: "HELLO_ANDROID top_inset_px field truncated (14 bytes)",
             });
         }
         let top_inset_px = if payload.len() >= Self::SIZE {
@@ -306,9 +328,8 @@ pub const CLIENT_CFG_FLAG_SCREEN_OFF: u32 = 1 << 1;
 
 /// `MSG_CLIENT_CONFIG` payload. Currently a single u32 of preference
 /// flags. Kept fixed-width so future fields can be appended after it
-/// while old clients (which check `payload.len() == SIZE` strictly) can
-/// be made permissive by checking `payload.len() >= SIZE` instead — see
-/// `decode_lenient`.
+/// while [`ClientConfig::decode`] remains lenient by accepting
+/// `payload.len() >= SIZE` and ignoring trailing bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ClientConfig {
     /// Bitmask of `CLIENT_CFG_FLAG_*`.
@@ -352,7 +373,7 @@ impl ClientConfig {
 
 /// Encoded video frame header + payload.
 ///
-/// Wire layout: `u64 pts_ns | u8 flags | (if FRAME_FLAG_EXTENDED: u32 capture_us, u32 encode_us) | bytes...`
+/// Wire layout: `i64 pts_ns | u8 flags | (if FRAME_FLAG_EXTENDED: u32 capture_us, u32 encode_us) | bytes...`
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VideoFrame {
     /// Server-side capture-instant PTS in nanoseconds.
@@ -369,6 +390,9 @@ pub struct VideoFrame {
 
 impl VideoFrame {
     /// Encode header + bytes into one heap allocation.
+    ///
+    /// `FRAME_FLAG_EXTENDED` controls whether `capture_us` and `encode_us`
+    /// are emitted (`None` encodes as `0`; values are omitted when unset).
     pub fn encode(&self) -> Vec<u8> {
         let extended = self.flags & FRAME_FLAG_EXTENDED != 0;
         let header = 8 + 1 + if extended { 8 } else { 0 };
@@ -386,13 +410,21 @@ impl VideoFrame {
     /// The whole `MSG_VIDEO_FRAME` message (header included), built in one
     /// allocation: the same bytes as `encode_frame(MSG_VIDEO_FRAME,
     /// &self.encode())` without copying the coded frame twice.
+    ///
+    /// # Panics
+    /// Panics if the encoded payload exceeds `MAX_PAYLOAD_LEN`.
     pub fn encode_message(&self) -> Vec<u8> {
         let extended = self.flags & FRAME_FLAG_EXTENDED != 0;
         let header = 8 + 1 + if extended { 8 } else { 0 };
         let len = header + self.coded.len();
+        assert!(
+            len <= MAX_PAYLOAD_LEN,
+            "VIDEO_FRAME payload length {len} exceeds MAX_PAYLOAD_LEN ({MAX_PAYLOAD_LEN})"
+        );
+        let len_u32 = u32::try_from(len).expect("VIDEO_FRAME length exceeds u32::MAX");
         let mut buf = Vec::with_capacity(5 + len);
         buf.push(MSG_VIDEO_FRAME);
-        buf.extend_from_slice(&(len as u32).to_be_bytes());
+        buf.extend_from_slice(&len_u32.to_be_bytes());
         buf.extend_from_slice(&self.pts_ns.to_be_bytes());
         buf.push(self.flags);
         if extended {
@@ -404,6 +436,9 @@ impl VideoFrame {
     }
 
     /// Decode the payload of a `MSG_VIDEO_FRAME` frame.
+    ///
+    /// When `FRAME_FLAG_EXTENDED` is set, `Some(0)` cannot be distinguished
+    /// from an absent timing field on the wire.
     pub fn decode(payload: &[u8]) -> Result<Self, ProtocolError> {
         if payload.len() < 9 {
             return Err(ProtocolError::Malformed {
@@ -482,7 +517,7 @@ impl PenEvent {
 
     /// The pen is within hover range (every phase but leave).
     pub fn in_range(&self) -> bool {
-        self.phase != Self::LEAVE
+        matches!(self.phase, Self::HOVER | Self::DOWN | Self::MOVE | Self::UP)
     }
 
     /// The pen touches the screen (down or move).
@@ -499,6 +534,8 @@ impl PenEvent {
     pub const SIZE: usize = 8 + 1 + 4 + 4 + 4 + 4 + 4 + 1 + 1; // 31
 
     /// Encode to bytes matching `Protocol.kt::encodePenEvent`.
+    /// (`Protocol.kt::writePenEventFrame` emits the same payload preceded
+    /// by a 5-byte frame header on the hot path.)
     pub fn encode(&self) -> Vec<u8> {
         let mut buf = Vec::with_capacity(Self::SIZE);
         buf.extend_from_slice(&self.ts_ns.to_be_bytes());
@@ -521,16 +558,46 @@ impl PenEvent {
                 detail: "PEN_EVENT must be 31 bytes",
             });
         }
+        let phase = payload[8];
+        if phase > Self::LEAVE {
+            return Err(ProtocolError::Malformed {
+                msg: MSG_PEN_EVENT,
+                detail: "PEN_EVENT has unknown phase",
+            });
+        }
+        let x_norm = f32::from_be_bytes(payload[9..13].try_into().unwrap());
+        let y_norm = f32::from_be_bytes(payload[13..17].try_into().unwrap());
+        let pressure = f32::from_be_bytes(payload[17..21].try_into().unwrap());
+        let tilt_x = f32::from_be_bytes(payload[21..25].try_into().unwrap());
+        let tilt_y = f32::from_be_bytes(payload[25..29].try_into().unwrap());
+        if !(x_norm.is_finite()
+            && y_norm.is_finite()
+            && pressure.is_finite()
+            && tilt_x.is_finite()
+            && tilt_y.is_finite())
+        {
+            return Err(ProtocolError::Malformed {
+                msg: MSG_PEN_EVENT,
+                detail: "PEN_EVENT contains non-finite float",
+            });
+        }
+        let tool = payload[30];
+        if !matches!(tool, Self::TIP | Self::ERASER) {
+            return Err(ProtocolError::Malformed {
+                msg: MSG_PEN_EVENT,
+                detail: "PEN_EVENT has unknown tool",
+            });
+        }
         Ok(Self {
             ts_ns: i64::from_be_bytes(payload[0..8].try_into().unwrap()),
-            phase: payload[8],
-            x_norm: f32::from_be_bytes(payload[9..13].try_into().unwrap()),
-            y_norm: f32::from_be_bytes(payload[13..17].try_into().unwrap()),
-            pressure: f32::from_be_bytes(payload[17..21].try_into().unwrap()),
-            tilt_x: f32::from_be_bytes(payload[21..25].try_into().unwrap()),
-            tilt_y: f32::from_be_bytes(payload[25..29].try_into().unwrap()),
+            phase,
+            x_norm,
+            y_norm,
+            pressure,
+            tilt_x,
+            tilt_y,
             buttons: payload[29],
-            tool: payload[30],
+            tool,
         })
     }
 }
@@ -553,7 +620,7 @@ impl TouchContact {
     pub const SIZE: usize = 1 + 4 + 4 + 4; // 13
 }
 
-/// Multi-finger touch snapshot. Wire layout: `u64 ts_ns | u8 count | count × TouchContact`.
+/// Multi-finger touch snapshot. Wire layout: `i64 ts_ns | u8 count | count × TouchContact`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TouchEvent {
     /// Android `eventTime` in nanoseconds.
@@ -564,12 +631,20 @@ pub struct TouchEvent {
 
 impl TouchEvent {
     /// Encode to bytes matching `Protocol.kt::encodeTouchEvent`.
+    ///
+    /// # Panics
+    /// Panics if `self.contacts.len() > u8::MAX as usize`.
     pub fn encode(&self) -> Vec<u8> {
-        let n = self.contacts.len().min(255);
+        assert!(
+            self.contacts.len() <= u8::MAX as usize,
+            "TOUCH_EVENT contact count {} exceeds u8::MAX",
+            self.contacts.len()
+        );
+        let n = self.contacts.len();
         let mut buf = Vec::with_capacity(9 + n * TouchContact::SIZE);
         buf.extend_from_slice(&self.ts_ns.to_be_bytes());
         buf.push(n as u8);
-        for c in &self.contacts[..n] {
+        for c in &self.contacts {
             buf.push(c.pointer_id);
             buf.extend_from_slice(&c.x_norm.to_be_bytes());
             buf.extend_from_slice(&c.y_norm.to_be_bytes());
@@ -598,11 +673,20 @@ impl TouchEvent {
         let mut contacts = Vec::with_capacity(count);
         for i in 0..count {
             let off = 9 + i * TouchContact::SIZE;
+            let x_norm = f32::from_be_bytes(payload[off + 1..off + 5].try_into().unwrap());
+            let y_norm = f32::from_be_bytes(payload[off + 5..off + 9].try_into().unwrap());
+            let pressure = f32::from_be_bytes(payload[off + 9..off + 13].try_into().unwrap());
+            if !(x_norm.is_finite() && y_norm.is_finite() && pressure.is_finite()) {
+                return Err(ProtocolError::Malformed {
+                    msg: MSG_TOUCH_EVENT,
+                    detail: "TOUCH_EVENT contains non-finite float",
+                });
+            }
             contacts.push(TouchContact {
                 pointer_id: payload[off],
-                x_norm: f32::from_be_bytes(payload[off + 1..off + 5].try_into().unwrap()),
-                y_norm: f32::from_be_bytes(payload[off + 5..off + 9].try_into().unwrap()),
-                pressure: f32::from_be_bytes(payload[off + 9..off + 13].try_into().unwrap()),
+                x_norm,
+                y_norm,
+                pressure,
             });
         }
         Ok(Self { ts_ns, contacts })
@@ -614,7 +698,7 @@ impl TouchEvent {
 pub struct Telemetry {
     /// Frames produced since last sample.
     pub frames: u32,
-    /// Frames the queue dropped (overflow) since last sample.
+    /// Frames dropped (queue overflow plus resync skips) since last sample.
     pub dropped: u32,
     /// Average capture stage cost in microseconds.
     pub capture_us_avg: u32,
@@ -741,20 +825,21 @@ pub fn extract_h264_nals(annex_b: &[u8], keep_types: &[u8]) -> Vec<u8> {
 /// the leading start code (`00 00 00 01` or `00 00 01`), `end_offset` is the
 /// next start code or `bytes.len()`.
 pub fn split_hevc_nals(bytes: &[u8]) -> Vec<(usize, usize, u8)> {
-    split_nals(bytes, |b| (b >> 1) & 0x3F)
+    split_nals(bytes, 2, |b| (b >> 1) & 0x3F)
 }
 
 /// H.264 counterpart to [`split_hevc_nals`]. The only difference is the
 /// NAL-type extraction (`byte & 0x1F` for H.264 vs `(byte >> 1) & 0x3F`
 /// for HEVC), since H.264 uses a 1-byte NAL header.
 pub fn split_h264_nals(bytes: &[u8]) -> Vec<(usize, usize, u8)> {
-    split_nals(bytes, |b| b & 0x1F)
+    split_nals(bytes, 1, |b| b & 0x1F)
 }
 
 /// Shared start-code walker. The `nal_type_from_header_byte` closure pulls
 /// the codec-specific NAL type bits out of the first header byte.
 fn split_nals<F: Fn(u8) -> u8>(
     bytes: &[u8],
+    header_len: usize,
     nal_type_from_header_byte: F,
 ) -> Vec<(usize, usize, u8)> {
     let mut starts: Vec<(usize, usize)> = Vec::new(); // (start_off, payload_off)
@@ -778,7 +863,7 @@ fn split_nals<F: Fn(u8) -> u8>(
         } else {
             bytes.len()
         };
-        if payload_off >= bytes.len() {
+        if payload_off + header_len > end_off {
             continue;
         }
         out.push((
@@ -920,6 +1005,61 @@ mod tests {
         assert_eq!(decoded.top_inset_px, 0);
         assert_eq!(decoded.display_width, 2200);
         assert_eq!(decoded.display_height, 1440);
+    }
+
+    #[test]
+    fn hello_android_rejects_truncated_14_byte_payload() {
+        let bytes = vec![0u8; HelloAndroid::MIN_SIZE + 1];
+        assert!(matches!(
+            HelloAndroid::decode(&bytes),
+            Err(ProtocolError::Malformed { msg: MSG_HELLO_ANDROID, .. })
+        ));
+    }
+
+    #[test]
+    fn pen_event_rejects_unknown_phase_tool_and_nan() {
+        let base = PenEvent {
+            ts_ns: 1,
+            phase: PenEvent::MOVE,
+            x_norm: 0.5,
+            y_norm: 0.5,
+            pressure: 0.5,
+            tilt_x: 0.0,
+            tilt_y: 0.0,
+            buttons: 0,
+            tool: PenEvent::TIP,
+        };
+        let mut bad_phase = base;
+        bad_phase.phase = 99;
+        assert!(PenEvent::decode(&bad_phase.encode()).is_err());
+
+        let mut bad_tool = base;
+        bad_tool.tool = 2;
+        assert!(PenEvent::decode(&bad_tool.encode()).is_err());
+
+        let mut bad_float = base;
+        bad_float.pressure = f32::NAN;
+        assert!(PenEvent::decode(&bad_float.encode()).is_err());
+    }
+
+    #[test]
+    fn touch_event_rejects_nan() {
+        let t = TouchEvent {
+            ts_ns: 1,
+            contacts: vec![TouchContact {
+                pointer_id: 0,
+                x_norm: f32::INFINITY,
+                y_norm: 0.2,
+                pressure: 0.5,
+            }],
+        };
+        assert!(TouchEvent::decode(&t.encode()).is_err());
+    }
+
+    #[test]
+    fn split_hevc_nals_skips_truncated_one_byte_header() {
+        let bytes = [0, 0, 0, 1, 0x40]; // 1-byte header only; HEVC requires 2
+        assert!(split_hevc_nals(&bytes).is_empty());
     }
 
     #[test]

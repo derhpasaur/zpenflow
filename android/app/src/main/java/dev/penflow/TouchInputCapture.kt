@@ -49,6 +49,7 @@ class TouchInputCapture(
     private val trackedPointers = HashSet<Int>()
 
     fun consume(ev: MotionEvent): Boolean {
+        val hadTracked = trackedPointers.isNotEmpty()
         val hasFinger = (0 until ev.pointerCount).any {
             ev.getToolType(it) == MotionEvent.TOOL_TYPE_FINGER
         }
@@ -58,10 +59,23 @@ class TouchInputCapture(
                     "tool0=${ev.getToolType(0)} hasFinger=$hasFinger"
         )
         if (!hasFinger) {
-            if (ev.actionMasked == MotionEvent.ACTION_CANCEL ||
-                ev.actionMasked == MotionEvent.ACTION_UP
-            ) {
-                trackedPointers.clear()
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_CANCEL, MotionEvent.ACTION_UP -> {
+                    trackedPointers.clear()
+                    if (hadTracked) {
+                        Log.d(TAG, "non-finger ${ev.actionMasked} with tracked contacts -> lifting")
+                        onSnapshot(TouchSnapshot(ev.eventTime * 1_000_000L, emptyList()))
+                        return true
+                    }
+                }
+                MotionEvent.ACTION_POINTER_UP -> {
+                    trackedPointers.remove(ev.getPointerId(ev.actionIndex))
+                    if (hadTracked && trackedPointers.isEmpty()) {
+                        Log.d(TAG, "non-finger POINTER_UP cleared tracked contacts -> lifting")
+                        onSnapshot(TouchSnapshot(ev.eventTime * 1_000_000L, emptyList()))
+                        return true
+                    }
+                }
             }
             return false
         }
@@ -74,7 +88,7 @@ class TouchInputCapture(
         val haveRect = rect.width() > 0 && rect.height() > 0
 
         fun isInsideActiveRect(x: Float, y: Float): Boolean {
-            return !haveRect || x >= rectL && x <= rectL + rectW && y >= rectT && y <= rectT + rectH
+            return !haveRect || x >= rectL && x < rectL + rectW && y >= rectT && y < rectT + rectH
         }
 
         val contacts: List<Protocol.TouchContact> = when (ev.actionMasked) {
@@ -144,9 +158,15 @@ class TouchInputCapture(
             }
         }
 
+        if (!hadTracked && contacts.isEmpty()) {
+            return false
+        }
+
         Log.d(TAG, "snapshot: ${contacts.size} contacts -> sending")
         onSnapshot(TouchSnapshot(ev.eventTime * 1_000_000L, contacts))
-        return true
+        // If an ACTION_DOWN outside activeRect only flushed stale tracked state,
+        // let Android still deliver that outside touch normally.
+        return contacts.isNotEmpty() || ev.actionMasked != MotionEvent.ACTION_DOWN
     }
 
     companion object {

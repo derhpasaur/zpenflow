@@ -112,6 +112,24 @@ class PenInputCapture(
             pendingLeave = null
         }
 
+        // Keep raw button / chord edge-tracking synchronized even when this
+        // event is dropped by the dead-zone or active-rect bar gate below.
+        val rawButtons = ev.buttonState
+        val newPrimary = (rawButtons and MotionEvent.BUTTON_STYLUS_PRIMARY) != 0
+        val newSecondary = (rawButtons and MotionEvent.BUTTON_STYLUS_SECONDARY) != 0
+        val newTertiary = (rawButtons and MotionEvent.BUTTON_TERTIARY) != 0
+        val oldPrimary = (lastButtonsRaw and MotionEvent.BUTTON_STYLUS_PRIMARY) != 0
+        val oldSecondary = (lastButtonsRaw and MotionEvent.BUTTON_STYLUS_SECONDARY) != 0
+
+        val primaryDown = newPrimary && !oldPrimary
+        val secondaryDown = newSecondary && !oldSecondary
+        val chordTransition = primaryDown && secondaryDown
+
+        val decodedButtons = decodeButtons(
+            newPrimary, newSecondary, newTertiary, chordTransition
+        )
+        lastButtonsRaw = rawButtons
+
         // Dead-zone gate: suppress new DOWN/HOVER samples that land within
         // DEAD_ZONE_PX of the last UP, within DEAD_ZONE_MS. Tap-then-tap
         // sequences come through reliably (separated by enough time);
@@ -127,11 +145,6 @@ class PenInputCapture(
             if (dt < DEAD_ZONE_MS && (dx * dx + dy * dy) < DEAD_ZONE_PX_SQ) {
                 return true  // consume but emit nothing
             }
-        }
-        if (phase == 3) {  // UP at the pen's index
-            lastUpX = penX
-            lastUpY = penY
-            lastUpTimeMs = ev.eventTime
         }
 
         // Gate new gestures on activeRect so touches/hovers starting inside the
@@ -156,6 +169,12 @@ class PenInputCapture(
         }
         if (inBar && !allowOutside) return true
 
+        if (phase == 3) {  // UP at the pen's index (only arm dead zone for emitted lifts)
+            lastUpX = penX
+            lastUpY = penY
+            lastUpTimeMs = ev.eventTime
+        }
+
         val terminal = phase == 3 || phase == 4
         val (outX, outY) = if (terminal && inBar && !lastSentX.isNaN()) {
             lastSentX to lastSentY
@@ -175,22 +194,6 @@ class PenInputCapture(
             ev.tilt(penIndex),
             ev.orientation(penIndex)
         )
-
-        val rawButtons = ev.buttonState
-        val newPrimary = (rawButtons and MotionEvent.BUTTON_STYLUS_PRIMARY) != 0
-        val newSecondary = (rawButtons and MotionEvent.BUTTON_STYLUS_SECONDARY) != 0
-        val newTertiary = (rawButtons and MotionEvent.BUTTON_TERTIARY) != 0
-        val oldPrimary = (lastButtonsRaw and MotionEvent.BUTTON_STYLUS_PRIMARY) != 0
-        val oldSecondary = (lastButtonsRaw and MotionEvent.BUTTON_STYLUS_SECONDARY) != 0
-
-        val primaryDown = newPrimary && !oldPrimary
-        val secondaryDown = newSecondary && !oldSecondary
-        val chordTransition = primaryDown && secondaryDown
-
-        val decodedButtons = decodeButtons(
-            newPrimary, newSecondary, newTertiary, chordTransition
-        )
-        lastButtonsRaw = rawButtons
 
         // Emit historical samples first (Android batches at high rates),
         // clamping coordinates to activeRect so strokes crossing into the

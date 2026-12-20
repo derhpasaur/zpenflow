@@ -5,6 +5,7 @@ import android.media.MediaFormat
 import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.Process
 import android.util.Log
 import android.view.Surface
 import java.nio.ByteBuffer
@@ -15,10 +16,28 @@ import java.util.ArrayDeque
  * Async hardware decoder rendering directly into a Surface.
  *
  * **Setup philosophy:** start from the predecessor's exactly-working
- * configuration (KEY_OPERATING_RATE=240 + KEY_PRIORITY=0 on Qualcomm,
- * vendor.qti-ext-dec-low-latency.enable=1, simple `releaseOutputBuffer(idx,
- * true)` rendering) and add design.md §10 optimizations only behind
- * specific gates so they can't break working chips.
+ * configuration (KEY_OPERATING_RATE=Short.MAX_VALUE + KEY_PRIORITY=0 on
+ * Qualcomm, vendor.qti-ext-dec-low-latency.enable=1,
+ * vendor.qti-ext-dec-picture-order.enable=1, immediate
+ * `releaseOutputBuffer(idx, true)` rendering) and apply vendor hints behind
+ * strict codec-name gates plus a `configure()`/`start()` fallback ladder so
+ * picky OEM firmware degrades gracefully without ever disturbing working
+ * Qualcomm chips.
+ *
+ * **Configure fallback ladder:**
+ *   1. [ConfigureProfile.FULL_LOW_LATENCY]: `KEY_LOW_LATENCY=1` (API 30+),
+ *      `KEY_OPERATING_RATE=Short.MAX_VALUE`, `KEY_PRIORITY=0` (omitted on
+ *      Adreno 620), and vendor-matched low-latency / boost keys (including
+ *      Android 12+ `supportedVendorParameters` detection for MediaTek C2).
+ *      Qualcomm succeeds here on attempt 1 with zero extra overhead.
+ *   2. [ConfigureProfile.CAPPED_OPERATING_RATE]: relaxes `KEY_OPERATING_RATE`
+ *      to the stream's `fps` and drops `KEY_PRIORITY=0` (rescues MediaTek and
+ *      other C2 decoders that reject extreme operating rates) while keeping
+ *      `KEY_LOW_LATENCY` and vendor keys.
+ *   3. [ConfigureProfile.STANDARD_LOW_LATENCY]: standard Android 11+
+ *      `KEY_LOW_LATENCY=1` only; drops vendor keys and operating-rate hints.
+ *   4. [ConfigureProfile.BASE_COMPAT]: plain format (`csd-0`, frame rate,
+ *      buffer size, BT.709 color metadata) as a last-resort fallback.
  *
  * Design.md §10.2 Adreno 620 SIGSEGV fix:
  *   The combination KEY_OPERATING_RATE=240 + KEY_PRIORITY=0 crashes
@@ -39,17 +58,17 @@ import java.util.ArrayDeque
  *   remaining renders, the codec callback handler stalled inside
  *   `releaseOutputBuffer`, and `decodedNs` (captured at callback entry)
  *   ratcheted up to 30-40 ms when idle with no recovery until user touch
- *   re-woke the panel. The simple form matches predecessor's measured
- *   7-8 ms baseline and the setFrameRate hint stops the panel from idling
- *   in the first place.
+ *   re-woke the panel. Immediate `releaseOutputBuffer(idx, true)` matches
+ *   the measured 7-8 ms Qualcomm baseline and avoids BufferQueue
+ *   back-pressure on VRR panels, while `setFrameRate` keeps the panel
+ *   from idling in the first place.
  *
  * Vendor key `vendor.qti-ext-dec-picture-order.enable=1`:
  *   Disables HEVC reorder buffering on Qualcomm. Saves 5-10 ms of decode
- *   delay (moonlight finding). On non-Qualcomm codecs it's a silent
- *   no-op since MediaFormat doesn't validate vendor keys.
+ *   delay (moonlight finding). Strictly gated to Qualcomm decoders.
  *
- * **Still deferred** (need lifecycle plumbing): §10.3 codec recovery
- * ladder, §10.4 hung-decoder watchdog, §10.5 surface-destroyed handler.
+ * **Still deferred** (need lifecycle plumbing): §10.4 hung-decoder watchdog,
+ * §10.5 surface-destroyed handler.
  *
  * Codec mime is chosen at construct time from the handshake's
  * `HELLO_PC.codec`: `video/avc` or `video/hevc`. The csd-0 layout is
@@ -76,6 +95,20 @@ class VideoDecoder(
     private val onFatal: (reason: String) -> Unit = {},
 ) {
 
+    private enum class OperatingRateMode { MAX, STREAM_FPS, NONE }
+
+    private enum class ConfigureProfile(
+        val useLowLatencyKey: Boolean,
+        val operatingRateMode: OperatingRateMode,
+        val usePriority: Boolean,
+        val useVendorKeys: Boolean,
+    ) {
+        FULL_LOW_LATENCY(true, OperatingRateMode.MAX, true, true),
+        CAPPED_OPERATING_RATE(true, OperatingRateMode.STREAM_FPS, false, true),
+        STANDARD_LOW_LATENCY(true, OperatingRateMode.NONE, false, false),
+        BASE_COMPAT(false, OperatingRateMode.NONE, false, false),
+    }
+
     private val mime: String = mimeFor(codecId)
     // Use `MediaCodec.createDecoderByType` (platform default).
     //
@@ -96,10 +129,11 @@ class VideoDecoder(
     // `vendor.qti-ext-dec-low-latency.enable` vendor key still tell
     // the standard decoder to skip whatever output reordering it
     // would otherwise do.
-    private val codec: MediaCodec = MediaCodec.createDecoderByType(mime)
+    @Volatile
+    private var codec: MediaCodec = MediaCodec.createDecoderByType(mime)
 
-    /** Owning codec callbacks; same handler is reused for posted render releases. */
-    private val codecThread = HandlerThread("video-codec").apply { start() }
+    /** Owning codec callbacks; elevated display priority reduces scheduling jitter. */
+    private val codecThread = HandlerThread("video-codec", Process.THREAD_PRIORITY_DISPLAY).apply { start() }
     private val codecHandler = Handler(codecThread.looper)
 
     // Single mutex protecting both INPUT queues. Producer (network thread)
@@ -128,70 +162,37 @@ class VideoDecoder(
         // codec.name reflects the actual decoder we got from
         // createDecoderByType — known before configure() so we can
         // branch the format flags correctly.
-        val codecName = codec.name.lowercase()
-        val isQualcomm = codecName.startsWith("omx.qcom.") || codecName.startsWith("c2.qti.")
+        val rawCodecName = codec.name
+        val codecName = rawCodecName.lowercase()
+        val isQualcomm = codecName.startsWith("omx.qcom.") ||
+            codecName.startsWith("c2.qti.") ||
+            codecName.startsWith("c2.qcom.")
+        val isMediaTek = codecName.startsWith("omx.mtk.") || codecName.startsWith("c2.mtk.")
+        val isExynos = codecName.startsWith("omx.exynos.") || codecName.startsWith("c2.exynos.")
+        val isHisilicon = codecName.startsWith("omx.hisi.") || codecName.startsWith("c2.hisi.")
+        val isRockchip = codecName.startsWith("omx.rk.") || codecName.startsWith("c2.rk.")
         val isAdreno620 = isAdreno620Hardware()
 
-        val format = MediaFormat.createVideoFormat(mime, width, height).apply {
-            setByteBuffer("csd-0", ByteBuffer.wrap(csd0))
-            setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
-            setInteger(MediaFormat.KEY_FRAME_RATE, fps)
-            // Input buffer size. Left to the codec, it can be smaller than
-            // an IDR frame of a detailed desktop at high bitrate; the copy
-            // into the buffer then threw on the codec thread and took the
-            // app down. One byte per pixel is far above any real access
-            // unit at our bitrates; oversized frames are still handled in
-            // feedBuffer.
-            setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, maxOf(width * height, 2 * 1024 * 1024))
-
-            // Colour metadata. The PC encoder writes BT.709 full-range NV12
-            // (capture is sRGB scan-out, ColorConverter targets
-            // YCBCR_FULL_G22_LEFT_P709, MF input type carries
-            // MFNominalRange_0_255). Without telling MediaCodec this
-            // explicitly, some implementations and SurfaceFlinger fall back
-            // to the AVC/HEVC default of "limited range BT.709", clamping
-            // 16->0 and 235->255 with full clipping above 235 — visible as
-            // blown-out highlights on greyscale ramps (issue #1). Mirrors
-            // Moonlight's MediaCodecDecoderRenderer.createBaseMediaFormat.
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_FULL)
-                setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
-                setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
+        // On Android 12+ (API 31+), inspect MediaTek's declared vendor
+        // parameters before configuring so we enable C2 boost / low-latency
+        // keys the firmware actually exposes (e.g.
+        // `vendor.mtk.vdec.cpu.boost.mode.value`) without extra Binder calls
+        // on Qualcomm or other SoCs.
+        val mtkVendorParams: Map<String, String> =
+            if (isMediaTek && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                runCatching {
+                    codec.supportedVendorParameters.associateBy { it.lowercase() }
+                }.getOrElse { emptyMap() }
+            } else {
+                emptyMap()
             }
-
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                if (isAdreno620) {
-                    // §10.2: KEY_OPERATING_RATE=240 + KEY_PRIORITY=0
-                    // SIGSEGVs Adreno 620 (Snapdragon 765G). Use
-                    // moonlight's Short.MAX_VALUE workaround alone.
-                    setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE.toInt())
-                    // do NOT set KEY_PRIORITY here.
-                } else {
-                    // `Short.MAX_VALUE` (32767) is moonlight's value for
-                    // "as fast as physically possible". Adreno's c2.qti
-                    // codec service interprets this as a hard hint to
-                    // hold the decoder block at peak clock — saves 1-3 ms
-                    // of decode tail vs. the predecessor's 240 hint
-                    // (which Qualcomm's DVFS treated as "I'll match real
-                    // demand" and slowly downclocked between frames).
-                    // Validated working on Adreno 720 (Snapdragon 8s Gen
-                    // 3 — the dev rig); Adreno 620 takes the branch
-                    // above to dodge a SIGSEGV from the same combo.
-                    setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE.toInt())
-                    setInteger(MediaFormat.KEY_PRIORITY, 0)
-                }
-            }
-
-            if (isQualcomm && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                // Qualcomm-private low-latency pipeline switch.
-                setInteger("vendor.qti-ext-dec-low-latency.enable", 1)
-                // Disables HEVC reorder buffering — saves 5-10 ms per frame.
-                setInteger("vendor.qti-ext-dec-picture-order.enable", 1)
-            }
+        if (isMediaTek && mtkVendorParams.isNotEmpty()) {
+            Log.i(TAG, "$rawCodecName declared vendor params: ${mtkVendorParams.values.joinToString(", ")}")
         }
 
-        codec.setCallback(object : MediaCodec.Callback() {
+        val callback = object : MediaCodec.Callback() {
             override fun onInputBufferAvailable(c: MediaCodec, index: Int) {
+                if (c !== codec) return
                 val frame = synchronized(lock) {
                     pending.poll() ?: run {
                         parkedIndices.addLast(index)
@@ -208,15 +209,19 @@ class VideoDecoder(
                 index: Int,
                 info: MediaCodec.BufferInfo
             ) {
+                if (c !== codec) return
                 val decodedNs = System.nanoTime()
                 // MediaCodec round-trips the input PTS (pts_ns / 1000) as
                 // info.presentationTimeUs; the caller matches its HUD sample
-                // by it (see FrameSamples).
+                // by it (see FrameSamples). Immediate render (`true`) keeps
+                // Qualcomm on its validated 7-8 ms baseline and prevents
+                // BufferQueue back-pressure if a VRR panel momentarily shifts.
                 c.releaseOutputBuffer(index, true)
                 onDecoded(info.presentationTimeUs, decodedNs)
             }
 
             override fun onError(c: MediaCodec, e: MediaCodec.CodecException) {
+                if (c !== codec) return
                 val what = "decoder error: code=${e.errorCode} diagnostic=${e.diagnosticInfo} " +
                     "recoverable=${e.isRecoverable} transient=${e.isTransient}"
                 Log.e(TAG, what, e)
@@ -228,12 +233,67 @@ class VideoDecoder(
             }
 
             override fun onOutputFormatChanged(c: MediaCodec, format: MediaFormat) {
+                if (c !== codec) return
                 Log.i(TAG, "decoder output format: $format")
             }
-        }, codecHandler)
+        }
 
-        codec.configure(format, surface, null, 0)
-        codec.start()
+        val ladder = buildList {
+            add(ConfigureProfile.FULL_LOW_LATENCY)
+            add(ConfigureProfile.CAPPED_OPERATING_RATE)
+            // STANDARD_LOW_LATENCY only differs from BASE_COMPAT on API 30+.
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                add(ConfigureProfile.STANDARD_LOW_LATENCY)
+            }
+            add(ConfigureProfile.BASE_COMPAT)
+        }
+
+        var chosenProfile: ConfigureProfile? = null
+        var chosenKeys: List<String> = emptyList()
+        var lastError: Throwable? = null
+
+        for ((idx, profile) in ladder.withIndex()) {
+            val appliedKeys = mutableListOf<String>()
+            val format = buildFormat(
+                profile = profile,
+                codecName = codecName,
+                isQualcomm = isQualcomm,
+                isMediaTek = isMediaTek,
+                isExynos = isExynos,
+                isHisilicon = isHisilicon,
+                isRockchip = isRockchip,
+                isAdreno620 = isAdreno620,
+                mtkVendorParams = mtkVendorParams,
+                appliedKeys = appliedKeys,
+            )
+            try {
+                // setCallback must be called before configure() on each try
+                // because reset() / codec recreation clears prior callbacks.
+                codec.setCallback(callback, codecHandler)
+                codec.configure(format, surface, null, 0)
+                codec.start()
+                chosenProfile = profile
+                chosenKeys = appliedKeys
+                break
+            } catch (t: Throwable) {
+                lastError = t
+                val isLastAttempt = idx == ladder.lastIndex
+                Log.w(
+                    TAG,
+                    "configure/start failed on profile=${profile.name} ($rawCodecName, " +
+                        "keys=[${appliedKeys.joinToString(", ")}]): " +
+                        "${t.javaClass.simpleName}: ${t.message}" +
+                        if (isLastAttempt) "" else "; trying next fallback"
+                )
+                if (!isLastAttempt) {
+                    resetOrRecreateCodec(rawCodecName)
+                }
+            }
+        }
+
+        if (chosenProfile == null) {
+            throw lastError ?: IllegalStateException("failed to configure $rawCodecName")
+        }
 
         // Tell SurfaceFlinger our intended source frame rate. Without this
         // hint MovinkPad's VRR / Adaptive Refresh Rate controller can drop
@@ -271,8 +331,167 @@ class VideoDecoder(
         Log.i(
             TAG,
             "started $mime decoder ${width}x${height}@${fps} on $codecName " +
-                "(qualcomm=$isQualcomm, adreno620=$isAdreno620)"
+                "(profile=${chosenProfile.name}, qualcomm=$isQualcomm, mtk=$isMediaTek, " +
+                "exynos=$isExynos, adreno620=$isAdreno620, keys=[${chosenKeys.joinToString(", ")}])"
         )
+    }
+
+    private fun buildFormat(
+        profile: ConfigureProfile,
+        codecName: String,
+        isQualcomm: Boolean,
+        isMediaTek: Boolean,
+        isExynos: Boolean,
+        isHisilicon: Boolean,
+        isRockchip: Boolean,
+        isAdreno620: Boolean,
+        mtkVendorParams: Map<String, String>,
+        appliedKeys: MutableList<String>,
+    ): MediaFormat = MediaFormat.createVideoFormat(mime, width, height).apply {
+        fun putInt(key: String, value: Int) {
+            setInteger(key, value)
+            appliedKeys.add("$key=$value")
+        }
+
+        setByteBuffer("csd-0", ByteBuffer.wrap(csd0))
+        setInteger(MediaFormat.KEY_FRAME_RATE, fps)
+        // Input buffer size. Left to the codec, it can be smaller than
+        // an IDR frame of a detailed desktop at high bitrate; the copy
+        // into the buffer then threw on the codec thread and took the
+        // app down. One byte per pixel is far above any real access
+        // unit at our bitrates; oversized frames are still handled in
+        // feedBuffer.
+        setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, maxOf(width * height, 2 * 1024 * 1024))
+
+        // Colour metadata. The PC encoder writes BT.709 full-range NV12
+        // (capture is sRGB scan-out, ColorConverter targets
+        // YCBCR_FULL_G22_LEFT_P709, MF input type carries
+        // MFNominalRange_0_255). Without telling MediaCodec this
+        // explicitly, some implementations and SurfaceFlinger fall back
+        // to the AVC/HEVC default of "limited range BT.709", clamping
+        // 16->0 and 235->255 with full clipping above 235 — visible as
+        // blown-out highlights on greyscale ramps (issue #1). Mirrors
+        // Moonlight's MediaCodecDecoderRenderer.createBaseMediaFormat.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_FULL)
+            setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
+            setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
+        }
+
+        if (profile.useLowLatencyKey && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            putInt(MediaFormat.KEY_LOW_LATENCY, 1)
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            when (profile.operatingRateMode) {
+                OperatingRateMode.MAX -> {
+                    // `Short.MAX_VALUE` (32767) is moonlight's value for
+                    // "as fast as physically possible". Adreno's c2.qti
+                    // codec service interprets this as a hard hint to
+                    // hold the decoder block at peak clock — saves 1-3 ms
+                    // of decode tail vs. the predecessor's 240 hint
+                    // (which Qualcomm's DVFS treated as "I'll match real
+                    // demand" and slowly downclocked between frames).
+                    // Validated working on Adreno 720 (Snapdragon 8s Gen
+                    // 3 — the dev rig); Adreno 620 skips KEY_PRIORITY below
+                    // to dodge a SIGSEGV from the combo.
+                    putInt(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE.toInt())
+                }
+                OperatingRateMode.STREAM_FPS -> {
+                    putInt(MediaFormat.KEY_OPERATING_RATE, fps)
+                }
+                OperatingRateMode.NONE -> Unit
+            }
+            if (profile.usePriority && !isAdreno620) {
+                // §10.2: KEY_OPERATING_RATE + KEY_PRIORITY=0 SIGSEGVs
+                // Adreno 620 (Snapdragon 765G), so omit KEY_PRIORITY there.
+                putInt(MediaFormat.KEY_PRIORITY, 0)
+            }
+        }
+
+        if (profile.useVendorKeys && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            if (isQualcomm) {
+                // Qualcomm-private low-latency pipeline switch.
+                putInt("vendor.qti-ext-dec-low-latency.enable", 1)
+                // Disables HEVC reorder buffering — saves 5-10 ms per frame.
+                putInt("vendor.qti-ext-dec-picture-order.enable", 1)
+            } else if (isMediaTek) {
+                applyMediaTekVendorKeys(codecName, mtkVendorParams, ::putInt)
+            } else if (isExynos) {
+                // Samsung Exynos RTC low-latency decode mode.
+                putInt("vendor.rtc-ext-dec-low-latency.enable", 1)
+            } else if (isHisilicon) {
+                // Huawei HiSilicon / Kirin low-latency scene hints.
+                putInt("vendor.hisi-ext-low-latency-video-dec.video-scene-for-low-latency-req", 1)
+                putInt("vendor.hisi-ext-low-latency-video-dec.video-scene-for-low-latency-rdy", -1)
+            } else if (isRockchip) {
+                // Rockchip low-latency decoder mode.
+                putInt("vendor.rk.ext.dec-low-latency.enable", 1)
+            }
+        }
+    }
+
+    private fun applyMediaTekVendorKeys(
+        codecName: String,
+        mtkVendorParams: Map<String, String>,
+        putInt: (String, Int) -> Unit,
+    ) {
+        fun isDeclaredInt(lowerKey: String): String? {
+            val exact = mtkVendorParams[lowerKey] ?: return null
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val isInt = runCatching {
+                    codec.getParameterDescriptor(exact)?.type == MediaFormat.TYPE_INTEGER
+                }.getOrDefault(false)
+                if (!isInt) return null
+            }
+            return exact
+        }
+
+        // Android 12+ MediaTek C2 CPU/VDEC boost hints (only sent when the
+        // codec explicitly declares them in supportedVendorParameters).
+        val boostValueKey = isDeclaredInt("vendor.mtk.vdec.cpu.boost.mode.value")
+        val boostKey = if (boostValueKey == null) isDeclaredInt("vendor.mtk.vdec.cpu.boost.mode") else null
+        if (boostValueKey != null) {
+            putInt(boostValueKey, 1)
+        } else if (boostKey != null) {
+            putInt(boostKey, 1)
+        }
+
+        // MediaTek C2 low-latency and seek-keyframe hints (accepted by name on
+        // Dimensity / Helio builds; if rejected, the fallback ladder drops them).
+        val lowLatencyKey = isDeclaredInt("vendor.low-latency.enable") ?: "vendor.low-latency.enable"
+        putInt(lowLatencyKey, 1)
+
+        val waitKfKey = isDeclaredInt("vendor.mtk.ext.vdec.wait.keyframe.for.seek")
+            ?: "vendor.mtk.ext.vdec.wait.keyframe.for.seek"
+        putInt(waitKfKey, 0)
+
+        // Legacy `vdec-lowlatency` works on OMX.MTK decoders, but C2 decoders
+        // typically ignore it with log spam unless explicitly declared.
+        val legacyKey = isDeclaredInt("vdec-lowlatency")
+        if (legacyKey != null) {
+            putInt(legacyKey, 1)
+        } else if (codecName.startsWith("omx.mtk.") || Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            putInt("vdec-lowlatency", 1)
+        }
+    }
+
+    private fun resetOrRecreateCodec(preferredName: String) {
+        try {
+            codec.reset()
+            return
+        } catch (t: Throwable) {
+            Log.w(TAG, "codec.reset() failed on $preferredName (${t.message}); recreating")
+        }
+        try {
+            codec.release()
+        } catch (_: Throwable) {
+        }
+        codec = try {
+            MediaCodec.createByCodecName(preferredName)
+        } catch (_: Throwable) {
+            MediaCodec.createDecoderByType(mime)
+        }
     }
 
     /** Submit a coded video access unit (Annex-B framed). `framePtsNs` is the
@@ -320,12 +539,13 @@ class VideoDecoder(
     }
 
     fun stop() {
+        val c = codec
         try {
-            codec.stop()
+            c.stop()
         } catch (_: IllegalStateException) {
         }
         try {
-            codec.release()
+            c.release()
         } catch (_: Throwable) {
         }
         codecThread.quitSafely()

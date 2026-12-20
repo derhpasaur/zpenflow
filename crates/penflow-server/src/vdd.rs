@@ -11,7 +11,7 @@
 //!   `SetupDiGetClassDevs`). The actual enable/disable mutation goes
 //!   through the bundled `devcon.exe` because devcon writes a
 //!   registry-persistent `CONFIGFLAG_DISABLED` flag whereas
-//!   `devcon disable` is runtime-only — the latter let VDD
+//!   `CM_Disable_DevNode` is runtime-only — the latter let VDD
 //!   silently re-enable on every reboot (issue #22).
 //! - **Just-in-time UAC.** devcon requires Administrator. The server
 //!   runs as a regular user; when it needs to flip the device it
@@ -117,6 +117,7 @@ pub enum VddError {
     /// A Configuration Manager call returned `CR_ACCESS_DENIED` (we're
     /// not running elevated and this code path bypassed the elevated
     /// helper — shouldn't happen in normal operation).
+    #[allow(dead_code)]
     #[error("Configuration Manager refused: access denied (need Administrator)")]
     AccessDenied,
 
@@ -296,6 +297,13 @@ enum ShutdownOutcome {
 }
 
 impl ResidentHelper {
+    /// Returns `true` if the elevated helper process has not exited yet.
+    fn is_alive(&self) -> bool {
+        use windows::Win32::Foundation::WAIT_TIMEOUT;
+        use windows::Win32::System::Threading::WaitForSingleObject;
+        unsafe { WaitForSingleObject(self.process, 0) == WAIT_TIMEOUT }
+    }
+
     /// Signal the stop event, wait briefly for the helper to exit
     /// (so `devcon disable` actually completes before we tear down),
     /// then close handles. Caller looks at the returned outcome to
@@ -419,11 +427,18 @@ impl VddController {
 
     /// Enable the device. If the current process is elevated, just calls
     /// `devcon enable` directly. Otherwise, spawns a long-lived
-    /// elevated helper (`--vdd-helper-resident <event-name> <instance>`)
+    /// elevated helper (`--vdd-helper resident <instance> <event-base> <parent-pid>`)
     /// that does the enable AND will do the matching disable when we
     /// later signal it on `Drop`/`disable()` — keeping us at one UAC
     /// prompt total instead of one for enable + one for disable.
     pub fn enable(&mut self) -> Result<(), VddError> {
+        if self
+            .resident
+            .as_ref()
+            .is_some_and(|helper| !helper.is_alive())
+        {
+            self.resident = None;
+        }
         if is_process_elevated() {
             ensure_disabled_before_enable(&self.instance_id, None)?;
             if self.pre_enable_monitor_keys.is_none() {
@@ -467,6 +482,9 @@ impl VddController {
     /// through to the direct/one-shot path so VDD doesn't get stranded
     /// in the enabled state.
     pub fn disable(&mut self) -> Result<(), VddError> {
+        // Clear `enabled` upfront so a failed fallback (e.g. user cancels UAC)
+        // does not trigger a second UAC prompt immediately in `Drop`.
+        self.enabled = false;
         let pre_enable_keys = self.pre_enable_monitor_keys.take();
         let needs_fallback = if let Some(mut helper) = self.resident.take() {
             match helper.shutdown() {
@@ -495,7 +513,6 @@ impl VddController {
             }
         }
         settle_after_disable(pre_enable_keys.as_deref());
-        self.enabled = false;
         Ok(())
     }
 }
@@ -534,92 +551,145 @@ pub async fn wait_for_virtual_monitor(
     let mut last_dxgi_err: Option<String> = None;
     let mut last_status_t = Instant::now();
     let mut last_topology_t: Option<Instant> = None;
+    let mut last_extend_t: Option<Instant> = None;
+    let instance_owned = instance_id.map(str::to_string);
+    let baseline_owned = baseline_attached_keys.map(|keys| keys.to_vec());
     while Instant::now().duration_since(start) < timeout {
         // PnP enable starts the IddCx device and publishes monitor targets.
         // Windows still has to attach the newly-available target to the
         // desktop topology. Query `QDC_ALL_PATHS` to explicitly activate any
         // inactive `targetAvailable` path without relying solely on Windows'
         // saved extend database (which often leaves new targets detached).
-        if baseline_attached_keys.is_some()
-            && last_topology_t
-                .map(|t| t.elapsed() >= Duration::from_millis(500))
-                .unwrap_or(true)
-        {
-            let elapsed_ms = start.elapsed().as_millis();
-            match activate_available_display_paths() {
-                Ok(Some(summary)) => status_timeline.push(format!(
-                    "+{elapsed_ms:>5}ms display topology: activated path ({summary})"
-                )),
-                Ok(None) => {
-                    // No inactive targetAvailable path in QDC_ALL_PATHS yet; once
-                    // IddCxMonitorArrival has had time to run, also try topology extend
-                    // as a fallback.
-                    if start.elapsed() >= Duration::from_secs(1) {
-                        match extend_desktop_to_available_displays() {
-                            Ok(flags) => status_timeline.push(format!(
-                                "+{elapsed_ms:>5}ms display topology: requested extend ({flags})"
-                            )),
-                            Err(e) => status_timeline.push(format!(
-                                "+{elapsed_ms:>5}ms display topology: extend failed: {e}"
-                            )),
+        let do_topology = last_topology_t
+            .map(|t| t.elapsed() >= Duration::from_millis(500))
+            .unwrap_or(true);
+        let allow_extend = start.elapsed() >= Duration::from_secs(1)
+            && last_extend_t
+                .map(|t| t.elapsed() >= Duration::from_secs(2))
+                .unwrap_or(true);
+        let do_status =
+            instance_owned.is_some() && last_status_t.elapsed() >= Duration::from_secs(1);
+        let elapsed_ms = start.elapsed().as_millis();
+        let inst_for_poll = if do_status {
+            instance_owned.clone()
+        } else {
+            None
+        };
+        let baseline_for_poll = baseline_owned.clone();
+
+        let poll = tokio::task::spawn_blocking(move || {
+            let mut notes = Vec::new();
+            let mut ran_extend = false;
+            if do_topology {
+                match activate_available_display_paths() {
+                    Ok(Some(summary)) => notes.push(format!(
+                        "+{elapsed_ms:>5}ms display topology: activated path ({summary})"
+                    )),
+                    Ok(None) => {
+                        if allow_extend {
+                            ran_extend = true;
+                            match extend_desktop_to_available_displays() {
+                                Ok(flags) => notes.push(format!(
+                                    "+{elapsed_ms:>5}ms display topology: requested extend ({flags})"
+                                )),
+                                Err(e) => notes.push(format!(
+                                    "+{elapsed_ms:>5}ms display topology: extend failed: {e}"
+                                )),
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        notes.push(format!(
+                            "+{elapsed_ms:>5}ms display topology: QDC_ALL_PATHS activate failed ({e})"
+                        ));
+                        if allow_extend {
+                            ran_extend = true;
+                            match extend_desktop_to_available_displays() {
+                                Ok(flags) => notes.push(format!(
+                                    "+{elapsed_ms:>5}ms display topology: requested extend ({flags})"
+                                )),
+                                Err(ext_err) => notes.push(format!(
+                                    "+{elapsed_ms:>5}ms display topology: extend failed: {ext_err}"
+                                )),
+                            }
                         }
                     }
                 }
-                Err(e) => {
-                    status_timeline.push(format!(
-                        "+{elapsed_ms:>5}ms display topology: QDC_ALL_PATHS activate failed ({e}); trying extend"
-                    ));
-                    match extend_desktop_to_available_displays() {
-                        Ok(flags) => status_timeline.push(format!(
-                            "+{elapsed_ms:>5}ms display topology: requested extend ({flags})"
-                        )),
-                        Err(ext_err) => status_timeline.push(format!(
-                            "+{elapsed_ms:>5}ms display topology: extend failed: {ext_err}"
-                        )),
+            }
+
+            let mut seen_batch = Vec::new();
+            let mut dxgi_err: Option<String> = None;
+            let mut picked: Option<MonitorInfo> = None;
+            match create_dxgi_factory() {
+                Ok(factory) => match monitors::enumerate(&factory) {
+                    Ok(mons) => {
+                        for m in &mons {
+                            seen_batch.push(format!(
+                                "{} on {} ({}x{}, attached={})",
+                                m.device_name, m.adapter_name, m.width, m.height, m.attached_to_desktop
+                            ));
+                        }
+                        let vdd_gdi_names = active_vdd_gdi_device_names();
+                        picked = pick_virtual_monitor(
+                            mons,
+                            &vdd_gdi_names,
+                            baseline_for_poll.as_deref(),
+                        );
                     }
+                    Err(e) => dxgi_err = Some(format!("enumerate: {e:?}")),
+                },
+                Err(e) => dxgi_err = Some(format!("create_dxgi_factory: {e:?}")),
+            }
+
+            let mut driver_problem: Option<VddError> = None;
+            if let Some(id) = inst_for_poll.as_deref() {
+                match snapshot_devnode_status(id) {
+                    Ok((s, p)) => {
+                        notes.push(format!(
+                            "+{elapsed_ms:>5}ms status=0x{:08x} problem=0x{:08x}",
+                            s.0, p.0
+                        ));
+                        if (s.0 & DN_HAS_PROBLEM.0) != 0 && p.0 != CM_PROB_DISABLED.0 {
+                            driver_problem = Some(VddError::DriverProblem {
+                                status: s.0,
+                                problem: p.0,
+                                hint: problem_code_hint(p.0),
+                            });
+                        }
+                    }
+                    Err(e) => notes.push(format!("+{elapsed_ms:>5}ms err: {e}")),
                 }
             }
+
+            (notes, ran_extend, seen_batch, dxgi_err, picked, driver_problem)
+        })
+        .await
+        .map_err(|e| VddError::Dxgi(format!("monitor poll task failed: {e}")))?;
+
+        let (notes, ran_extend, seen_batch, dxgi_err, picked, driver_problem) = poll;
+        status_timeline.extend(notes);
+        if do_topology {
             last_topology_t = Some(Instant::now());
         }
-
-        // Sample DXGI.
-        match create_dxgi_factory() {
-            Ok(factory) => match monitors::enumerate(&factory) {
-                Ok(mons) => {
-                    for m in &mons {
-                        let label = format!(
-                            "{} on {} ({}x{}, attached={})",
-                            m.device_name, m.adapter_name, m.width, m.height, m.attached_to_desktop
-                        );
-                        if !all_seen.iter().any(|l| l == &label) {
-                            all_seen.push(label);
-                        }
-                    }
-                    let vdd_gdi_names = active_vdd_gdi_device_names();
-                    if let Some(m) =
-                        pick_virtual_monitor(mons, &vdd_gdi_names, baseline_attached_keys)
-                    {
-                        return Ok(m);
-                    }
-                }
-                Err(e) => last_dxgi_err = Some(format!("enumerate: {e:?}")),
-            },
-            Err(e) => last_dxgi_err = Some(format!("create_dxgi_factory: {e:?}")),
+        if ran_extend {
+            last_extend_t = Some(Instant::now());
         }
-
-        // Sample device status once a second.
-        if let Some(id) = instance_id {
-            if last_status_t.elapsed() >= Duration::from_secs(1) {
-                let elapsed_ms = start.elapsed().as_millis();
-                match snapshot_devnode_status(id) {
-                    Ok((s, p)) => status_timeline.push(format!(
-                        "+{elapsed_ms:>5}ms status=0x{:08x} problem=0x{:08x}",
-                        s.0, p.0
-                    )),
-                    Err(e) => status_timeline.push(format!("+{elapsed_ms:>5}ms err: {e}")),
-                }
-                last_status_t = Instant::now();
+        if do_status {
+            last_status_t = Instant::now();
+        }
+        for label in seen_batch {
+            if !all_seen.iter().any(|l| l == &label) {
+                all_seen.push(label);
             }
+        }
+        // Clear stale transient DXGI errors once enumeration succeeds so a real
+        // timeout still reports `monitors_seen` and `status_timeline`.
+        last_dxgi_err = dxgi_err;
+        if let Some(m) = picked {
+            return Ok(m);
+        }
+        if let Some(err) = driver_problem {
+            return Err(err);
         }
 
         tokio::time::sleep(Duration::from_millis(150)).await;
@@ -876,6 +946,16 @@ fn select_paths_to_activate(
         .map(|(idx, p)| (idx, *p))
         .collect();
 
+    // Never hijack intentionally disconnected physical monitors or TVs:
+    // only activate paths whose target looks like a virtual display driver.
+    candidates.retain(|(idx, _)| {
+        let (friendly, dev_path) = target_names
+            .get(*idx)
+            .map(|(f, d)| (f.as_str(), d.as_str()))
+            .unwrap_or(("", ""));
+        looks_like_vdd_target(friendly, dev_path)
+    });
+
     // Prefer targets whose monitor friendly name / device path looks like a
     // virtual display driver, then lowest source/target IDs.
     candidates.sort_by_key(|(idx, p)| {
@@ -980,33 +1060,51 @@ fn looks_like_vdd_target(friendly_name: &str, device_path: &str) -> bool {
         || p.contains("vdd")
 }
 
+fn query_active_display_paths() -> Result<Vec<DISPLAYCONFIG_PATH_INFO>, VddError> {
+    loop {
+        let mut path_count = 0u32;
+        let mut mode_count = 0u32;
+        let sz_err = unsafe {
+            GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut path_count, &mut mode_count)
+        };
+        if sz_err != ERROR_SUCCESS {
+            return Err(VddError::DisplayConfig(format!(
+                "GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS) returned {}",
+                sz_err.0
+            )));
+        }
+        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); path_count as usize];
+        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); mode_count as usize];
+        let q_err = unsafe {
+            QueryDisplayConfig(
+                QDC_ONLY_ACTIVE_PATHS,
+                &mut path_count,
+                paths.as_mut_ptr(),
+                &mut mode_count,
+                modes.as_mut_ptr(),
+                None,
+            )
+        };
+        if q_err == ERROR_INSUFFICIENT_BUFFER {
+            continue;
+        }
+        if q_err != ERROR_SUCCESS {
+            return Err(VddError::DisplayConfig(format!(
+                "QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS) returned {}",
+                q_err.0
+            )));
+        }
+        paths.truncate(path_count as usize);
+        return Ok(paths);
+    }
+}
+
 /// Return normalized (ASCII-uppercase) GDI device names (e.g. `\\.\DISPLAY28`)
 /// for all currently active CCD paths whose target matches [`looks_like_vdd_target`].
 fn active_vdd_gdi_device_names() -> HashSet<String> {
-    let mut path_count = 0u32;
-    let mut mode_count = 0u32;
-    if unsafe {
-        GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut path_count, &mut mode_count)
-    } != ERROR_SUCCESS
-    {
+    let Ok(paths) = query_active_display_paths() else {
         return HashSet::new();
-    }
-    let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); path_count as usize];
-    let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); mode_count as usize];
-    if unsafe {
-        QueryDisplayConfig(
-            QDC_ONLY_ACTIVE_PATHS,
-            &mut path_count,
-            paths.as_mut_ptr(),
-            &mut mode_count,
-            modes.as_mut_ptr(),
-            None,
-        )
-    } != ERROR_SUCCESS
-    {
-        return HashSet::new();
-    }
-    paths.truncate(path_count as usize);
+    };
 
     let mut names = HashSet::new();
     for p in &paths {
@@ -1031,11 +1129,15 @@ const DISABLE_POST_DETACH_SETTLE: Duration = Duration::from_millis(200);
 fn settle_after_disable(baseline_keys: Option<&[String]>) {
     let deadline = Instant::now() + DISABLE_SETTLE_TIMEOUT;
     loop {
+        let vdd_gdi_names = active_vdd_gdi_device_names();
         let dxgi_settled = match create_dxgi_factory().and_then(|f| monitors::enumerate(&f)) {
-            Ok(mons) => !has_unsettled_virtual_monitor(&mons, baseline_keys),
+            Ok(mons) => !has_unsettled_virtual_monitor(&mons, &vdd_gdi_names, baseline_keys),
             Err(_) => false,
         };
-        let ccd_settled = !has_active_vdd_display_path();
+        let ccd_settled = match has_active_vdd_display_path() {
+            Ok(active) => !active,
+            Err(_) => false,
+        };
 
         if dxgi_settled && ccd_settled {
             std::thread::sleep(DISABLE_POST_DETACH_SETTLE);
@@ -1052,12 +1154,19 @@ fn settle_after_disable(baseline_keys: Option<&[String]>) {
     }
 }
 
-fn has_unsettled_virtual_monitor(mons: &[MonitorInfo], baseline_keys: Option<&[String]>) -> bool {
+fn has_unsettled_virtual_monitor(
+    mons: &[MonitorInfo],
+    vdd_gdi_names: &HashSet<String>,
+    baseline_keys: Option<&[String]>,
+) -> bool {
     mons.iter().any(|m| {
         if !m.attached_to_desktop || m.adapter_is_software {
             return false;
         }
         if m.looks_virtual {
+            return true;
+        }
+        if vdd_gdi_names.contains(&normalize_gdi_device_name(&m.device_name)) {
             return true;
         }
         baseline_keys
@@ -1066,35 +1175,12 @@ fn has_unsettled_virtual_monitor(mons: &[MonitorInfo], baseline_keys: Option<&[S
     })
 }
 
-fn has_active_vdd_display_path() -> bool {
-    let mut path_count = 0u32;
-    let mut mode_count = 0u32;
-    if unsafe {
-        GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut path_count, &mut mode_count)
-    } != ERROR_SUCCESS
-    {
-        return false;
-    }
-    let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); path_count as usize];
-    let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); mode_count as usize];
-    if unsafe {
-        QueryDisplayConfig(
-            QDC_ONLY_ACTIVE_PATHS,
-            &mut path_count,
-            paths.as_mut_ptr(),
-            &mut mode_count,
-            modes.as_mut_ptr(),
-            None,
-        )
-    } != ERROR_SUCCESS
-    {
-        return false;
-    }
-    paths.truncate(path_count as usize);
-    paths.iter().any(|p| {
+fn has_active_vdd_display_path() -> Result<bool, VddError> {
+    let paths = query_active_display_paths()?;
+    Ok(paths.iter().any(|p| {
         let (friendly, dev_path) = query_target_names(p);
         looks_like_vdd_target(&friendly, &dev_path)
-    })
+    }))
 }
 
 /// Flag sets for the extend request, tried in order. Windows 10 rejects
@@ -1172,8 +1258,11 @@ pub fn force_monitor_mode(
     devmode.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
     devmode.dmPelsWidth = width;
     devmode.dmPelsHeight = height;
-    devmode.dmDisplayFrequency = refresh_hz;
-    devmode.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
+    devmode.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT;
+    if refresh_hz > 0 {
+        devmode.dmDisplayFrequency = refresh_hz;
+        devmode.dmFields |= DM_DISPLAYFREQUENCY;
+    }
 
     let wide: Vec<u16> = device_name
         .encode_utf16()
@@ -1312,10 +1401,10 @@ pub fn helper_main(args: &[String]) -> ExitCode {
                 log.append(&format!("devcon {action} OK"));
                 ExitCode::SUCCESS
             }
-            // devcon's exit code 1 means "reboot required" but the
-            // device is registered + driver loaded — treat as success
-            // for our purposes (IDDCx targets attach without reboot).
-            Ok(s) if s.code() == Some(1) => {
+            // devcon's exit code 1 means "reboot required" (only applies to
+            // `uninstall`, which invokes devcon; for `install`, PowerShell
+            // uses exit code 1 for real failures).
+            Ok(s) if action == "uninstall" && s.code() == Some(1) => {
                 log.append(&format!(
                     "devcon {action} OK (reboot recommended; ignoring)"
                 ));
@@ -1471,13 +1560,17 @@ fn resident_helper_main(
     // forever and re-enables on every reboot (issue #22).
     use windows::Win32::Foundation::{STILL_ACTIVE, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT};
     use windows::Win32::System::Threading::{
-        GetExitCodeProcess, OpenProcess, WaitForMultipleObjects, INFINITE,
+        GetExitCodeProcess, OpenProcess, WaitForMultipleObjects,
         PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
     };
     let parent_access = PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION;
-    let parent_handle = unsafe { OpenProcess(parent_access, false, parent_pid) };
+    let parent_handle = (parent_pid != 0)
+        .then(|| unsafe { OpenProcess(parent_access, false, parent_pid) })
+        .transpose()
+        .ok()
+        .flatten();
     let trigger = match parent_handle {
-        Ok(h) if !h.is_invalid() => {
+        Some(h) if !h.is_invalid() => {
             let mut last_exit_code: u32 = STILL_ACTIVE.0 as u32;
             let trigger = loop {
                 let waitables = [stop_evt, h];
@@ -1518,11 +1611,9 @@ fn resident_helper_main(
         }
         _ => {
             log.append(&format!(
-                "OpenProcess({parent_pid}) failed; waiting on stop event only"
+                "OpenProcess({parent_pid}) failed (parent likely already exited); tearing down immediately"
             ));
-            use windows::Win32::System::Threading::WaitForSingleObject;
-            let _ = unsafe { WaitForSingleObject(stop_evt, INFINITE) };
-            0
+            1
         }
     };
     match trigger {
@@ -1626,7 +1717,11 @@ fn spawn_resident_helper(instance_id: &str) -> Result<ResidentHelper, VddError> 
     // enabled until next reboot.
     let exe_w = wide_z(exe.as_os_str());
     let parent_pid = pid;
-    let params = format!("--vdd-helper resident \"{instance_id}\" \"{event_base}\" {parent_pid}");
+    let params = format!(
+        "--vdd-helper resident {} {} {parent_pid}",
+        quote_win_arg(instance_id),
+        quote_win_arg(&event_base)
+    );
     let params_w = wide_z(&params);
     let verb_w = wide_z("runas");
     let mut sei = SHELLEXECUTEINFOW {
@@ -1675,6 +1770,12 @@ fn spawn_resident_helper(instance_id: &str) -> Result<ResidentHelper, VddError> 
         // The helper exited before the device came up (it reports why in
         // its exit code), or we timed out.
         let exited = unsafe { WaitForSingleObject(process, 0) } == WAIT_OBJECT_0;
+        if !exited {
+            // Signal teardown so a slow helper does not stay alive and orphan
+            // the enabled VDD after we return an error.
+            let _ = unsafe { SetEvent(stop_evt) };
+            let _ = unsafe { WaitForSingleObject(process, 2000) };
+        }
         let mut code: u32 = 0;
         let _ =
             unsafe { windows::Win32::System::Threading::GetExitCodeProcess(process, &mut code) };
@@ -1812,8 +1913,20 @@ fn enumerate_display_devices() -> Result<Vec<DiscoveredDevice>, VddError> {
 fn get_instance_id(info_set: HDEVINFO, data: &SP_DEVINFO_DATA) -> Result<String, VddError> {
     let mut buf = vec![0u16; 512];
     let mut required: u32 = 0;
-    unsafe {
-        SetupDiGetDeviceInstanceIdW(info_set, data, Some(&mut buf), Some(&mut required))?;
+    loop {
+        let res = unsafe {
+            SetupDiGetDeviceInstanceIdW(info_set, data, Some(&mut buf), Some(&mut required))
+        };
+        match res {
+            Ok(()) => break,
+            Err(e)
+                if e.code() == ERROR_INSUFFICIENT_BUFFER.to_hresult()
+                    && (required as usize) > buf.len() =>
+            {
+                buf.resize(required as usize, 0);
+            }
+            Err(e) => return Err(VddError::Win32(e)),
+        }
     }
     let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
     Ok(String::from_utf16_lossy(&buf[..len]))
@@ -1827,15 +1940,27 @@ fn get_string_property(
     let mut buf = vec![0u8; 1024];
     let mut required: u32 = 0;
     let mut prop_type: u32 = 0;
-    unsafe {
-        SetupDiGetDeviceRegistryPropertyW(
-            info_set,
-            data,
-            prop,
-            Some(&mut prop_type),
-            Some(&mut buf),
-            Some(&mut required),
-        )?;
+    loop {
+        let res = unsafe {
+            SetupDiGetDeviceRegistryPropertyW(
+                info_set,
+                data,
+                prop,
+                Some(&mut prop_type),
+                Some(&mut buf),
+                Some(&mut required),
+            )
+        };
+        match res {
+            Ok(()) => break,
+            Err(e)
+                if e.code() == ERROR_INSUFFICIENT_BUFFER.to_hresult()
+                    && (required as usize) > buf.len() =>
+            {
+                buf.resize(required as usize, 0);
+            }
+            Err(e) => return Err(VddError::Win32(e)),
+        }
     }
     let len_bytes = (required as usize).min(buf.len());
     let u16_len = len_bytes / 2;
@@ -2065,16 +2190,16 @@ fn is_process_elevated() -> bool {
 }
 
 /// Install the bundled Virtual Display Driver. Spawns the elevated
-/// helper with `--vdd-helper install <inf-path>` which calls
-/// `pnputil /add-driver <inf> /install`. One UAC prompt; returns when
-/// the install is complete (or errors out).
+/// helper with `--vdd-helper install <inf-path>` which runs the bundled
+/// `install-vdd.ps1` next to the INF. One UAC prompt; returns when the
+/// install is complete (or errors out).
 pub fn install_driver(inf_path: &std::path::Path) -> Result<(), VddError> {
     let s = inf_path.to_string_lossy();
     run_helper_elevated("install", &s)
 }
 
-/// Uninstall the VDD via pnputil. `inf_path` is the same .inf used
-/// during install (or its OEM-renamed twin in `%WINDIR%\INF`).
+/// Uninstall the VDD via the bundled `devcon.exe remove Root\MttVDD`
+/// located next to `inf_path`.
 pub fn uninstall_driver(inf_path: &std::path::Path) -> Result<(), VddError> {
     let s = inf_path.to_string_lossy();
     run_helper_elevated("uninstall", &s)
@@ -2091,7 +2216,7 @@ fn run_helper_elevated(action: &str, instance_id: &str) -> Result<(), VddError> 
     // Quote the instance id because it can contain backslashes (spaces
     // are unlikely but quoting is harmless).
     let exe_w = wide_z(exe.as_os_str());
-    let params = format!("--vdd-helper {action} \"{instance_id}\"");
+    let params = format!("--vdd-helper {action} {}", quote_win_arg(instance_id));
     let params_w = wide_z(&params);
     let verb_w = wide_z("runas");
 
@@ -2116,11 +2241,30 @@ fn run_helper_elevated(action: &str, instance_id: &str) -> Result<(), VddError> 
             "ShellExecuteExW returned no process handle (likely user clicked No on UAC)".into(),
         ));
     }
-    use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject, INFINITE};
-    let _ = unsafe { WaitForSingleObject(process, INFINITE) };
+    use windows::Win32::Foundation::WAIT_OBJECT_0;
+    use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
+    let timeout_ms = if action == "install" || action == "uninstall" {
+        60_000
+    } else {
+        30_000
+    };
+    let wait = unsafe { WaitForSingleObject(process, timeout_ms) };
+    if wait != WAIT_OBJECT_0 {
+        let _ = unsafe { CloseHandle(process) };
+        return Err(VddError::ShellExecute(format!(
+            "elevated helper ({action}) did not finish within {}s (wait=0x{:08x})",
+            timeout_ms / 1000,
+            wait.0
+        )));
+    }
     let mut code: u32 = 0;
-    let _ = unsafe { GetExitCodeProcess(process, &mut code) };
+    let exit_res = unsafe { GetExitCodeProcess(process, &mut code) };
     let _ = unsafe { CloseHandle(process) };
+    if let Err(e) = exit_res {
+        return Err(VddError::ShellExecute(format!(
+            "GetExitCodeProcess({action}) failed: {e}"
+        )));
+    }
     if code == 0 {
         Ok(())
     } else {
@@ -2128,6 +2272,36 @@ fn run_helper_elevated(action: &str, instance_id: &str) -> Result<(), VddError> 
             code: Some(code as i32),
         })
     }
+}
+
+/// Quote an argument for Windows `CommandLineToArgvW` parsing (handles spaces,
+/// embedded quotes, and trailing backslashes cleanly).
+fn quote_win_arg(arg: &str) -> String {
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        if ch == '\\' {
+            backslashes += 1;
+        } else if ch == '"' {
+            for _ in 0..(backslashes * 2 + 1) {
+                out.push('\\');
+            }
+            out.push('"');
+            backslashes = 0;
+        } else {
+            for _ in 0..backslashes {
+                out.push('\\');
+            }
+            backslashes = 0;
+            out.push(ch);
+        }
+    }
+    for _ in 0..(backslashes * 2) {
+        out.push('\\');
+    }
+    out.push('"');
+    out
 }
 
 #[cfg(test)]
@@ -2312,9 +2486,14 @@ mod tests {
         let baseline = vec![monitor_key(&physical)];
         assert!(has_unsettled_virtual_monitor(
             &[physical.clone(), vdd],
+            &HashSet::new(),
             Some(&baseline)
         ));
-        assert!(!has_unsettled_virtual_monitor(&[physical], Some(&baseline)));
+        assert!(!has_unsettled_virtual_monitor(
+            &[physical],
+            &HashSet::new(),
+            Some(&baseline)
+        ));
     }
 
     #[test]

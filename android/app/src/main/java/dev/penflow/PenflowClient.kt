@@ -2,7 +2,6 @@ package dev.penflow
 
 import android.net.LocalSocket
 import android.net.LocalSocketAddress
-import android.os.SystemClock
 import android.util.Log
 import android.view.Surface
 import kotlinx.coroutines.CoroutineScope
@@ -15,8 +14,14 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import java.io.BufferedInputStream
 import java.io.DataInputStream
 import java.io.DataOutputStream
+import java.io.IOException
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Owns the local-abstract socket to the PC server and pumps:
@@ -48,16 +53,8 @@ class PenflowClient(
             CoroutineExceptionHandler { _, t -> Log.e(TAG, "uncaught in client scope", t) }
     )
 
-    /** True only while a session is up; input arriving otherwise is dropped
-     *  instead of being queued and replayed into the next session. */
-    @Volatile private var sessionLive = false
-    private var socket: LocalSocket? = null
-    private var output: DataOutputStream? = null
-    /** The session's decoder. Null in screen-off sessions and while the
-     *  tablet's screen is off (no surface to render to). Swapped under
-     *  [decoderLock] so a frame is never fed to a decoder being stopped. */
-    @Volatile private var decoder: VideoDecoder? = null
     private val decoderLock = Any()
+    private val stateLock = Any()
     /** What a new decoder for the current session needs; null in screen-off
      *  sessions. Kept so the decoder can be recreated when the surface
      *  comes back after the tablet's screen was off. */
@@ -65,16 +62,31 @@ class PenflowClient(
         val width: Int, val height: Int, val fps: Int, val codec: Byte,
         val csd0: ByteArray, val out: DataOutputStream,
     )
-    @Volatile private var videoParams: VideoParams? = null
+    private class Session(
+        val id: Long,
+        val socket: LocalSocket,
+        val output: DataOutputStream,
+        val sendMutex: Mutex = Mutex(),
+        val live: AtomicBoolean = AtomicBoolean(false),
+        val keyframePending: AtomicBoolean = AtomicBoolean(false),
+        @Volatile var hasKeyframeRequest: Boolean = false,
+        @Volatile var lastKeyframeRequestNs: Long = 0L,
+        @Volatile var videoParams: VideoParams? = null,
+        @Volatile var decoder: VideoDecoder? = null,
+        @Volatile var readerJob: Job? = null,
+        @Volatile var timeSyncJob: Job? = null,
+        @Volatile var penSendJob: Job? = null,
+        @Volatile var touchSendJob: Job? = null,
+        @Volatile var keyframeJob: Job? = null,
+    )
+    private val sessionSeq = AtomicLong(0L)
+    private val connectGen = AtomicLong(0L)
+    @Volatile private var activeSession: Session? = null
+    private var disconnectedEmitted = true
     /** Pending [disconnectAfter]. */
     private var idleDisconnectJob: Job? = null
-    private val sendMutex = Mutex()
 
     private var connectJob: Job? = null
-    private var readerJob: Job? = null
-    private var timeSyncJob: Job? = null
-    private var penSendJob: Job? = null
-    private var touchSendJob: Job? = null
     private val timeSync = TimeSync()
     /** Set to true by the public `disconnect()` so the reconnect loop
      *  in `connect()` knows to bail out of its retry cycle. Reset by a
@@ -134,71 +146,155 @@ class PenflowClient(
      * comes back.
      */
     fun connect(deviceCaps: DeviceCaps) {
-        stopRequested = false
-        connectJob?.cancel()
-        connectJob = scope.launch {
+        val myGen: Long
+        val oldJob: Job?
+        synchronized(stateLock) {
+            myGen = connectGen.incrementAndGet()
+            stopRequested = false
+            oldJob = connectJob
+            connectJob = null
+        }
+        oldJob?.cancel()
+        val newJob = scope.launch {
             var backoffMs = 500L
-            while (!stopRequested) {
+            while (!stopRequested && connectGen.get() == myGen) {
+                var sock: LocalSocket? = null
+                var session: Session? = null
                 try {
-                    onState(State.Connecting)
-                    val sock = LocalSocket().apply {
+                    emitState(myGen, State.Connecting)
+                    val s = LocalSocket()
+                    sock = s
+                    s.apply {
                         connect(
                             LocalSocketAddress(abstractName, LocalSocketAddress.Namespace.ABSTRACT)
                         )
+                        // Large kernel receive buffer absorbs high-bitrate IDR bursts
+                        // over ADB USB without back-pressuring the PC sender.
+                        runCatching { receiveBufferSize = SOCKET_RECV_BUF_BYTES }
+                        runCatching { sendBufferSize = SOCKET_SEND_BUF_BYTES }
                     }
-                    socket = sock
-                    val out = DataOutputStream(sock.outputStream)
-                    val input = DataInputStream(sock.inputStream)
-                    output = out
+                    val out = DataOutputStream(s.outputStream)
+                    // BufferedInputStream collapses tiny header reads (1B type, 4B len,
+                    // 8B pts, etc.) into bulk kernel reads off the LocalSocket.
+                    val input = DataInputStream(BufferedInputStream(s.inputStream, STREAM_READ_BUF_BYTES))
+                    val created = Session(sessionSeq.incrementAndGet(), s, out)
+                    val installed = synchronized(stateLock) {
+                        if (stopRequested || connectGen.get() != myGen) {
+                            false
+                        } else {
+                            activeSession = created
+                            true
+                        }
+                    }
+                    if (!installed) {
+                        runCatching { s.close() }
+                        break
+                    }
+                    session = created
+                    sock = null
                     // handshakeAndPump returns when the session ends
                     // (clean disconnect or read-loop EOF/error).
-                    handshakeAndPump(input, out, deviceCaps)
+                    handshakeAndPump(created, myGen, input, deviceCaps)
                     // Steady connect → reset backoff on next attempt.
                     backoffMs = 500L
                 } catch (e: kotlinx.coroutines.CancellationException) {
                     throw e
                 } catch (t: Throwable) {
                     Log.w(TAG, "session ended (${t.javaClass.simpleName}: ${t.message}); will retry")
+                } finally {
+                    runCatching { sock?.close() }
+                    if (session != null) {
+                        cleanupSessionState(session)
+                    }
                 }
-                cleanupSessionState()
-                if (stopRequested) break
-                onState(State.Disconnected)
+                if (stopRequested || connectGen.get() != myGen) break
+                emitDisconnectedOnce(myGen)
                 kotlinx.coroutines.delay(backoffMs)
                 backoffMs = (backoffMs * 2).coerceAtMost(5000L)
             }
-            onState(State.Disconnected)
+            emitDisconnectedOnce(myGen)
+        }
+        synchronized(stateLock) {
+            if (connectGen.get() == myGen) {
+                connectJob = newJob
+            } else {
+                newJob.cancel()
+            }
         }
     }
 
     /** Tear down per-session jobs / streams without exiting the
      *  reconnect loop. Safe to call multiple times. */
-    private fun cleanupSessionState() {
-        sessionLive = false
-        touchSendJob?.cancel(); touchSendJob = null
-        penSendJob?.cancel(); penSendJob = null
-        timeSyncJob?.cancel(); timeSyncJob = null
-        readerJob?.cancel(); readerJob = null
-        try { socket?.close() } catch (_: Throwable) {}
-        socket = null
-        output = null
+    private fun cleanupSessionState(session: Session) {
+        session.live.set(false)
+        val isCurrent = synchronized(stateLock) {
+            if (activeSession === session) {
+                activeSession = null
+                true
+            } else {
+                false
+            }
+        }
+        session.keyframeJob?.cancel(); session.keyframeJob = null
+        session.touchSendJob?.cancel(); session.touchSendJob = null
+        session.penSendJob?.cancel(); session.penSendJob = null
+        session.timeSyncJob?.cancel(); session.timeSyncJob = null
+        session.readerJob?.cancel(); session.readerJob = null
+        try { session.socket.close() } catch (_: Throwable) {}
         synchronized(decoderLock) {
-            videoParams = null
-            decoder?.stop()
-            decoder = null
+            session.videoParams = null
+            session.decoder?.stop()
+            session.decoder = null
+        }
+        if (isCurrent) {
+            pendingFrameSamples.clear()
         }
     }
 
+    private fun closeSessionSocket(session: Session) {
+        try { session.socket.close() } catch (_: Throwable) {}
+    }
+
+    private fun emitState(gen: Long, state: State) {
+        val emit = synchronized(stateLock) {
+            if (connectGen.get() != gen) {
+                false
+            } else {
+                disconnectedEmitted = state is State.Disconnected
+                true
+            }
+        }
+        if (emit) onState(state)
+    }
+
+    private fun emitDisconnectedOnce(gen: Long? = null) {
+        val emit = synchronized(stateLock) {
+            if (gen != null && connectGen.get() != gen) {
+                false
+            } else if (disconnectedEmitted) {
+                false
+            } else {
+                disconnectedEmitted = true
+                true
+            }
+        }
+        if (emit) onState(State.Disconnected)
+    }
+
     private suspend fun handshakeAndPump(
+        session: Session,
+        gen: Long,
         input: DataInputStream,
-        out: DataOutputStream,
         deviceCaps: DeviceCaps,
     ) {
+        val out = session.output
         // Drop any sliding-window state from the previous session. The
         // PC-side server may be a fresh process with a rebased monotonic
         // clock, in which case carrying over offsets from before would
         // make `net` metrics wildly wrong until the old samples aged
         // out of the window.
         timeSync.reset()
+        pendingFrameSamples.clear()
 
         // 1. send HELLO_ANDROID
                 Protocol.sendMsg(
@@ -258,27 +354,44 @@ class PenflowClient(
                 }
 
                 // 4. start the decoder, unless screen_off (no video coming).
-                //    Without a surface (the session came up while the
-                //    tablet's screen is off) it is created once the surface
-                //    is back (onSurfaceReady).
+                //    If no surface is ready yet, proceed immediately so we
+                //    don't stall the handshake/idle timer; onSurfaceReady
+                //    (or the post-live recheck below) attaches it.
                 if (screenOff) {
                     Log.i(TAG, "screen_off — skipping decoder, panel is input-only")
                 } else {
                     val params = VideoParams(hello.width, hello.height, hello.fps, hello.codec, csd0!!, out)
-                    videoParams = params
-                    val surface = waitForSurface()
-                    if (surface == null) {
+                    session.videoParams = params
+                    val surface = surfaceProvider()
+                    if (surface == null || !surface.isValid) {
                         Log.i(TAG, "no surface yet; the decoder starts when it appears")
                     } else {
-                        synchronized(decoderLock) { decoder = makeDecoder(params, surface) }
+                        val created = makeDecoder(session, params, surface)
+                        val installed = synchronized(decoderLock) {
+                            if (activeSession === session && session.videoParams === params && session.decoder == null) {
+                                session.decoder = created
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        if (!installed) created.stop()
                     }
                 }
                 // Anything queued before this session (e.g. strokes drawn
                 // while disconnected) must not be replayed into it.
                 while (penChannel.tryReceive().isSuccess) { }
                 while (touchChannel.tryReceive().isSuccess) { }
-                sessionLive = true
-                onState(State.Connected(hello.width, hello.height, hello.fps))
+                session.live.set(true)
+                // Close the race where a surface became ready right before live=true.
+                val paramsAfterLive = session.videoParams
+                if (!screenOff && paramsAfterLive != null && session.decoder == null) {
+                    val lateSurface = surfaceProvider()
+                    if (lateSurface != null && lateSurface.isValid) {
+                        attachDecoderIfMissing(session, paramsAfterLive, lateSurface)
+                    }
+                }
+                emitState(gen, State.Connected(hello.width, hello.height, hello.fps))
 
                 // 5. read frames forever (this is the session lifetime —
                 //    we await the read loop so handshakeAndPump only
@@ -289,23 +402,23 @@ class PenflowClient(
                     // EOF / socket errors end the session (the reconnect
                     // loop takes over); they must not escape the coroutine.
                     try {
-                        readLoop(input)
+                        readLoop(session, gen, input)
                     } catch (e: kotlinx.coroutines.CancellationException) {
                         throw e
                     } catch (t: Throwable) {
                         Log.i(TAG, "read loop ended: ${t.javaClass.simpleName}: ${t.message}")
                     }
                 }
-                readerJob = rJob
+                session.readerJob = rJob
 
                 // 6. start periodic time-sync ping (1 Hz)
-                timeSyncJob = scope.launch { timeSyncLoop(out) }
+                session.timeSyncJob = scope.launch { timeSyncLoop(session) }
 
                 // 7. single-consumer pen-event sender (preserves FIFO order)
-                penSendJob = scope.launch { penSendLoop(out) }
+                session.penSendJob = scope.launch { penSendLoop(session) }
 
                 // 8. single-consumer touch sender
-                touchSendJob = scope.launch { touchSendLoop(out) }
+                session.touchSendJob = scope.launch { touchSendLoop(session) }
 
                 // Block until the read loop ends (PC closed connection,
                 // EOF, decode error, or it was canceled). The auxiliary
@@ -317,8 +430,12 @@ class PenflowClient(
     /** The PC restarted capture (the display changed, or capture or the
      *  encoder failed) and sends a new stream on the same connection:
      *  replace the decoder. A keyframe follows the config. */
-    private fun startNewStream(hello: Protocol.HelloPc?, csd0: ByteArray) {
-        val old = videoParams ?: run {
+    private fun startNewStream(session: Session, gen: Long, hello: Protocol.HelloPc?, csd0: ByteArray) {
+        if (csd0.isEmpty()) {
+            Log.w(TAG, "VIDEO_CONFIG had empty csd-0; ignoring")
+            return
+        }
+        val old = session.videoParams ?: run {
             Log.w(TAG, "VIDEO_CONFIG in a screen-off session; ignoring")
             return
         }
@@ -327,84 +444,93 @@ class PenflowClient(
             hello?.fps ?: old.fps, hello?.codec ?: old.codec, csd0, old.out,
         )
         Log.i(TAG, "new stream ${params.width}x${params.height}@${params.fps} codec=${params.codec}")
-        videoParams = params
+        pendingFrameSamples.clear()
         synchronized(decoderLock) {
-            decoder?.stop()
-            decoder = null
-            val surface = surfaceProvider()
-            if (surface != null && surface.isValid) {
-                decoder = try {
-                    makeDecoder(params, surface)
-                } catch (t: Throwable) {
-                    Log.w(TAG, "starting the decoder for the new stream failed: $t")
-                    null
+            session.videoParams = params
+            session.decoder?.stop()
+            session.decoder = null
+        }
+        val surface = surfaceProvider()
+        if (surface != null && surface.isValid) {
+            val created = try {
+                makeDecoder(session, params, surface)
+            } catch (t: Throwable) {
+                Log.w(TAG, "starting the decoder for the new stream failed: $t; reconnecting")
+                closeSessionSocket(session)
+                return
+            }
+            val installed = synchronized(decoderLock) {
+                if (activeSession === session && session.videoParams === params && session.decoder == null) {
+                    session.decoder = created
+                    true
+                } else {
+                    false
                 }
             }
+            if (!installed) created.stop()
         }
-        onState(State.Connected(params.width, params.height, params.fps))
+        emitState(gen, State.Connected(params.width, params.height, params.fps))
     }
 
-    private suspend fun waitForSurface(): Surface? {
-        // Spin until the SurfaceView has produced a surface. This usually
-        // resolves in a few frames; the activity creates it eagerly. None
-        // within 5 s: the tablet's screen is off.
-        for (i in 0 until 200) {
-            val s = surfaceProvider()
-            if (s != null && s.isValid) return s
-            kotlinx.coroutines.delay(25)
+    private fun attachDecoderIfMissing(session: Session, p: VideoParams, surface: Surface) {
+        val created = try {
+            makeDecoder(session, p, surface)
+        } catch (t: Throwable) {
+            Log.w(TAG, "restarting the decoder failed: $t")
+            return
         }
-        return null
+        val started = synchronized(decoderLock) {
+            if (activeSession !== session || session.decoder != null || session.videoParams !== p || !session.live.get()) {
+                false
+            } else {
+                session.decoder = created
+                true
+            }
+        }
+        if (started) {
+            Log.i(TAG, "surface back; video resumed")
+            session.hasKeyframeRequest = false
+            requestKeyframe(session)
+        } else {
+            created.stop()
+        }
     }
 
-    private fun makeDecoder(p: VideoParams, surface: Surface): VideoDecoder =
+    private fun makeDecoder(session: Session, p: VideoParams, surface: Surface): VideoDecoder =
         VideoDecoder(
             p.width, p.height, p.fps, p.codec, surface, p.csd0,
             onDecoded = { presentationTimeUs, decodedNs -> onDecoderFrameDone(presentationTimeUs, decodedNs) },
-            onNeedKeyframe = { requestKeyframe(p.out) },
+            onNeedKeyframe = { requestKeyframe(session) },
             onFatal = { reason ->
                 // Ending the session closes the socket; the
                 // reconnect loop then starts over with a new
                 // decoder and a keyframe.
                 Log.w(TAG, "ending session after decoder failure: $reason")
-                try { socket?.close() } catch (_: Throwable) {}
+                closeSessionSocket(session)
             },
         ).also { it.start() }
 
     /** The video surface is gone (the tablet's screen turned off). Stop the
      *  decoder but keep the session; video arriving meanwhile is dropped. */
     fun onSurfaceLost() {
+        val session = activeSession ?: return
         synchronized(decoderLock) {
-            decoder?.let {
+            session.decoder?.let {
                 Log.i(TAG, "surface gone; pausing video")
                 it.stop()
             }
-            decoder = null
+            session.decoder = null
         }
     }
 
     /** The video surface is back: restart the decoder for the running
      *  session and ask the PC for a keyframe to start from. */
     fun onSurfaceReady(surface: Surface) {
-        val p = videoParams ?: return
+        val session = activeSession ?: return
+        val p = session.videoParams ?: return
         scope.launch {
-            val started = synchronized(decoderLock) {
-                if (decoder != null || videoParams !== p || !sessionLive) {
-                    false
-                } else {
-                    decoder = try {
-                        makeDecoder(p, surface)
-                    } catch (t: Throwable) {
-                        Log.w(TAG, "restarting the decoder failed: $t")
-                        null
-                    }
-                    decoder != null
-                }
-            }
-            if (started) {
-                Log.i(TAG, "surface back; video resumed")
-                lastKeyframeRequestNs = 0
-                requestKeyframe(p.out)
-            }
+            if (!surface.isValid) return@launch
+            attachDecoderIfMissing(session, p, surface)
         }
     }
 
@@ -428,23 +554,28 @@ class PenflowClient(
         idleDisconnectJob = null
     }
 
-    private suspend fun readLoop(input: DataInputStream) {
+    private suspend fun readLoop(session: Session, gen: Long, input: DataInputStream) {
         // A HELLO_PC after the handshake announces a new stream; its
         // VIDEO_CONFIG follows.
         var nextStream: Protocol.HelloPc? = null
+        val ctrlBuf = Protocol.PacketBuffer()
         while (true) {
-            val (type, payload) = Protocol.recvMsg(input)
+            val (type, len) = Protocol.readMsgHeader(input)
             when (type) {
                 Protocol.MSG_VIDEO_FRAME -> {
-                    if (videoParams == null) {
+                    if (session.videoParams == null) {
                         // No decoder in screen_off mode; protocol drift if hit.
-                        Log.w(TAG, "VIDEO_FRAME arrived in screen_off mode; dropping (${payload.size} bytes)")
+                        Log.w(TAG, "VIDEO_FRAME arrived in screen_off mode; dropping ($len bytes)")
+                        Protocol.skipFully(input, len)
                         continue
                     }
-                    // The tablet's screen is off: nothing to render to.
-                    if (decoder == null) continue
+                    // The tablet's screen is off: skip without allocating.
+                    if (session.decoder == null) {
+                        Protocol.skipFully(input, len)
+                        continue
+                    }
+                    val header = Protocol.readVideoFrame(input, len)
                     val recvNs = System.nanoTime()
-                    val header = Protocol.decodeVideoFrame(payload)
                     // Record sample BEFORE feeding the decoder — the codec
                     // callback can fire as soon as feed() returns, and we
                     // want the matching entry already in the map.
@@ -456,94 +587,125 @@ class PenflowClient(
                     }
                     val isKeyframe = (header.flags and Protocol.FRAME_FLAG_KEYFRAME) != 0
                     synchronized(decoderLock) {
-                        decoder?.feed(header.ptsNs, header.coded, isKeyframe)
+                        session.decoder?.feed(header.ptsNs, header.coded, isKeyframe)
                     }
                 }
                 Protocol.MSG_TELEMETRY -> {
-                    hud?.recordServerTelemetry(Protocol.decodeTelemetry(payload))
+                    Protocol.readPayloadInto(input, type, len, ctrlBuf)
+                    hud?.recordServerTelemetry(Protocol.decodeTelemetry(ctrlBuf.data, ctrlBuf.length))
                 }
                 Protocol.MSG_CLIENT_CONFIG -> {
+                    Protocol.readPayloadInto(input, type, len, ctrlBuf)
                     try {
-                        val cfg = Protocol.decodeClientConfig(payload)
+                        val cfg = Protocol.decodeClientConfig(ctrlBuf.data, ctrlBuf.length)
                         Log.i(TAG, "CLIENT_CONFIG flags=0x${"%08x".format(cfg.flags)} hud=${cfg.hudEnabled} screen_off=${cfg.screenOff}")
+                        if (cfg.screenOff) {
+                            synchronized(decoderLock) {
+                                session.videoParams = null
+                                session.decoder?.stop()
+                                session.decoder = null
+                            }
+                            pendingFrameSamples.clear()
+                        }
                         onClientConfig?.invoke(cfg)
                     } catch (e: Exception) {
                         Log.w(TAG, "CLIENT_CONFIG decode failed: $e (ignoring)")
                     }
                 }
                 Protocol.MSG_TIME_SYNC_RESP -> {
+                    Protocol.readPayloadInto(input, type, len, ctrlBuf)
                     val t4 = System.nanoTime()
-                    val resp = Protocol.decodeTimeSyncResp(payload)
+                    val resp = Protocol.decodeTimeSyncResp(ctrlBuf.data, ctrlBuf.length)
                     timeSync.observe(resp.androidT1Ns, resp.pcT2Ns, resp.pcT3Ns, t4)
                 }
                 Protocol.MSG_HELLO_PC -> {
-                    nextStream = Protocol.decodeHelloPc(payload)
+                    Protocol.readPayloadInto(input, type, len, ctrlBuf)
+                    nextStream = Protocol.decodeHelloPc(ctrlBuf.data, ctrlBuf.length)
                 }
                 Protocol.MSG_VIDEO_CONFIG -> {
+                    val csd0 = ByteArray(len)
+                    if (len > 0) input.readFully(csd0)
                     val hello = nextStream
                     nextStream = null
-                    startNewStream(hello, payload)
+                    startNewStream(session, gen, hello, csd0)
                 }
                 Protocol.MSG_PC_GOODBYE -> {
+                    if (len > 0) Protocol.skipFully(input, len)
                     Log.i(TAG, "PC sent goodbye")
                     return
                 }
                 else -> {
-                    Log.d(TAG, "unhandled msg 0x${"%02x".format(type.toInt() and 0xFF)} len=${payload.size}")
+                    if (len > 0) Protocol.skipFully(input, len)
+                    Log.d(TAG, "unhandled msg 0x${"%02x".format(type.toInt() and 0xFF)} len=$len")
                 }
             }
         }
     }
 
-    private suspend fun timeSyncLoop(out: DataOutputStream) {
+    private suspend fun timeSyncLoop(session: Session) {
         // Burst 5 pings at startup to converge offset quickly, then 1 Hz forever.
         repeat(5) {
-            sendOneSync(out)
+            if (!sendOneSync(session)) return
             kotlinx.coroutines.delay(50)
         }
         while (true) {
-            sendOneSync(out)
+            if (!sendOneSync(session)) return
             kotlinx.coroutines.delay(1000)
         }
     }
-
-    @Volatile
-    private var lastKeyframeRequestNs = 0L
-    @Volatile
-    private var keyframeRequestPending = false
 
     /** Ask the PC for a keyframe, at most every 500 ms. A request inside
      *  that window is sent when it ends instead of being dropped: the
      *  earlier one may have been answered by a keyframe the decoder lost
      *  too, and waiting for the next natural one can take a whole GOP. */
-    private fun requestKeyframe(out: DataOutputStream) {
-        if (keyframeRequestPending) return
-        keyframeRequestPending = true
-        val waitNs = 500_000_000L - (System.nanoTime() - lastKeyframeRequestNs)
-        scope.launch {
-            if (waitNs > 0) kotlinx.coroutines.delay(waitNs / 1_000_000)
-            keyframeRequestPending = false
-            lastKeyframeRequestNs = System.nanoTime()
+    private fun requestKeyframe(session: Session) {
+        if (!session.live.get()) return
+        if (!session.keyframePending.compareAndSet(false, true)) return
+        val waitNs = if (session.hasKeyframeRequest) {
+            500_000_000L - (System.nanoTime() - session.lastKeyframeRequestNs)
+        } else {
+            0L
+        }
+        session.keyframeJob = scope.launch {
             try {
-                sendMutex.withLock {
-                    Protocol.sendMsg(out, Protocol.MSG_REQUEST_IDR, ByteArray(0))
+                if (waitNs > 0) kotlinx.coroutines.delay((waitNs + 999_999L) / 1_000_000L)
+                if (!session.live.get() || activeSession !== session) return@launch
+                session.lastKeyframeRequestNs = System.nanoTime()
+                session.hasKeyframeRequest = true
+                session.sendMutex.withLock {
+                    Protocol.sendMsg(session.output, Protocol.MSG_REQUEST_IDR, ByteArray(0))
                 }
                 Log.i(TAG, "requested a keyframe")
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: IOException) {
+                Log.w(TAG, "keyframe request failed: ${e.message}; closing session")
+                closeSessionSocket(session)
             } catch (t: Throwable) {
                 Log.w(TAG, "keyframe request failed: ${t.message}")
+            } finally {
+                session.keyframePending.set(false)
             }
         }
     }
 
-    private suspend fun sendOneSync(out: DataOutputStream) {
-        val t1 = System.nanoTime()
-        val payload = Protocol.encodeTimeSyncReq(t1)
+    private suspend fun sendOneSync(session: Session): Boolean {
         try {
-            sendMutex.withLock {
-                Protocol.sendMsg(out, Protocol.MSG_TIME_SYNC_REQ, payload)
+            val t1 = System.nanoTime()
+            val payload = Protocol.encodeTimeSyncReq(t1)
+            session.sendMutex.withLock {
+                Protocol.sendMsg(session.output, Protocol.MSG_TIME_SYNC_REQ, payload)
             }
+            return true
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: IOException) {
+            Log.w(TAG, "time-sync send failed; closing session", e)
+            closeSessionSocket(session)
+            return false
         } catch (t: Throwable) {
             Log.w(TAG, "time-sync send failed", t)
+            return true
         }
     }
 
@@ -554,84 +716,133 @@ class PenflowClient(
      * to preserve FIFO order on the wire.
      */
     fun sendPenEvent(s: PenInputCapture.PenSample) {
-        if (!sessionLive) return
+        if (activeSession?.live?.get() != true) return
         val r = penChannel.trySend(s)
         if (r.isFailure) Log.w(TAG, "pen channel rejected sample (closed?)")
     }
 
     /** Called from MotionEvent dispatch thread; just enqueues. */
     fun sendTouchSnapshot(snap: TouchInputCapture.TouchSnapshot) {
-        if (!sessionLive) return
+        if (activeSession?.live?.get() != true) return
         val r = touchChannel.trySend(snap)
         if (r.isFailure) Log.w(TAG, "touch channel rejected snapshot (closed?)")
     }
 
-    private suspend fun touchSendLoop(out: DataOutputStream) {
+    private suspend fun touchSendLoop(session: Session) {
         for (snap in touchChannel) {
-            val payload = Protocol.encodeTouchEvent(snap.tsNs, snap.contacts)
             try {
-                sendMutex.withLock {
-                    Protocol.sendMsg(out, Protocol.MSG_TOUCH_EVENT, payload)
+                val payload = Protocol.encodeTouchEvent(snap.tsNs, snap.contacts)
+                session.sendMutex.withLock {
+                    Protocol.sendMsg(session.output, Protocol.MSG_TOUCH_EVENT, payload)
                 }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: IOException) {
+                Log.w(TAG, "touch send failed; closing session", e)
+                closeSessionSocket(session)
+                return
             } catch (t: Throwable) {
                 Log.w(TAG, "touch send failed", t)
             }
         }
     }
 
-    private suspend fun penSendLoop(out: DataOutputStream) {
-        val batch = java.io.ByteArrayOutputStream()
+    private suspend fun penSendLoop(session: Session) {
+        // Single reusable batch buffer: 0 heap allocations per 240 Hz pen sample.
+        val batchBuf = ByteBuffer.allocate(MAX_PEN_BATCH * Protocol.PEN_EVENT_FRAME_SIZE)
+            .order(ByteOrder.BIG_ENDIAN)
+        val batchBytes = batchBuf.array()
         for (first in penChannel) {
             // Everything already waiting goes out in the same write.
-            batch.reset()
+            batchBuf.clear()
             var s: PenInputCapture.PenSample? = first
             var n = 0
             while (s != null && n < MAX_PEN_BATCH) {
-                batch.write(Protocol.frame(Protocol.MSG_PEN_EVENT, encodePen(s)))
+                val posBefore = batchBuf.position()
+                try {
+                    Protocol.writePenEventFrame(
+                        buf = batchBuf,
+                        tsNs = s.tsNs,
+                        phase = s.phase,
+                        x = s.xNorm,
+                        y = s.yNorm,
+                        pressure = s.pressure,
+                        tiltX = s.tiltX,
+                        tiltY = s.tiltY,
+                        buttonsBitmask = s.buttons,
+                        tool = s.tool,
+                    )
+                } catch (t: Throwable) {
+                    batchBuf.position(posBefore)
+                    Log.w(TAG, "pen encode failed", t)
+                }
                 n++
                 s = if (n < MAX_PEN_BATCH) penChannel.tryReceive().getOrNull() else null
             }
+            val totalBytes = batchBuf.position()
+            if (totalBytes == 0) continue
             try {
-                sendMutex.withLock {
-                    out.write(batch.toByteArray())
-                    out.flush()
+                session.sendMutex.withLock {
+                    session.output.write(batchBytes, 0, totalBytes)
+                    session.output.flush()
                 }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: IOException) {
+                Log.w(TAG, "pen send failed; closing session", e)
+                closeSessionSocket(session)
+                return
             } catch (t: Throwable) {
                 Log.w(TAG, "pen send failed", t)
             }
         }
     }
 
-    private fun encodePen(s: PenInputCapture.PenSample): ByteArray =
-        Protocol.encodePenEvent(
-            tsNs = s.tsNs,
-            phase = s.phase,
-            x = s.xNorm,
-            y = s.yNorm,
-            pressure = s.pressure,
-            tiltX = s.tiltX,
-            tiltY = s.tiltY,
-            buttonsBitmask = s.buttons,
-            tool = s.tool
-        )
-
     fun disconnect() {
+        disconnectInternal(sendGoodbyeAsync = true)
+    }
+
+    private fun disconnectInternal(sendGoodbyeAsync: Boolean) {
         cancelPendingDisconnect()
-        stopRequested = true
-        connectJob?.cancel()
-        connectJob = null
-        try {
-            output?.let {
-                Protocol.sendMsg(it, Protocol.MSG_ANDROID_GOODBYE, ByteArray(0))
-            }
-        } catch (_: Throwable) {
+        val oldJob: Job?
+        val oldSession: Session?
+        synchronized(stateLock) {
+            connectGen.incrementAndGet()
+            stopRequested = true
+            oldJob = connectJob
+            connectJob = null
+            oldSession = activeSession
+            activeSession = null
         }
-        cleanupSessionState()
-        onState(State.Disconnected)
+        oldJob?.cancel()
+        if (oldSession != null) {
+            oldSession.live.set(false)
+            oldSession.keyframeJob?.cancel(); oldSession.keyframeJob = null
+            oldSession.touchSendJob?.cancel(); oldSession.touchSendJob = null
+            oldSession.penSendJob?.cancel(); oldSession.penSendJob = null
+            oldSession.timeSyncJob?.cancel(); oldSession.timeSyncJob = null
+            oldSession.readerJob?.cancel(); oldSession.readerJob = null
+            if (sendGoodbyeAsync) {
+                scope.launch {
+                    try {
+                        oldSession.sendMutex.withLock {
+                            Protocol.sendMsg(oldSession.output, Protocol.MSG_ANDROID_GOODBYE, ByteArray(0))
+                        }
+                    } catch (_: Throwable) {
+                    } finally {
+                        cleanupSessionState(oldSession)
+                    }
+                }
+            } else {
+                cleanupSessionState(oldSession)
+            }
+            pendingFrameSamples.clear()
+        }
+        emitDisconnectedOnce()
     }
 
     fun close() {
-        disconnect()
+        disconnectInternal(sendGoodbyeAsync = false)
         scope.cancel()
     }
 
@@ -651,5 +862,11 @@ class PenflowClient(
         private const val TAG = "PenflowClient"
         /** Pen samples sent in one write at most. */
         private const val MAX_PEN_BATCH = 32
+        /** Kernel socket receive buffer target (4 MiB) for IDR bursts. */
+        private const val SOCKET_RECV_BUF_BYTES = 4 * 1024 * 1024
+        /** Kernel socket send buffer target (256 KiB) for pen/touch streams. */
+        private const val SOCKET_SEND_BUF_BYTES = 256 * 1024
+        /** User-space read buffer size wrapping the LocalSocket input stream. */
+        private const val STREAM_READ_BUF_BYTES = 64 * 1024
     }
 }

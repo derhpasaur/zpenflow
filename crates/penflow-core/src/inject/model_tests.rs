@@ -294,12 +294,17 @@ fn touch_snapshots_diff_into_down_update_up() {
     assert!(m.touch(&[]).is_empty());
 }
 
-/// The gesture's first finger stays primary while it is down; when it
-/// lifts, no other finger takes over (Windows would see a new gesture), and
-/// the next gesture's first finger is primary again.
+/// Synthetic `PT_TOUCH` frames use Win32's expected input flags:
+/// `INRANGE | INCONTACT | CONFIDENCE | (DOWN|UPDATE)` while active,
+/// and bare `UP` on lift (letting Windows manage `NEW`, `FIRSTBUTTON`,
+/// and `PRIMARY`).
 #[test]
-fn the_first_finger_stays_primary_for_the_gesture() {
-    use windows::Win32::UI::Input::Pointer::POINTER_FLAG_PRIMARY;
+fn touch_frames_use_win32_synthetic_flags() {
+    use windows::Win32::UI::Input::Pointer::{
+        POINTER_FLAGS, POINTER_FLAG_CONFIDENCE, POINTER_FLAG_DOWN, POINTER_FLAG_FIRSTBUTTON,
+        POINTER_FLAG_INCONTACT, POINTER_FLAG_INRANGE, POINTER_FLAG_NEW, POINTER_FLAG_PRIMARY,
+        POINTER_FLAG_UP, POINTER_FLAG_UPDATE,
+    };
     let mut m = InputModel::new(PenBackendKind::VMulti);
     let tp = |id| TouchPoint {
         id,
@@ -307,24 +312,38 @@ fn the_first_finger_stays_primary_for_the_gesture() {
         y: 0,
         state: TouchState::Update,
     };
-    let primary = |v: Vec<OsAction>| -> Vec<u32> {
-        match v.as_slice() {
-            [OsAction::SyntheticTouch(f)] => f
-                .iter()
-                .filter(|f| has(f.flags, POINTER_FLAG_PRIMARY))
-                .map(|f| f.id)
-                .collect(),
-            other => panic!("expected one touch batch, got {other:?}"),
-        }
+    let frames = |v: Vec<OsAction>| match v.as_slice() {
+        [OsAction::SyntheticTouch(f)] => f.clone(),
+        other => panic!("expected one touch batch, got {other:?}"),
     };
-    assert_eq!(primary(m.touch(&[tp(7)])), [7]);
-    // A second finger listed first doesn't take the primary flag.
-    assert_eq!(primary(m.touch(&[tp(3), tp(7)])), [7]);
-    // The first finger lifts (its up keeps the flag); nobody takes over.
-    assert_eq!(primary(m.touch(&[tp(3)])), [7]);
-    assert_eq!(primary(m.touch(&[tp(3), tp(4)])), Vec::<u32>::new());
-    m.touch(&[]);
-    assert_eq!(primary(m.touch(&[tp(4)])), [4]);
+    let expected_down =
+        POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_CONFIDENCE | POINTER_FLAG_DOWN;
+    let expected_update = POINTER_FLAG_INRANGE
+        | POINTER_FLAG_INCONTACT
+        | POINTER_FLAG_CONFIDENCE
+        | POINTER_FLAG_UPDATE;
+    let forbidden = POINTER_FLAG_NEW | POINTER_FLAG_FIRSTBUTTON | POINTER_FLAG_PRIMARY;
+
+    let first = frames(m.touch(&[tp(7)]));
+    assert_eq!(first[0].flags, expected_down);
+    assert_eq!(first[0].flags & forbidden, POINTER_FLAGS(0));
+
+    let two = frames(m.touch(&[tp(3), tp(7)]));
+    assert_eq!(two[0].id, 3);
+    assert_eq!(two[0].flags, expected_down);
+    assert_eq!(two[1].id, 7);
+    assert_eq!(two[1].flags, expected_update);
+
+    let lift_one = frames(m.touch(&[tp(3)]));
+    assert_eq!(lift_one[0].id, 3);
+    assert_eq!(lift_one[0].flags, expected_update);
+    assert_eq!(lift_one[1].id, 7);
+    assert_eq!(lift_one[1].flags, POINTER_FLAG_UP);
+
+    let lift_all = frames(m.touch(&[]));
+    assert_eq!(lift_all.len(), 1);
+    assert_eq!(lift_all[0].id, 3);
+    assert_eq!(lift_all[0].flags, POINTER_FLAG_UP);
 }
 
 /// More contacts than the touch device takes are not injected.
@@ -682,7 +701,7 @@ fn vmulti_hold_to_erase_only_erases_on_tip_contact() {
     // 4. Button released while hovering: flushes proximity and returns to normal hover.
     let r = vmulti_reports(&m.pen(&hover(3, 3, 0)));
     assert_eq!(r.len(), 2);
-    assert!(!r[0].in_range && r[0].inverted && !r[0].eraser && !r[0].tip_down);
+    assert!(!r[0].in_range && !r[0].inverted && !r[0].eraser && !r[0].tip_down);
     assert!(r[1].in_range && !r[1].inverted && !r[1].eraser && !r[1].tip_down);
 }
 
@@ -725,7 +744,7 @@ fn vmulti_mid_stroke_eraser_press_and_release_emit_hover_transition() {
     let to_draw = vmulti_reports(&m.pen(&moved(3, 3, 0)));
     assert_eq!(to_draw.len(), 3);
     assert!(
-        !to_draw[0].in_range && !to_draw[0].tip_down && !to_draw[0].eraser && to_draw[0].inverted
+        !to_draw[0].in_range && !to_draw[0].tip_down && !to_draw[0].eraser && !to_draw[0].inverted
     );
     assert_eq!(to_draw[0].pressure, 0);
     assert!(
@@ -777,7 +796,17 @@ fn leaving_proximity_clears_held_eraser() {
 
     let r = vmulti_reports(&run(&mut m, &[hover(0, 0, 1), leave(0, 0, 1)]));
     let last = r.last().unwrap();
-    assert!(!last.in_range && !last.inverted && !last.eraser && !last.tip_down);
+    assert!(!last.in_range && !last.inverted && !last.eraser && !last.tip_down && !last.barrel);
+
+    // Re-entering proximity without the button starts clean (held eraser cleared).
+    let reentry = vmulti_reports(&m.pen(&hover(0, 0, 0)));
+    assert_eq!(reentry.len(), 1);
+    assert!(
+        reentry[0].in_range
+            && !reentry[0].inverted
+            && !reentry[0].eraser
+            && !reentry[0].tip_down
+    );
 }
 
 /// Windows Ink Barrel Switch (HID Usage 0x44): asserted while held in range
@@ -882,7 +911,7 @@ fn vmulti_hover_eraser_toggle_emits_proximity_flush_on_press_and_release() {
     // 5. Release eraser button while hovering: flushes inverted hover, then re-enters normal.
     let r = vmulti_reports(&m.pen(&hover(3, 3, 0)));
     assert_eq!(r.len(), 2);
-    assert!(!r[0].in_range && r[0].inverted && !r[0].eraser && !r[0].tip_down);
+    assert!(!r[0].in_range && !r[0].inverted && !r[0].eraser && !r[0].tip_down);
     assert!(r[1].in_range && !r[1].inverted && !r[1].eraser && !r[1].tip_down);
 }
 

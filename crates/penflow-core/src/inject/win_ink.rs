@@ -30,10 +30,9 @@
 //! a Service-context isolation that strips access to the active console
 //! session's input subsystem.
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Mutex, OnceLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{SetLastError, NO_ERROR, POINT};
 use windows::Win32::UI::Controls::{
     CreateSyntheticPointerDevice, DestroySyntheticPointerDevice, HSYNTHETICPOINTERDEVICE,
@@ -52,12 +51,14 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VIRTUAL_KEY,
 };
 use windows::Win32::UI::Input::Pointer::{
-    InjectSyntheticPointerInput, POINTER_FLAGS, POINTER_INFO, POINTER_PEN_INFO, POINTER_TOUCH_INFO,
+    InjectSyntheticPointerInput, POINTER_FLAGS, POINTER_FLAG_INCONTACT, POINTER_FLAG_INRANGE,
+    POINTER_FLAG_SECONDBUTTON, POINTER_FLAG_UP, POINTER_INFO,
+    POINTER_PEN_INFO, POINTER_TOUCH_INFO,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetSystemMetrics, PEN_FLAG_INVERTED, PEN_MASK_PRESSURE, PEN_MASK_TILT_X, PEN_MASK_TILT_Y,
-    PT_PEN, PT_TOUCH, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-    TOUCH_MASK_NONE,
+    GetSystemMetrics, PEN_FLAG_BARREL, PEN_FLAG_ERASER, PEN_FLAG_INVERTED, PEN_MASK_PRESSURE,
+    PEN_MASK_TILT_X, PEN_MASK_TILT_Y, PT_PEN, PT_TOUCH, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, TOUCH_MASK_CONTACTAREA,
 };
 
 use crate::error::{EngineError, EngineResult};
@@ -66,7 +67,7 @@ use super::binding::{
     MacroStep, MouseButtonKind, PenButtonProfile, MAX_MACRO_DELAY_MS, MAX_MACRO_STEPS,
 };
 use super::model::{
-    InputModel, InputSink, OsAction, PenBackendKind, SyntheticPenFrame, TouchFrame,
+    InputModel, InputSink, OsAction, PenBackendKind, SavedTouch, SyntheticPenFrame, TouchFrame,
 };
 use super::pressure::PressureCurve;
 use super::vmulti::VMultiPen;
@@ -132,7 +133,9 @@ impl InputInjector {
     /// previous profile is released first so it can't get stuck.
     pub fn set_pen_profile(&mut self, profile: PenButtonProfile) {
         let actions = self.model.set_pen_profile(profile);
-        let _ = self.apply(&actions);
+        if let Err(e) = self.apply(&actions) {
+            eprintln!("[inject] releasing previous pen bindings on profile change failed: {e:?}");
+        }
     }
 
     /// Replace the active pen pressure response curve. Takes effect on the
@@ -152,11 +155,17 @@ impl InputInjector {
     pub fn inject_pen(&mut self, sample: &PenSample) -> EngineResult<()> {
         let before = self.model.pen_lifecycle();
         let actions = self.model.pen(sample);
-        let (res, pointer_failed) = self.apply_tracked(&actions);
-        if !pointer_failed {
-            return res;
+        let outcome = self.apply_tracked(&actions);
+        if !outcome.pointer_failed {
+            return outcome.result;
         }
-        self.model.restore_pen_lifecycle(before);
+        if outcome.applied_flush {
+            // Windows already accepted an out-of-range flush frame; do not
+            // restore the pre-flush in-range/contact state.
+            self.model.set_backend(self.model.backend());
+        } else {
+            self.model.restore_pen_lifecycle(before);
+        }
         // The pen device went away for good (VMulti uninstalled or
         // disabled): carry on with the one that is left.
         match self.sink.pen_backend() {
@@ -166,61 +175,122 @@ impl InputInjector {
                     self.model.backend()
                 );
                 self.model.set_backend(now);
+                let reset_lifecycle = self.model.pen_lifecycle();
                 let actions = self.model.pen(sample);
-                let (retry_res, retry_pointer_failed) = self.apply_tracked(&actions);
+                let retry = self.apply_tracked(&actions);
                 // Roll back only if the fallback pointer frame itself failed; a non-pointer
                 // error (e.g. UIPI-blocked SendInput) must not undo a delivered pen frame.
-                if retry_pointer_failed {
-                    self.model.restore_pen_lifecycle(before);
+                if retry.pointer_failed {
+                    if retry.applied_flush {
+                        self.model.set_backend(now);
+                    } else {
+                        self.model.restore_pen_lifecycle(reset_lifecycle);
+                    }
                 }
-                retry_res
+                retry.result
             }
-            _ => res,
+            _ => outcome.result,
         }
     }
 
     /// Inject a multi-touch snapshot (contacts currently down).
     pub fn inject_touch(&mut self, snapshot: &[TouchPoint]) -> EngineResult<()> {
-        let before = self.model.touch_state();
+        let mut synced = self.model.touch_state();
         let actions = self.model.touch(snapshot);
-        let (res, pointer_failed) = self.apply_tracked(&actions);
-        if pointer_failed {
-            self.model.restore_touch_state(before);
+        let outcome = self.apply_tracked(&actions);
+        if outcome.pointer_failed {
+            for frames in actions
+                .iter()
+                .filter_map(|a| match a {
+                    OsAction::SyntheticTouch(frames) => Some(frames),
+                    _ => None,
+                })
+                .take(outcome.applied_touch_batches)
+            {
+                apply_touch_frames_to_saved(&mut synced, frames);
+            }
+            self.model.restore_touch_state(synced);
         }
-        res
+        outcome.result
     }
 
     fn apply(&mut self, actions: &[OsAction]) -> EngineResult<()> {
-        self.apply_tracked(actions).0
+        self.apply_tracked(actions).result
     }
 
     /// Apply a batch front to back. Every action is attempted even if an
     /// earlier one fails (a failed key-down must not swallow the pen frame
-    /// that follows it). Returns the first error and whether a pointer
-    /// frame (pen / touch / VMulti report) was among the failures.
-    fn apply_tracked(&mut self, actions: &[OsAction]) -> (EngineResult<()>, bool) {
+    /// that follows it), except that once a pen frame fails, remaining pen
+    /// frames in the same batch are skipped (and similarly for touch batches)
+    /// to avoid half-transitioned state.
+    fn apply_tracked(&mut self, actions: &[OsAction]) -> ApplyOutcome {
         let mut first_err = None;
         let mut pointer_failed = false;
+        let mut pen_failed = false;
+        let mut touch_failed = false;
+        let mut applied_flush = false;
+        let mut applied_touch_batches = 0usize;
         for a in actions {
-            if let Err(e) = self.sink.apply(a) {
-                pointer_failed |= matches!(
-                    a,
-                    OsAction::SyntheticPen(_)
-                        | OsAction::SyntheticTouch(_)
-                        | OsAction::VMultiPen(_)
-                );
-                if first_err.is_none() {
-                    first_err = Some(e);
+            let is_pen_frame = matches!(a, OsAction::SyntheticPen(_) | OsAction::VMultiPen(_));
+            let is_touch_frame = matches!(a, OsAction::SyntheticTouch(_));
+            if (is_pen_frame && pen_failed) || (is_touch_frame && touch_failed) {
+                continue;
+            }
+            match self.sink.apply(a) {
+                Ok(()) => {
+                    if is_touch_frame {
+                        applied_touch_batches += 1;
+                    }
+                    if matches!(a, OsAction::VMultiPen(r) if !r.in_range)
+                        || matches!(
+                            a,
+                            OsAction::SyntheticPen(f)
+                                if (f.flags & POINTER_FLAG_INRANGE) == POINTER_FLAGS(0)
+                        )
+                    {
+                        applied_flush = true;
+                    }
+                }
+                Err(e) => {
+                    pointer_failed |= is_pen_frame || is_touch_frame;
+                    if is_pen_frame {
+                        pen_failed = true;
+                    }
+                    if is_touch_frame {
+                        touch_failed = true;
+                    }
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
                 }
             }
         }
-        (
-            match first_err {
+        ApplyOutcome {
+            result: match first_err {
                 Some(e) => Err(e),
                 None => Ok(()),
             },
             pointer_failed,
-        )
+            applied_flush,
+            applied_touch_batches,
+        }
+    }
+}
+
+struct ApplyOutcome {
+    result: EngineResult<()>,
+    pointer_failed: bool,
+    applied_flush: bool,
+    applied_touch_batches: usize,
+}
+
+fn apply_touch_frames_to_saved(state: &mut SavedTouch, frames: &[TouchFrame]) {
+    for f in frames {
+        if (f.flags & POINTER_FLAG_UP) != POINTER_FLAGS(0) {
+            state.remove(&f.id);
+        } else {
+            state.insert(f.id, (f.x, f.y));
+        }
     }
 }
 
@@ -321,27 +391,24 @@ impl Win32Sink {
         let Err(first) = v.write_pen(report) else {
             return Ok(());
         };
-        let reopened = VMultiPen::open()
-            .ok()
-            .and_then(|mut v| v.write_pen(report).is_ok().then_some(v));
-        match reopened {
-            Some(v) => {
-                eprintln!("[inject] VMulti write failed ({first}); reopened the device");
-                self.vmulti = Some(v);
-                Ok(())
-            }
-            None => {
-                eprintln!(
-                    "[inject] VMulti write failed ({first}) and the device can't be reopened"
-                );
-                self.vmulti = None;
-                Err(match first {
-                    crate::inject::vmulti::VMultiError::Win32(w)
-                    | crate::inject::vmulti::VMultiError::Rejected(w) => EngineError::Win32(w),
-                    crate::inject::vmulti::VMultiError::NotFound => device_not_connected_error(),
-                })
-            }
-        }
+        let reopen_err = match VMultiPen::open() {
+            Ok(mut v) => match v.write_pen(report) {
+                Ok(()) => {
+                    eprintln!("[inject] VMulti write failed ({first}); reopened the device");
+                    self.vmulti = Some(v);
+                    return Ok(());
+                }
+                Err(e) => format!("retry write failed: {e}"),
+            },
+            Err(e) => format!("reopen failed: {e}"),
+        };
+        eprintln!("[inject] VMulti write failed ({first}) and {reopen_err}");
+        self.vmulti = None;
+        Err(match first {
+            crate::inject::vmulti::VMultiError::Win32(w)
+            | crate::inject::vmulti::VMultiError::Rejected(w) => EngineError::Win32(w),
+            crate::inject::vmulti::VMultiError::NotFound => device_not_connected_error(),
+        })
     }
 }
 
@@ -374,6 +441,7 @@ impl InputSink for Win32Sink {
 
 impl Drop for Win32Sink {
     fn drop(&mut self) {
+        release_stale_pen_sync();
         unsafe {
             DestroySyntheticPointerDevice(self.touch_device);
             if let Some(pen) = self.pen_device {
@@ -391,6 +459,18 @@ fn device_not_connected_error() -> EngineError {
 
 fn inject_pen_frame(device: HSYNTHETICPOINTERDEVICE, f: &SyntheticPenFrame) -> EngineResult<()> {
     let (vx, vy) = virtual_screen_origin();
+    let in_contact = (f.flags & POINTER_FLAG_INCONTACT) != POINTER_FLAGS(0);
+    let barrel = (f.flags & POINTER_FLAG_SECONDBUTTON) != POINTER_FLAGS(0);
+    let mut pen_flags = 0u32;
+    if f.inverted {
+        pen_flags |= PEN_FLAG_INVERTED;
+        if in_contact {
+            pen_flags |= PEN_FLAG_ERASER;
+        }
+    }
+    if barrel {
+        pen_flags |= PEN_FLAG_BARREL;
+    }
     let pen_info = POINTER_PEN_INFO {
         pointerInfo: POINTER_INFO {
             pointerType: PT_PEN,
@@ -402,7 +482,7 @@ fn inject_pen_frame(device: HSYNTHETICPOINTERDEVICE, f: &SyntheticPenFrame) -> E
             },
             ..Default::default()
         },
-        penFlags: if f.inverted { PEN_FLAG_INVERTED } else { 0 },
+        penFlags: pen_flags,
         penMask: PEN_MASK_PRESSURE | PEN_MASK_TILT_X | PEN_MASK_TILT_Y,
         pressure: f.pressure,
         rotation: 0,
@@ -420,13 +500,17 @@ fn inject_touch_frames(device: HSYNTHETICPOINTERDEVICE, frames: &[TouchFrame]) -
     if frames.is_empty() {
         return Ok(());
     }
-    debug_assert!(frames.len() <= MAX_TOUCH_CONTACTS as usize);
+    if frames.len() > MAX_TOUCH_CONTACTS as usize {
+        return Err(EngineError::Win32(windows::core::Error::from(
+            windows::core::HRESULT::from_win32(87),
+        )));
+    }
     // Query once per snapshot so every contact shares the same virtual-screen
     // origin even across mid-session monitor arrangement changes.
-    let (vx, vy) = virtual_screen_origin();
+    let (vx, vy, vw, vh) = virtual_screen_rect();
     let infos: Vec<POINTER_TYPE_INFO> = frames
         .iter()
-        .map(|f| make_touch_info(f.id, f.x, f.y, f.flags, vx, vy))
+        .map(|f| make_touch_info(f.id, f.x, f.y, f.flags, vx, vy, vw, vh))
         .collect();
     unsafe { InjectSyntheticPointerInput(device, &infos).map_err(EngineError::from) }
 }
@@ -490,31 +574,50 @@ fn make_touch_info(
     flags: POINTER_FLAGS,
     vx: i32,
     vy: i32,
+    vw: i32,
+    vh: i32,
 ) -> POINTER_TYPE_INFO {
-    let kx = x - vx;
-    let ky = y - vy;
+    let kx = if vw > 0 {
+        (x - vx).clamp(0, vw - 1)
+    } else {
+        x - vx
+    };
+    let ky = if vh > 0 {
+        (y - vy).clamp(0, vh - 1)
+    } else {
+        y - vy
+    };
+    let is_up = (flags & POINTER_FLAG_UP) != POINTER_FLAGS(0);
+    let (touch_mask, contact_rect) = if is_up {
+        (0, windows::Win32::Foundation::RECT::default())
+    } else {
+        let left = (kx - 4).max(0);
+        let top = (ky - 4).max(0);
+        let right = if vw > 0 { (kx + 4).min(vw) } else { kx + 4 };
+        let bottom = if vh > 0 { (ky + 4).min(vh) } else { ky + 4 };
+        (
+            TOUCH_MASK_CONTACTAREA,
+            windows::Win32::Foundation::RECT {
+                left,
+                top,
+                right,
+                bottom,
+            },
+        )
+    };
     let touch_info = POINTER_TOUCH_INFO {
         pointerInfo: POINTER_INFO {
             pointerType: PT_TOUCH,
             pointerId: id,
             pointerFlags: flags,
             ptPixelLocation: POINT { x: kx, y: ky },
+            ptPixelLocationRaw: POINT { x: kx, y: ky },
             ..Default::default()
         },
         touchFlags: 0,
-        touchMask: TOUCH_MASK_NONE,
-        rcContact: windows::Win32::Foundation::RECT {
-            left: kx,
-            top: ky,
-            right: kx + 1,
-            bottom: ky + 1,
-        },
-        rcContactRaw: windows::Win32::Foundation::RECT {
-            left: kx,
-            top: ky,
-            right: kx + 1,
-            bottom: ky + 1,
-        },
+        touchMask: touch_mask,
+        rcContact: contact_rect,
+        rcContactRaw: contact_rect,
         orientation: 0,
         pressure: 0,
     };
@@ -570,8 +673,7 @@ impl InputSync {
         if down {
             !mine.contains(&vk) && !other.contains(&vk)
         } else {
-            let mine_remaining = mine.iter().filter(|k| **k == vk).count().saturating_sub(1);
-            mine_remaining == 0 && !other.contains(&vk)
+            mine.iter().filter(|k| **k == vk).count() == 1 && !other.contains(&vk)
         }
     }
 
@@ -592,12 +694,7 @@ impl InputSync {
         if down {
             !mine.contains(&kind) && !other.contains(&kind)
         } else {
-            let mine_remaining = mine
-                .iter()
-                .filter(|b| **b == kind)
-                .count()
-                .saturating_sub(1);
-            mine_remaining == 0 && !other.contains(&kind)
+            mine.iter().filter(|b| **b == kind).count() == 1 && !other.contains(&kind)
         }
     }
 
@@ -617,7 +714,8 @@ fn input_sync() -> &'static Mutex<InputSync> {
 }
 
 fn send_single_input(input: INPUT) -> EngineResult<()> {
-    static UIPI_WARNED: AtomicBool = AtomicBool::new(false);
+    const UIPI_WARN_COOLDOWN: Duration = Duration::from_secs(30);
+    static UIPI_LAST_WARN: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
 
     let inputs = [input];
     // Clear any stale last-error from prior Win32 calls on this thread so a
@@ -632,11 +730,16 @@ fn send_single_input(input: INPUT) -> EngineResult<()> {
     let err = windows::core::Error::from_thread();
     let access_denied = windows::core::HRESULT::from_win32(WIN32_ERROR_ACCESS_DENIED);
     if err.code().0 == 0 || err.code() == access_denied {
-        if !UIPI_WARNED.swap(true, Ordering::Relaxed) {
+        let mut last = UIPI_LAST_WARN
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if last.map_or(true, |t| t.elapsed() >= UIPI_WARN_COOLDOWN) {
             eprintln!(
                 "[inject] SendInput returned 0 (blocked by Windows UIPI — an elevated window \
-                 likely has focus); subsequent UIPI blocks will not be logged"
+                 likely has focus); rate-limiting further warnings for 30s"
             );
+            *last = Some(Instant::now());
         }
         return Err(EngineError::Win32(windows::core::Error::from(
             access_denied,
@@ -655,12 +758,9 @@ fn send_key_synced(source: InputSource, vk: VIRTUAL_KEY, down: bool) -> EngineRe
         sync.commit_key(source, vk, true);
         Ok(())
     } else {
+        let res = if emit { send_key_raw(vk, false) } else { Ok(()) };
         sync.commit_key(source, vk, false);
-        if emit {
-            send_key_raw(vk, false)
-        } else {
-            Ok(())
-        }
+        res
     }
 }
 
@@ -678,11 +778,47 @@ fn send_mouse_button_synced(
         sync.commit_button(source, kind, true);
         Ok(())
     } else {
-        sync.commit_button(source, kind, false);
-        if emit {
+        let res = if emit {
             send_mouse_button_raw(kind, false)
         } else {
             Ok(())
+        };
+        sync.commit_button(source, kind, false);
+        res
+    }
+}
+
+/// Best-effort cleanup of any pen keys/buttons left in process-global
+/// `InputSync` after `InputInjector::drop`, so a transient UIPI failure in
+/// one session cannot wedge future sessions. Keys/buttons currently held by
+/// the macro worker are left untouched.
+fn release_stale_pen_sync() {
+    let mut sync = input_sync().lock().unwrap_or_else(|e| e.into_inner());
+    let keys = std::mem::take(&mut sync.pen_keys);
+    let mut released_keys = Vec::new();
+    for vk in keys.into_iter().rev() {
+        if released_keys.contains(&vk) || sync.macro_keys.contains(&vk) {
+            continue;
+        }
+        released_keys.push(vk);
+        if let Err(e) = send_key_raw(vk, false) {
+            eprintln!(
+                "[inject] teardown release for stale pen key 0x{:04X} failed: {e:?}; clearing tracking",
+                vk.0
+            );
+        }
+    }
+    let buttons = std::mem::take(&mut sync.pen_buttons);
+    let mut released_buttons = Vec::new();
+    for kind in buttons.into_iter().rev() {
+        if released_buttons.contains(&kind) || sync.macro_buttons.contains(&kind) {
+            continue;
+        }
+        released_buttons.push(kind);
+        if let Err(e) = send_mouse_button_raw(kind, false) {
+            eprintln!(
+                "[inject] teardown release for stale pen button {kind:?} failed: {e:?}; clearing tracking"
+            );
         }
     }
 }
@@ -720,7 +856,7 @@ fn send_key_raw(vk: VIRTUAL_KEY, down: bool) -> EngineResult<()> {
     send_single_input(input)
 }
 
-/// One `SendInput` mouse-button event for a `Binding::MouseButton`.
+/// One `SendInput` mouse-button event for a `Binding::Mouse`.
 /// HANDOFF §2.3 #4 warned that mouse-button presses get filtered by Windows
 /// Ink during in-stroke pen contact — it's still useful for off-stroke
 /// barrel-button → right-click style mappings (Wacom Cintiq convention).
@@ -773,10 +909,16 @@ fn host_macro_sender() -> &'static mpsc::SyncSender<Vec<MacroStep>> {
 }
 
 fn enqueue_macro(steps: &[MacroStep]) {
-    if let Err(mpsc::TrySendError::Full(_)) = host_macro_sender().try_send(steps.to_vec()) {
-        eprintln!(
-            "[inject] macro queue full ({MAX_QUEUED_MACROS} pending); dropping extra macro trigger"
-        );
+    match host_macro_sender().try_send(steps.to_vec()) {
+        Ok(()) => {}
+        Err(mpsc::TrySendError::Full(_)) => {
+            eprintln!(
+                "[inject] macro queue full ({MAX_QUEUED_MACROS} pending); dropping extra macro trigger"
+            );
+        }
+        Err(mpsc::TrySendError::Disconnected(_)) => {
+            eprintln!("[inject] macro worker thread stopped unexpectedly; dropping macro trigger");
+        }
     }
 }
 
@@ -877,12 +1019,13 @@ fn normalize_absolute_mouse_coord(pos: i32, origin: i32, span: i32) -> i32 {
 
 #[cfg(test)]
 mod tests {
+    use super::super::binding::{Binding, TriggerMode};
     use super::super::model::pen_pointer_flags;
     use super::super::TouchState;
     use super::*;
     use windows::Win32::UI::Input::Pointer::{
-        POINTER_FLAG_DOWN, POINTER_FLAG_FIRSTBUTTON, POINTER_FLAG_INCONTACT, POINTER_FLAG_INRANGE,
-        POINTER_FLAG_NEW, POINTER_FLAG_PRIMARY, POINTER_FLAG_UP, POINTER_FLAG_UPDATE,
+        POINTER_FLAG_CONFIDENCE, POINTER_FLAG_DOWN, POINTER_FLAG_FIRSTBUTTON, POINTER_FLAG_NEW,
+        POINTER_FLAG_PRIMARY, POINTER_FLAG_UPDATE,
     };
 
     #[test]
@@ -920,6 +1063,86 @@ mod tests {
         // Macro finishes -> now emits physical up.
         assert!(sync.should_emit_key(InputSource::Macro, shift, false));
         sync.commit_key(InputSource::Macro, shift, false);
+    }
+
+    #[test]
+    fn input_sync_does_not_emit_spurious_up_on_zero_count() {
+        let sync = InputSync::default();
+        let ctrl = VIRTUAL_KEY(0x11);
+        assert!(!sync.should_emit_key(InputSource::Pen, ctrl, false));
+        assert!(!sync.should_emit_button(InputSource::Macro, MouseButtonKind::Right, false));
+    }
+
+    struct ScriptedSink {
+        backend: PenBackendKind,
+        results: std::collections::VecDeque<EngineResult<()>>,
+    }
+
+    impl InputSink for ScriptedSink {
+        fn apply(&mut self, _action: &OsAction) -> EngineResult<()> {
+            self.results.pop_front().unwrap_or(Ok(()))
+        }
+
+        fn pen_backend(&self) -> Option<PenBackendKind> {
+            Some(self.backend)
+        }
+    }
+
+    fn test_pen(in_range: bool, in_contact: bool, eraser: bool) -> PenSample {
+        PenSample {
+            x: 100,
+            y: 100,
+            x_logical: 100,
+            y_logical: 100,
+            pressure: if in_contact { 0.5 } else { 0.0 },
+            tilt_x_deg: 0,
+            tilt_y_deg: 0,
+            in_range,
+            in_contact,
+            eraser,
+            buttons: 0,
+            captured_at: None,
+        }
+    }
+
+    #[test]
+    fn inject_pen_fallback_retry_failure_restores_reset_lifecycle() {
+        let sink = ScriptedSink {
+            backend: PenBackendKind::SyntheticPointer,
+            results: std::collections::VecDeque::from([
+                Ok(()),
+                Err(device_not_connected_error()),
+                Err(device_not_connected_error()),
+            ]),
+        };
+        let mut inj = InputInjector::with_sink(PenBackendKind::VMulti, Box::new(sink));
+        inj.inject_pen(&test_pen(true, true, false)).unwrap();
+        assert!(inj.model().pen_in_range());
+
+        let _ = inj.inject_pen(&test_pen(true, true, false));
+        assert_eq!(inj.pen_backend(), PenBackendKind::SyntheticPointer);
+        assert!(!inj.model().pen_in_range());
+        assert!(!inj.model().pen_in_contact());
+    }
+
+    #[test]
+    fn inject_pen_partial_failure_after_flush_does_not_restore_in_range() {
+        let sink = ScriptedSink {
+            backend: PenBackendKind::SyntheticPointer,
+            results: std::collections::VecDeque::from([
+                Ok(()),
+                Ok(()),
+                Err(device_not_connected_error()),
+            ]),
+        };
+        let mut inj = InputInjector::with_sink(PenBackendKind::SyntheticPointer, Box::new(sink));
+        inj.inject_pen(&test_pen(true, true, false)).unwrap();
+        assert!(inj.model().pen_in_range());
+
+        // Eraser toggle emits [flush(Ok), frame(Err)]; model must stay out of range.
+        let _ = inj.inject_pen(&test_pen(true, true, true));
+        assert!(!inj.model().pen_in_range());
+        assert!(!inj.model().pen_in_contact());
     }
 
     #[test]
@@ -996,6 +1219,151 @@ mod tests {
         assert_eq!(normalize_absolute_mouse_coord(99, -100, 200), 65_535);
         assert_eq!(normalize_absolute_mouse_coord(-101, -100, 200), 0);
         assert_eq!(normalize_absolute_mouse_coord(100, -100, 200), 65_535);
+    }
+
+    #[test]
+    fn touch_overflow_splits_and_partial_failure_commits_lifts() {
+        let sink = ScriptedSink {
+            backend: PenBackendKind::SyntheticPointer,
+            results: std::collections::VecDeque::from([
+                Ok(()),
+                Ok(()),
+                Err(device_not_connected_error()),
+                Ok(()),
+            ]),
+        };
+        let mut inj = InputInjector::with_sink(PenBackendKind::SyntheticPointer, Box::new(sink));
+        let ten: Vec<TouchPoint> = (1..=10)
+            .map(|id| TouchPoint {
+                id,
+                x: id as i32 * 10,
+                y: 20,
+                state: TouchState::Update,
+            })
+            .collect();
+        inj.inject_touch(&ten).unwrap();
+
+        let next: Vec<TouchPoint> = (2..=11)
+            .map(|id| TouchPoint {
+                id,
+                x: id as i32 * 10,
+                y: 30,
+                state: TouchState::Update,
+            })
+            .collect();
+        assert!(inj.inject_touch(&next).is_err());
+
+        let pos = inj.model().touch_state();
+        assert_eq!(pos.len(), 9);
+        assert!(!pos.contains_key(&1));
+        assert!(!pos.contains_key(&11));
+
+        inj.inject_touch(&next).unwrap();
+        let pos = inj.model().touch_state();
+        assert_eq!(pos.len(), 10);
+        assert!(pos.contains_key(&11));
+    }
+
+    #[test]
+    fn touch_full_replacement_splits_lift_and_down() {
+        let mut model = InputModel::new(PenBackendKind::SyntheticPointer);
+        let _ = model.touch(&[TouchPoint {
+            id: 1,
+            x: 10,
+            y: 10,
+            state: TouchState::Update,
+        }]);
+        let actions = model.touch(&[TouchPoint {
+            id: 2,
+            x: 50,
+            y: 50,
+            state: TouchState::Update,
+        }]);
+        assert_eq!(actions.len(), 2);
+        match (&actions[0], &actions[1]) {
+            (OsAction::SyntheticTouch(lift), OsAction::SyntheticTouch(down)) => {
+                assert_eq!(lift.len(), 1);
+                assert_eq!(lift[0].id, 1);
+                assert_eq!(lift[0].flags, POINTER_FLAG_UP);
+                assert_eq!(down.len(), 1);
+                assert_eq!(down[0].id, 2);
+                assert_eq!(
+                    down[0].flags,
+                    POINTER_FLAG_INRANGE
+                        | POINTER_FLAG_INCONTACT
+                        | POINTER_FLAG_CONFIDENCE
+                        | POINTER_FLAG_DOWN
+                );
+            }
+            other => panic!("expected two SyntheticTouch batches, got {other:?}"),
+        }
+        assert!(model.touch_state().contains_key(&2));
+        assert!(!model.touch_state().contains_key(&1));
+    }
+
+    #[test]
+    fn pen_out_of_range_clears_contact_and_skips_mouse_move() {
+        let mut model = InputModel::new(PenBackendKind::SyntheticPointer);
+        model.set_release_on_leave(false);
+        let mut profile = PenButtonProfile::default();
+        profile.barrel_1 = Binding::Mouse {
+            button: MouseButtonKind::Right,
+            mode: TriggerMode::Hold,
+        };
+        let _ = model.set_pen_profile(profile);
+
+        let mut held_in_range = test_pen(true, false, false);
+        held_in_range.buttons = 0b001;
+        let _ = model.pen(&held_in_range);
+
+        let mut leave = test_pen(false, true, false);
+        leave.x = 0;
+        leave.y = 0;
+        leave.buttons = 0b001;
+        let actions = model.pen(&leave);
+        assert!(!model.pen_in_contact());
+        assert!(!actions.iter().any(|a| matches!(a, OsAction::MouseMove { .. })));
+
+        let hover = model.pen(&test_pen(true, false, false));
+        let frame = hover
+            .iter()
+            .find_map(|a| match a {
+                OsAction::SyntheticPen(f) => Some(*f),
+                _ => None,
+            })
+            .expect("hover pen frame");
+        assert!(frame.flags & POINTER_FLAG_NEW != POINTER_FLAGS(0));
+        assert!(frame.flags & POINTER_FLAG_UPDATE != POINTER_FLAGS(0));
+        assert!(frame.flags & POINTER_FLAG_UP == POINTER_FLAGS(0));
+    }
+
+    #[test]
+    fn make_touch_info_sets_contact_area_and_clamps_bounds() {
+        let info = make_touch_info(1, 2000, 1200, POINTER_FLAG_DOWN, -100, -50, 1920, 1080);
+        let touch = unsafe { info.Anonymous.touchInfo };
+        assert_eq!(touch.touchMask, TOUCH_MASK_CONTACTAREA);
+        assert_eq!(touch.pointerInfo.ptPixelLocation.x, 1919);
+        assert_eq!(touch.pointerInfo.ptPixelLocation.y, 1079);
+        assert_eq!(touch.pointerInfo.ptPixelLocationRaw.x, 1919);
+        assert_eq!(touch.pointerInfo.ptPixelLocationRaw.y, 1079);
+        assert_eq!(touch.rcContact.left, 1915);
+        assert_eq!(touch.rcContact.top, 1075);
+        assert_eq!(touch.rcContact.right, 1920);
+        assert_eq!(touch.rcContact.bottom, 1080);
+        assert_eq!(touch.rcContactRaw.left, 1915);
+        assert_eq!(touch.rcContactRaw.top, 1075);
+        assert_eq!(touch.rcContactRaw.right, 1920);
+        assert_eq!(touch.rcContactRaw.bottom, 1080);
+
+        let up = make_touch_info(1, 2000, 1200, POINTER_FLAG_UP, -100, -50, 1920, 1080);
+        let up_touch = unsafe { up.Anonymous.touchInfo };
+        assert_eq!(up_touch.touchMask, 0);
+        assert_eq!(up_touch.rcContact.left, 0);
+        assert_eq!(up_touch.rcContact.top, 0);
+        assert_eq!(up_touch.rcContact.right, 0);
+        assert_eq!(up_touch.rcContact.bottom, 0);
+        assert_eq!(up_touch.rcContactRaw.right, 0);
+        assert_eq!(up_touch.rcContactRaw.bottom, 0);
     }
 
     #[test]
