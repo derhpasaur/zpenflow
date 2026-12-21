@@ -11,6 +11,7 @@
     --pf-hover-bg: #2d2d2d;
     --pf-card-hover-bg: #373737;
     --pf-dialog-hover-bg: #3c3c3c;
+    --pf-dialog-active-bg: #444444;
     --pf-active-bg: #323232;
     --pf-strong-hover-bg: #494949;
     --pf-icon-idle-bg: #393939;
@@ -52,6 +53,7 @@
     --pf-hover-bg: #e7e7e7;
     --pf-card-hover-bg: #efefef;
     --pf-dialog-hover-bg: #f2f2f2;
+    --pf-dialog-active-bg: #e8e8e8;
     --pf-active-bg: #e0e0e0;
     --pf-strong-hover-bg: #e3e3e3;
     --pf-icon-idle-bg: #ededed;

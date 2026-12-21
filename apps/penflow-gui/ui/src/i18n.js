@@ -167,7 +167,7 @@ const en = {
     revertMacro: "Revert",
     macroNewBadge: "New",
     macroUnsaved: "Unsaved",
-    macroPendingDelete: "Deleted",
+    macroPendingDelete: "To delete",
     macroRestore: "Restore",
     macroWillUnassign: "Will unassign: {buttons}",
     macroUnsavedHint: "You have unsaved macro changes",

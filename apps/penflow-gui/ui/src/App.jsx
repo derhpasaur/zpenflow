@@ -154,6 +154,7 @@ const useStyles = makeStyles({
         ":hover:active": {
             backgroundColor: "var(--pf-pause-bg-active)",
             color: "var(--pf-pause-fg)",
+            ...shorthands.borderColor("var(--pf-pause-bg-active)"),
         },
     },
     tiles: {
@@ -1804,7 +1805,7 @@ function HomePage({ ctx }) {
                 {actionable && (
                     <Button
                         appearance={ph === "stopped" ? "primary" : "secondary"}
-                        className={ph === "connected" ? styles.pauseBtn : undefined}
+                        className={ph !== "stopped" ? styles.pauseBtn : undefined}
                         onClick={onToggle}
                     >
                         {ph === "stopped" ? t("resume") : t("pause")}
