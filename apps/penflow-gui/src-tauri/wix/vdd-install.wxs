@@ -13,40 +13,13 @@
   `bundle.windows.wix.componentRefs`. ComponentRef pulls the component,
   which drags in the entire fragment (CustomActions + sequence).
 
-  Why devcon, not pnputil:
-    The MttVDD INF advertises a Root-enumerated hardware ID
-    (`Root\MttVDD`). `pnputil /add-driver foo.inf /install` only
-    install/updates drivers on EXISTING matching devices — for root-
-    enumerated virtual devices there is no pre-existing PnP node, so
-    pnputil leaves the driver in the store but no device gets created.
-    `devcon install foo.inf Root\MttVDD` both adds the driver to the
-    store AND creates the root device node, after which the IDDCx
-    target is live. devcon is Microsoft-signed and bundled by the
-    upstream VDD release; we ship it next to the .inf at vdd/devcon.exe.
-
-  Disable right after install (issue #22):
-    `devcon install` brings the device up enabled by default, which
-    means Windows immediately allocates a virtual monitor and the
-    user sees a phantom second display before they even launch
-    Penflow. We follow up with `devcon disable` so the device sits
-    in the registry-persistent CONFIGFLAG_DISABLED state at rest —
-    survives reboot, no phantom monitor at boot.
-
-    This used to clash with the `CM_Enable_DevNode`-based session
-    enable path: CM_Enable couldn't clear CONFIGFLAG_DISABLED, so a
-    fresh-install device stayed stuck in problem=0x16 (CM_PROB_DISABLED).
-    Penflow's session enable now also goes through devcon (see
-    `vdd::devcon_action` in penflow-server), which DOES clear the
-    flag, so the install-time disable is safe. EnableVdd's defensive
-    pre-clear also stays in place for upgrade-from-old-install paths
-    where a stale CONFIGFLAG_DISABLED could otherwise block install.
-
-  Uninstall:
-    On REMOVE=ALL, run `devcon remove Root\MttVDD` BEFORE Tauri's
-    file-removal step yanks the driver binaries off disk. devcon
-    needs the .inf still resident in the package store to do a clean
-    remove (it touches the cached PnP records). Running before
-    InstallFinalize (file removal) keeps things in the right order.
+  Upgrade behavior:
+    Tauri's MajorUpgrade runs RemoveExistingProducts during upgrades,
+    setting both REMOVE="ALL" and UPGRADINGPRODUCTCODE on the old MSI.
+    Guarding PenflowRemoveVdd with `AND NOT UPGRADINGPRODUCTCODE` keeps
+    the existing driver in place across upgrades, and `-SkipIfCurrent`
+    lets install-vdd.ps1 skip devcon/enable/settings/disable entirely
+    when Root\MttVDD is already healthy and at >= the bundled DriverVer.
 
   Return="ignore" means a devcon failure does NOT abort the MSI —
   the GUI's first-run banner is still the fallback for install, and a
@@ -73,68 +46,23 @@
             </Component>
         </DirectoryRef>
 
-        <!-- Install: runs after files are laid out on disk. Tauri lays
-             our resources at `[INSTALLDIR]vdd\` (the resources object
-             in tauri.conf.json maps each file to "vdd/<name>"). devcon
-             needs admin (Impersonate="no" + deferred → runs as SYSTEM,
-             which is sufficient).
-
-             install-vdd.ps1 creates the root device node only when there
-             is none (`devcon install` always creates a NEW one, so every
-             repair used to add another virtual display) and otherwise
-             installs the driver on the existing node. It also trusts the
-             driver's signer for the install: as SYSTEM with no desktop,
-             Windows can't ask the user to trust it, and the install used
-             to fail and leave a device without a driver. -->
+        <!-- Install / upgrade: runs after files are laid out on disk.
+             install-vdd.ps1 checks Root\MttVDD against MttVDD.inf's
+             DriverVer and exits immediately if already healthy and up
+             to date. Otherwise it trusts the pinned signer cert for
+             the install, runs devcon install/update, seeds settings,
+             and disables the device at rest (issue #22). -->
         <CustomAction
             Id="PenflowInstallVdd"
             Directory="INSTALLDIR"
-            ExeCommand='"[System64Folder]WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "[INSTALLDIR]vdd\install-vdd.ps1"'
-            Execute="deferred"
-            Impersonate="no"
-            Return="ignore" />
-
-        <!-- Defensive: if a prior Penflow install left the device with
-             registry-persisted CONFIGFLAG_DISABLED, clear it now.
-             devcon enable is a no-op when the device is already
-             enabled, so this is safe to run unconditionally. -->
-        <CustomAction
-            Id="PenflowEnableVdd"
-            Directory="INSTALLDIR"
-            ExeCommand='"[INSTALLDIR]vdd\devcon.exe" enable "Root\MttVDD"'
-            Execute="deferred"
-            Impersonate="no"
-            Return="ignore" />
-
-        <!-- Copy our pre-tuned 2880x1800 settings.xml over the driver's
-             install dir so the IDDCx target advertises the right modes
-             on first arrival. The driver creates C:\VirtualDisplayDriver
-             during pnputil install; we overwrite the XML right after. -->
-        <CustomAction
-            Id="PenflowApplyVddSettings"
-            Directory="INSTALLDIR"
-            ExeCommand='cmd.exe /c if exist "C:\VirtualDisplayDriver" copy /Y "[INSTALLDIR]vdd\vdd_settings.xml" "C:\VirtualDisplayDriver\vdd_settings.xml"'
-            Execute="deferred"
-            Impersonate="no"
-            Return="ignore" />
-
-        <!-- Land the device in the persistent-disabled state at rest
-             (issue #22). Penflow's session-start enable goes through
-             devcon too, which clears the flag — so this doesn't
-             cripple first-connect. Without this step, fresh-install
-             users see a phantom second monitor at boot until they
-             open Penflow + start + stop a session. -->
-        <CustomAction
-            Id="PenflowDisableVdd"
-            Directory="INSTALLDIR"
-            ExeCommand='"[INSTALLDIR]vdd\devcon.exe" disable "Root\MttVDD"'
+            ExeCommand='"[System64Folder]WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "[INSTALLDIR]vdd\install-vdd.ps1" -SkipIfCurrent -FinalizeMsi'
             Execute="deferred"
             Impersonate="no"
             Return="ignore" />
 
         <!-- Uninstall: yank the device + driver before the MSI removes
-             our [INSTALLDIR]\vdd\ files. devcon's idempotent: a no-op
-             when the device is already gone. -->
+             our [INSTALLDIR]\vdd\ files. Skipped during MajorUpgrade so
+             the driver is not torn down and reinstalled on app updates. -->
         <CustomAction
             Id="PenflowRemoveVdd"
             Directory="INSTALLDIR"
@@ -144,22 +72,14 @@
             Return="ignore" />
 
         <InstallExecuteSequence>
-            <!-- Install side: only on a true install, not uninstall.
-                 InstallVdd → EnableVdd (clear stale registry-disabled
-                 flag from any prior install) → ApplyVddSettings →
-                 DisableVdd (write persistent CONFIGFLAG_DISABLED so
-                 the device is off at rest, issue #22). All
-                 After="InstallFiles" so [INSTALLDIR]\vdd\ is
-                 populated. -->
-            <Custom Action="PenflowInstallVdd"        After="InstallFiles">NOT REMOVE~="ALL"</Custom>
-            <Custom Action="PenflowEnableVdd"         After="PenflowInstallVdd">NOT REMOVE~="ALL"</Custom>
-            <Custom Action="PenflowApplyVddSettings"  After="PenflowEnableVdd">NOT REMOVE~="ALL"</Custom>
-            <Custom Action="PenflowDisableVdd"        After="PenflowApplyVddSettings">NOT REMOVE~="ALL"</Custom>
+            <!-- Install / upgrade / repair side: after InstallFiles so
+                 [INSTALLDIR]\vdd\ is populated. -->
+            <Custom Action="PenflowInstallVdd" After="InstallFiles">NOT REMOVE~="ALL"</Custom>
 
-            <!-- Uninstall side: only on a true uninstall (not on
-                 upgrade/repair). Run BEFORE the standard RemoveFiles
-                 so devcon.exe + MttVDD.inf are still on disk. -->
-            <Custom Action="PenflowRemoveVdd"         Before="RemoveFiles">REMOVE~="ALL"</Custom>
+            <!-- Uninstall side: only on a true uninstall, not on a
+                 MajorUpgrade (`UPGRADINGPRODUCTCODE` set). Run BEFORE
+                 RemoveFiles so devcon.exe + MttVDD.inf are still on disk. -->
+            <Custom Action="PenflowRemoveVdd"  Before="RemoveFiles">REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
         </InstallExecuteSequence>
     </Fragment>
 </Wix>
