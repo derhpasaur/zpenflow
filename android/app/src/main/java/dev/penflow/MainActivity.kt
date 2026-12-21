@@ -87,6 +87,10 @@ class MainActivity : Activity() {
     private var activeDialog: AlertDialog? = null
     private var volDownPresses = 0
     private var lastVolDownMs = 0L
+    private var isActivityResumed = false
+    private var isConnected = false
+    private var autoLocked = false
+    private var pendingAutoUnlock = false
 
     private val reapplyImmersiveRunnable = Runnable {
         if (!isFinishing && !isDestroyed) applyImmersiveMode()
@@ -199,17 +203,28 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        isActivityResumed = true
         setSuppressNotifications(true)
         setAudioMuted(true)
         val owner = isDeviceOwner()
-        if (owner && isAutoLockEnabled() && !isScreenPinned()) {
-            enterKioskLock(true)
+        if (isConnected) {
+            pendingAutoUnlock = false
+            if (autoLocked && owner && isAutoLockEnabled() && !isScreenPinned()) {
+                enterKioskLock(true)
+            } else {
+                applyImmersiveMode()
+            }
+        } else if (pendingAutoUnlock) {
+            pendingAutoUnlock = false
+            autoLocked = false
+            exitKioskLock()
         } else {
             applyImmersiveMode()
         }
     }
 
     override fun onPause() {
+        isActivityResumed = false
         setSuppressNotifications(false)
         setAudioMuted(false)
         super.onPause()
@@ -302,7 +317,10 @@ class MainActivity : Activity() {
     }
 
     private fun renderState(st: PenflowClient.State) {
-        if (st !is PenflowClient.State.Connected) {
+        val wasConnected = isConnected
+        val nowConnected = st is PenflowClient.State.Connected
+        isConnected = nowConnected
+        if (!nowConnected) {
             // Undo screen-off dimming when disconnected so the status is
             // readable (it used to stay black until the next session).
             if (screenOff) applyScreenBrightness(false)
@@ -324,6 +342,36 @@ class MainActivity : Activity() {
             // TODO: expose a "Mapping" setting in the GUI (aspect-fit /
             // stretch / custom rect) so power users can pick.
             applyContainLayout(st.width, st.height)
+        }
+        syncAutoKioskLock(wasConnected, st)
+    }
+
+    private fun syncAutoKioskLock(wasConnected: Boolean, st: PenflowClient.State) {
+        when (st) {
+            is PenflowClient.State.Connected -> {
+                pendingAutoUnlock = false
+                if (!wasConnected && isDeviceOwner() && isAutoLockEnabled()) {
+                    autoLocked = true
+                    if (isActivityResumed && !isScreenPinned()) {
+                        enterKioskLock(true)
+                    }
+                }
+            }
+            PenflowClient.State.Disconnected -> {
+                if (autoLocked) {
+                    autoLocked = false
+                    if (!isActivityResumed) {
+                        // Also retry on next onResume in case stopLockTask() is
+                        // ignored while the activity is backgrounded/asleep.
+                        pendingAutoUnlock = true
+                    }
+                    exitKioskLock(reapplyUi = isActivityResumed)
+                }
+            }
+            PenflowClient.State.Connecting,
+            is PenflowClient.State.Error -> {
+                // Keep the current lock state during transient Connecting/Error states.
+            }
         }
     }
 
@@ -506,19 +554,32 @@ class MainActivity : Activity() {
         }
         items += lockLabel to {
             if (locked) {
+                autoLocked = false
+                pendingAutoUnlock = false
                 exitKioskLock()
             } else {
+                autoLocked = false
+                pendingAutoUnlock = false
                 window.decorView.post { enterKioskLock() }
             }
         }
 
         if (owner) {
             val autoLock = isAutoLockEnabled()
-            items += "Auto-lock on open: ${if (autoLock) "ON" else "OFF"}" to {
+            items += "Auto-lock when connected: ${if (autoLock) "ON" else "OFF"}" to {
                 val next = !autoLock
                 setAutoLockEnabled(next)
-                if (next && !isScreenPinned()) {
-                    window.decorView.post { enterKioskLock() }
+                if (next) {
+                    if (isConnected) {
+                        autoLocked = true
+                        pendingAutoUnlock = false
+                        if (!isScreenPinned()) {
+                            window.decorView.post { enterKioskLock() }
+                        }
+                    }
+                } else {
+                    autoLocked = false
+                    pendingAutoUnlock = false
                 }
             }
         }
