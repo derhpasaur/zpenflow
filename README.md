@@ -18,7 +18,6 @@
 This fork builds on [upstream `zpenflow`](https://github.com/zhangyushao0/zpenflow) with the following additions:
 
 - **Expanded Pro Pen 3 button bindings:**
-  - **App pen profiles** — Set bindings and curve profiles on a per-application basis.
   - **Shortcuts** — inline key picker supporting side-specific modifiers (`LCtrl`/`RCtrl`, `LShift`/`RShift`, `LAlt`/`RAlt`, `LWin`/`RWin`), Numpad keys, and Context Menu (`Menu`) with tap/hold functionality.
   - **Tap/Hold Mouse buttons** — adds Back/Forward (`X1` / `X2`) alongside Left, Right, and Middle.
   - **Macro support** — Create and save macros, up to 64 steps with delays, executed on a host background worker.
@@ -142,7 +141,7 @@ See [`ARCHITECTURE.md`](ARCHITECTURE.md) for how the pieces fit, and [`docs/rede
 - [`docs/history/`](docs/history/) — the original design and bring-up notes.
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) — dev setup, Android signing, lint / test commands, branching.
 
-## Prior art & influences
+## Credits
 
 This project is a fork of [**zpenflow**](https://github.com/zhangyushao0/zpenflow). All credit goes to zhangyushao0 and all upstream contributors for their work.
 
