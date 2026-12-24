@@ -25,7 +25,8 @@ use penflow_core::inject::binding::{
 use penflow_core::inject::pressure::PressureCurve;
 use penflow_core::Engine;
 use penflow_server::{
-    Session, SessionConfig, SessionError, SessionEvent, VddController, VddSettingsWriter,
+    Session, SessionConfig, SessionError, SessionEvent, SessionTopology, VddController,
+    VddSettingsWriter,
 };
 use penflow_transport::adb::AdbLocalAbstractTransport;
 use penflow_transport::Transport;
@@ -88,6 +89,14 @@ pub struct Service {
     /// Live pen-profile channel subscribed to by each session so button
     /// bindings, macros, and tilt sensitivity update immediately.
     pen_profile_tx: watch::Sender<PenButtonProfile>,
+    /// Live topology channel subscribed to by each session for mid-session
+    /// Extend / Duplicate / PenOnly switches.
+    topology_tx: watch::Sender<SessionTopology>,
+    /// Live touch-blocking channel subscribed to by each session.
+    disable_touch_tx: watch::Sender<bool>,
+    /// Broadcasts settings updates initiated externally (e.g. Win+P / Windows
+    /// Display Settings topology sync) so the Tauri webview stays in sync.
+    settings_events: broadcast::Sender<settings::Settings>,
 }
 
 struct Inner {
@@ -103,12 +112,20 @@ struct Inner {
 impl Service {
     pub fn new(settings: SharedSettings) -> Self {
         let (tx, _) = broadcast::channel(16);
-        let (initial_curve, initial_profile) = {
+        let (settings_events, _) = broadcast::channel(16);
+        let (initial_curve, initial_profile, initial_topo, initial_disable_touch) = {
             let s = settings.read().expect("settings poisoned");
-            (s.pressure_curve.to_core(), build_pen_profile(&s))
+            (
+                s.pressure_curve.to_core(),
+                build_pen_profile(&s),
+                to_session_topology(s.topology),
+                s.disable_touch,
+            )
         };
         let (pressure_curve_tx, _) = watch::channel(initial_curve);
         let (pen_profile_tx, _) = watch::channel(initial_profile);
+        let (topology_tx, _) = watch::channel(initial_topo);
+        let (disable_touch_tx, _) = watch::channel(initial_disable_touch);
         Self {
             lifecycle: Mutex::new(()),
             inner: Mutex::new(Inner {
@@ -120,6 +137,9 @@ impl Service {
             settings,
             pressure_curve_tx,
             pen_profile_tx,
+            topology_tx,
+            disable_touch_tx,
+            settings_events,
         }
     }
 
@@ -132,6 +152,29 @@ impl Service {
     /// session immediately.
     pub fn update_pen_profile(&self, profile: PenButtonProfile) {
         let _ = self.pen_profile_tx.send(profile);
+    }
+
+    /// Push a new display topology to any active session immediately.
+    pub fn update_topology(&self, mode: settings::TopologyMode) {
+        let next = to_session_topology(mode);
+        self.topology_tx.send_if_modified(|cur| {
+            if *cur != next {
+                *cur = next;
+                true
+            } else {
+                false
+            }
+        });
+    }
+
+    /// Push an updated `disable_touch` toggle to any active session immediately.
+    pub fn update_disable_touch(&self, disabled: bool) {
+        let _ = self.disable_touch_tx.send(disabled);
+    }
+
+    /// Subscribe to settings snapshots updated by external Windows CCD sync.
+    pub fn subscribe_settings(&self) -> broadcast::Receiver<settings::Settings> {
+        self.settings_events.subscribe()
     }
 
     /// Subscribe to state-transition events. Each subscriber gets every
@@ -202,6 +245,9 @@ impl Service {
     async fn run_accept_loop(self: Arc<Self>, mut cancel: tokio::sync::oneshot::Receiver<()>) {
         eprintln!("[service] accept loop started");
         let mut retry = RetryPolicy::default();
+        const RAPID_DROP_THRESHOLD: Duration = Duration::from_secs(3);
+        const RAPID_DROP_ERROR_COUNT: u32 = 2;
+        let mut rapid_video_drops: u32 = 0;
         // One transport for as long as the service runs: the reverse tunnel
         // and its device watcher stay up between sessions. Opened again only
         // when accepting fails.
@@ -211,11 +257,33 @@ impl Service {
                 let _ = tokio::time::timeout(Duration::from_secs(2), t.shutdown()).await;
             }
         };
+
+        // Serialize Win+P topology saves on a single background task for the
+        // lifetime of the accept loop (spawned here rather than in Service::new
+        // so synchronous unit tests don't require a Tokio runtime). Keeps
+        // event_pump non-blocking so a slow settings::save can never starve
+        // ClientDroppedAbruptly past the drain timeout, while preserving FIFO
+        // write order across sessions.
+        let (settings_save_tx, mut settings_save_rx) =
+            tokio::sync::mpsc::unbounded_channel::<settings::Settings>();
+        let me_for_saver = Arc::clone(&self);
+        let settings_saver = tokio::spawn(async move {
+            while let Some(to_save) = settings_save_rx.recv().await {
+                let s = to_save.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    if let Err(e) = settings::save(&s) {
+                        eprintln!("[service] failed to persist synced topology: {e}");
+                    }
+                })
+                .await;
+                let _ = me_for_saver.settings_events.send(to_save);
+            }
+        });
+
         loop {
             if cancel.try_recv().is_ok() {
                 eprintln!("[service] cancel received, exiting");
-                shut(transport).await;
-                return;
+                break;
             }
 
             let current = match &transport {
@@ -250,7 +318,7 @@ impl Service {
                             self.emit(ServiceState::Error { message: full }).await;
                             tokio::select! {
                                 _ = tokio::time::sleep(backoff) => continue,
-                                _ = &mut cancel => return,
+                                _ = &mut cancel => break,
                             }
                         }
                     }
@@ -263,6 +331,8 @@ impl Service {
                 &self.settings,
                 self.pressure_curve_tx.subscribe(),
                 self.pen_profile_tx.subscribe(),
+                self.topology_tx.subscribe(),
+                self.disable_touch_tx.subscribe(),
             );
             eprintln!(
                 "[service] session config: fallback={}x{}@{} codec={:?} vdd={}",
@@ -274,11 +344,54 @@ impl Service {
             );
 
             let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+            let abrupt_drop: Arc<std::sync::Mutex<Option<(Duration, String)>>> =
+                Arc::new(std::sync::Mutex::new(None));
+            let abrupt_for_pump = Arc::clone(&abrupt_drop);
             let me = Arc::clone(&self);
-            let event_pump = tokio::spawn(async move {
+            let save_tx = settings_save_tx.clone();
+            let mut event_pump = tokio::spawn(async move {
                 while let Some(ev) = rx.recv().await {
                     eprintln!("[service] session event: {ev:?}");
-                    me.emit(translate_event(ev)).await;
+                    match ev {
+                        SessionEvent::TopologyChanged(new_topo) => {
+                            let new_mode = from_session_topology(new_topo);
+                            let updated = {
+                                let mut guard = me.settings.write().expect("settings poisoned");
+                                if guard.topology == new_mode {
+                                    None
+                                } else {
+                                    guard.topology = new_mode;
+                                    Some(guard.clone())
+                                }
+                            };
+                            if let Some(updated) = updated {
+                                me.topology_tx.send_if_modified(|cur| {
+                                    if *cur != new_topo {
+                                        *cur = new_topo;
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                });
+                                if let Err(e) = save_tx.send(updated) {
+                                    eprintln!(
+                                        "[service] failed to queue synced topology save: {e}"
+                                    );
+                                }
+                            }
+                        }
+                        SessionEvent::ClientDroppedAbruptly {
+                            stream_age,
+                            stream_summary,
+                        } => {
+                            *abrupt_for_pump.lock().unwrap() = Some((stream_age, stream_summary));
+                        }
+                        other => {
+                            if let Some(st) = translate_event(other) {
+                                me.emit(st).await;
+                            }
+                        }
+                    }
                 }
             });
 
@@ -293,32 +406,15 @@ impl Service {
             let session = Session::new(cfg);
             let session_run = session.run(current, Some(tx), Some(session_finish_rx));
             tokio::pin!(session_run);
-            let cancelled = tokio::select! {
-                r = &mut session_run => {
-                    match r {
-                        Ok(()) => {
-                            eprintln!("[service] session ended cleanly (Disconnected)");
-                            self.emit(ServiceState::Disconnected).await;
-                        }
-                        Err(e) => {
-                            if matches!(e, SessionError::Accept(_)) {
-                                // Open the transport again next time.
-                                shut(transport.take()).await;
-                            }
-                            let msg = format!("session: {e}");
-                            eprintln!("[service] {msg}");
-                            failure = Some(msg);
-                        }
-                    }
-                    false
-                }
+            let session_result = tokio::select! {
+                r = &mut session_run => Some(r),
                 _ = &mut cancel => {
                     eprintln!("[service] cancel requested — signaling session to finish");
                     let _ = session_finish_tx.send(());
-                    true
+                    None
                 }
             };
-            if cancelled {
+            let Some(session_result) = session_result else {
                 // Bounded: the goodbye write and the engine / virtual
                 // display teardown.
                 match tokio::time::timeout(Duration::from_secs(7), &mut session_run).await {
@@ -328,10 +424,57 @@ impl Service {
                     }
                 }
                 event_pump.abort();
-                shut(transport).await;
-                return;
+                let _ = event_pump.await;
+                break;
+            };
+            // Drain any trailing TopologyChanged / ClientDroppedAbruptly events
+            // queued right before session.run returned.
+            if tokio::time::timeout(Duration::from_millis(250), &mut event_pump)
+                .await
+                .is_err()
+            {
+                event_pump.abort();
+                let _ = event_pump.await;
             }
-            event_pump.abort();
+            match session_result {
+                Ok(()) => {
+                    let drop_info = abrupt_drop.lock().unwrap().take();
+                    match drop_info {
+                        Some((age, summary)) if age < RAPID_DROP_THRESHOLD => {
+                            rapid_video_drops += 1;
+                            if rapid_video_drops >= RAPID_DROP_ERROR_COUNT {
+                                let msg = format!(
+                                    "tablet disconnected repeatedly after {:.1}s while streaming {summary} — Android hardware decoder likely rejected this resolution, FPS, or codec (try lowering resolution or switching codec)",
+                                    age.as_secs_f32()
+                                );
+                                eprintln!("[service] {msg}");
+                                failure = Some(msg);
+                            } else {
+                                eprintln!(
+                                    "[service] rapid abrupt video drop ({:.1}s on {summary}); waiting for retry",
+                                    age.as_secs_f32()
+                                );
+                                self.emit(ServiceState::Disconnected).await;
+                            }
+                        }
+                        _ => {
+                            rapid_video_drops = 0;
+                            eprintln!("[service] session ended cleanly (Disconnected)");
+                            self.emit(ServiceState::Disconnected).await;
+                        }
+                    }
+                }
+                Err(e) => {
+                    rapid_video_drops = 0;
+                    if matches!(e, SessionError::Accept(_)) {
+                        // Open the transport again next time.
+                        shut(transport.take()).await;
+                    }
+                    let msg = format!("session: {e}");
+                    eprintln!("[service] {msg}");
+                    failure = Some(msg);
+                }
+            }
 
             // Pause before accepting again; repeated failures back off
             // (see retry.rs). The error stays on screen for the whole
@@ -352,31 +495,59 @@ impl Service {
             }
             tokio::select! {
                 _ = tokio::time::sleep(pause) => {},
-                _ = &mut cancel => {
-                    shut(transport).await;
-                    return;
-                }
+                _ = &mut cancel => break,
             }
         }
+
+        // Flush any queued Win+P topology save concurrently with transport
+        // shutdown so worst-case exit stays within Service::stop()'s 10 s cap
+        // (7 s session finish + max(1 s flush, 2 s transport shutdown) = 9 s).
+        drop(settings_save_tx);
+        let flush_settings = async {
+            if tokio::time::timeout(Duration::from_secs(1), settings_saver)
+                .await
+                .is_err()
+            {
+                eprintln!("[service] timed out flushing synced topology save");
+            }
+        };
+        tokio::join!(flush_settings, shut(transport));
     }
 }
 
-fn translate_event(ev: SessionEvent) -> ServiceState {
+fn to_session_topology(mode: settings::TopologyMode) -> SessionTopology {
+    match mode {
+        settings::TopologyMode::Extend => SessionTopology::Extend,
+        settings::TopologyMode::Duplicate => SessionTopology::Duplicate,
+        settings::TopologyMode::PenOnly => SessionTopology::PenOnly,
+    }
+}
+
+fn from_session_topology(topo: SessionTopology) -> settings::TopologyMode {
+    match topo {
+        SessionTopology::Extend => settings::TopologyMode::Extend,
+        SessionTopology::Duplicate => settings::TopologyMode::Duplicate,
+        SessionTopology::PenOnly => settings::TopologyMode::PenOnly,
+    }
+}
+
+fn translate_event(ev: SessionEvent) -> Option<ServiceState> {
     match ev {
-        SessionEvent::Connecting { peer } => ServiceState::Connecting { peer },
+        SessionEvent::Connecting { peer } => Some(ServiceState::Connecting { peer }),
         SessionEvent::Connected {
             peer,
             device_width,
             device_height,
             pen_backend,
-        } => ServiceState::Connected {
+        } => Some(ServiceState::Connected {
             peer,
             device_width,
             device_height,
             pen: pen_backend.to_string(),
-        },
-        SessionEvent::Disconnected => ServiceState::Disconnected,
-        SessionEvent::Errored(e) => ServiceState::Error { message: e },
+        }),
+        SessionEvent::Disconnected => Some(ServiceState::Disconnected),
+        SessionEvent::Errored(e) => Some(ServiceState::Error { message: e }),
+        SessionEvent::TopologyChanged(_) | SessionEvent::ClientDroppedAbruptly { .. } => None,
     }
 }
 
@@ -412,95 +583,65 @@ fn bundled_or_path_adb() -> String {
 /// screen on the second output, the first one is often a side monitor,
 /// and duplicate mode mirrored the wrong screen. Software adapters are
 /// skipped; `exclude_virtual` also skips virtual displays (duplicate mode
-/// must mirror a real screen).
+/// must mirror a real screen). When `target_monitor` matches a usable
+/// output (case-insensitively), it takes precedence over the primary.
 fn pick_capture_monitor(
     monitors: &[penflow_core::monitors::MonitorInfo],
+    target_monitor: Option<&str>,
     exclude_virtual: bool,
 ) -> Option<penflow_core::monitors::MonitorInfo> {
-    let usable = || {
-        monitors.iter().filter(move |m| {
-            m.attached_to_desktop && !m.adapter_is_software && !(exclude_virtual && m.looks_virtual)
+    let usable: Vec<&penflow_core::monitors::MonitorInfo> = monitors
+        .iter()
+        .filter(|m| {
+            m.attached_to_desktop
+                && !m.adapter_is_software
+                && (!exclude_virtual || !m.looks_virtual)
         })
-    };
-    usable()
+        .collect();
+    if let Some(want) = target_monitor.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(m) = usable
+            .iter()
+            .find(|m| m.device_name.eq_ignore_ascii_case(want))
+        {
+            return Some((*m).clone());
+        }
+    }
+    usable
+        .iter()
         .find(|m| m.desktop_coords.0 == 0 && m.desktop_coords.1 == 0)
-        .or_else(|| usable().next())
-        .cloned()
+        .or_else(|| usable.first())
+        .map(|m| (*m).clone())
 }
 
 fn build_session_config(
     settings: &SharedSettings,
     pressure_curve_watch: watch::Receiver<PressureCurve>,
     pen_profile_watch: watch::Receiver<PenButtonProfile>,
+    topology_watch: watch::Receiver<SessionTopology>,
+    disable_touch_watch: watch::Receiver<bool>,
 ) -> SessionConfig {
     let s = settings.read().expect("settings poisoned").clone();
-
-    // Duplicate captures the user's primary monitor directly, so the
-    // bundled VDD virtual display should not be attached. Disable it if
-    // a previous Extend session (or the MSI installer, which enables it
-    // by default — see installer/wxs/vdd-install.wxs) left it on.
-    // Without this, the user sees a phantom second monitor AND the
-    // `attached` selection below could pick the VDD as the capture
-    // target instead of the real primary.
-    if matches!(s.topology, settings::TopologyMode::Duplicate) {
-        let leftover_vdd = Engine::list_monitors()
-            .map(|ms| {
-                ms.into_iter()
-                    .any(|m| m.attached_to_desktop && m.looks_virtual)
-            })
-            .unwrap_or(false);
-        if leftover_vdd {
-            eprintln!(
-                "[service] Duplicate mode — leftover VDD attached, disabling so pen targets a real monitor"
-            );
-            match VddController::detect() {
-                Ok(Some(mut ctrl)) => {
-                    if let Err(e) = ctrl.disable() {
-                        eprintln!("[service] VDD disable failed: {e} (continuing)");
-                    } else {
-                        eprintln!("[service] VDD disabled");
-                    }
-                }
-                Ok(None) => {
-                    eprintln!("[service] no VDD controller found despite virtual monitor present — proceeding anyway");
-                }
-                Err(e) => eprintln!("[service] VDD detect failed: {e} (continuing)"),
-            }
-        }
-    }
-
-    // In Duplicate, exclude virtual monitors from selection. Normally
-    // redundant after the disable above, but kept as a fallback for
-    // when that failed (UAC denied, no controller found).
     let monitors = Engine::list_monitors().unwrap_or_default();
     let attached = pick_capture_monitor(
         &monitors,
-        matches!(s.topology, settings::TopologyMode::Duplicate),
+        s.target_monitor.as_deref(),
+        !matches!(s.topology, settings::TopologyMode::Extend),
     )
     .or_else(|| monitors.first().cloned())
     .unwrap_or_else(stub_monitor);
 
-    // Extend needs the virtual display. Without it the session mirrors
-    // the monitor picked above; the GUI shows its "install the virtual
-    // display" banner in that case, and the log says so here. Duplicate
-    // captures the primary directly (an IDDCx clone is too unreliable to
-    // drive the VDD as a mirror).
-    let vdd = if matches!(s.topology, settings::TopologyMode::Duplicate) {
-        eprintln!("[service] Duplicate mode — bypassing VDD");
+    // Always keep the VDD controller available across all 3 modes so Win+P
+    // and live Extend <-> Duplicate <-> PenOnly transitions work seamlessly.
+    let vdd = VddController::detect().unwrap_or_else(|e| {
+        eprintln!("[service] VDD detection failed: {e}");
         None
-    } else {
-        let found = VddController::detect().unwrap_or_else(|e| {
-            eprintln!("[service] VDD detection failed: {e}");
-            None
-        });
-        if found.is_none() {
-            eprintln!(
-                "[service] Extend mode without a virtual display: mirroring {} instead",
-                attached.device_name
-            );
-        }
-        found
-    };
+    });
+    if vdd.is_none() {
+        eprintln!(
+            "[service] no virtual display installed: targeting physical monitor {}",
+            attached.device_name
+        );
+    }
     let vdd_prepare_settings: Option<VddSettingsWriter> = vdd.as_ref().map(|_| {
         let base = s.clone();
         VddSettingsWriter(Arc::new(move |w: u32, h: u32| {
@@ -529,11 +670,12 @@ fn build_session_config(
         vdd_target_resolution,
         vdd_prepare_settings,
         hud_enabled: s.hud_enabled,
-        // Screen-off requires Duplicate — blanking the tablet in Extend
-        // mode would leave the user with no view of the VDD desktop.
-        screen_off: s.screen_off && matches!(s.topology, settings::TopologyMode::Duplicate),
-        // Disable-touch is exposed only in the Duplicate options card.
-        disable_touch: s.disable_touch && matches!(s.topology, settings::TopologyMode::Duplicate),
+        topology: to_session_topology(s.topology),
+        max_encode_size: Some((s.duplicate_resolution.width, s.duplicate_resolution.height)),
+        target_monitor_device: s.target_monitor.clone(),
+        topology_watch: Some(topology_watch),
+        disable_touch: s.disable_touch,
+        disable_touch_watch: Some(disable_touch_watch),
         pen_profile: build_pen_profile(&s),
         pen_profile_watch: Some(pen_profile_watch),
         pressure_curve: s.pressure_curve.to_core(),
@@ -759,9 +901,12 @@ mod tests {
     fn capture_prefers_the_primary_display_over_enumeration_order() {
         // DXGI lists the left side monitor first; the primary is second.
         let ms = [mon("side", -1920, 0, false), mon("main", 0, 0, false)];
-        assert_eq!(pick_capture_monitor(&ms, true).unwrap().device_name, "main");
         assert_eq!(
-            pick_capture_monitor(&ms, false).unwrap().device_name,
+            pick_capture_monitor(&ms, None, true).unwrap().device_name,
+            "main"
+        );
+        assert_eq!(
+            pick_capture_monitor(&ms, None, false).unwrap().device_name,
             "main"
         );
     }
@@ -769,8 +914,14 @@ mod tests {
     #[test]
     fn duplicate_mode_skips_a_virtual_primary() {
         let ms = [mon("vdd", 0, 0, true), mon("real", 1920, 0, false)];
-        assert_eq!(pick_capture_monitor(&ms, true).unwrap().device_name, "real");
-        assert_eq!(pick_capture_monitor(&ms, false).unwrap().device_name, "vdd");
+        assert_eq!(
+            pick_capture_monitor(&ms, None, true).unwrap().device_name,
+            "real"
+        );
+        assert_eq!(
+            pick_capture_monitor(&ms, None, false).unwrap().device_name,
+            "vdd"
+        );
     }
 
     #[test]
@@ -779,7 +930,115 @@ mod tests {
         off.attached_to_desktop = false;
         let mut sw = mon("basic", 0, 0, false);
         sw.adapter_is_software = true;
-        assert!(pick_capture_monitor(&[off, sw], false).is_none());
+        assert!(pick_capture_monitor(&[off, sw], None, false).is_none());
+    }
+
+    #[test]
+    fn pick_capture_monitor_prefers_target_case_insensitively_and_trims() {
+        let ms = [
+            mon("main", 0, 0, false),
+            mon(r"\\.\DISPLAY2", 1920, 0, false),
+        ];
+        assert_eq!(
+            pick_capture_monitor(&ms, Some(r"  \\.\display2  "), true)
+                .unwrap()
+                .device_name,
+            r"\\.\DISPLAY2"
+        );
+    }
+
+    #[test]
+    fn pick_capture_monitor_falls_back_when_target_unavailable_or_virtual() {
+        let mut off = mon("off", -1920, 0, false);
+        off.attached_to_desktop = false;
+        let ms = [
+            off,
+            mon("vdd", -3840, 0, true),
+            mon("side", 1920, 0, false),
+            mon("main", 0, 0, false),
+        ];
+        assert_eq!(
+            pick_capture_monitor(&ms, Some("vdd"), true)
+                .unwrap()
+                .device_name,
+            "main"
+        );
+        assert_eq!(
+            pick_capture_monitor(&ms, Some("off"), true)
+                .unwrap()
+                .device_name,
+            "main"
+        );
+        assert_eq!(
+            pick_capture_monitor(&ms, Some("   "), true)
+                .unwrap()
+                .device_name,
+            "main"
+        );
+        assert_eq!(
+            pick_capture_monitor(&ms, Some("vdd"), false)
+                .unwrap()
+                .device_name,
+            "vdd"
+        );
+    }
+
+    #[test]
+    fn pick_capture_monitor_falls_back_to_first_usable_without_primary() {
+        let ms = [mon("left", -1920, 0, false), mon("right", 1920, 0, false)];
+        assert_eq!(
+            pick_capture_monitor(&ms, Some("missing"), true)
+                .unwrap()
+                .device_name,
+            "left"
+        );
+    }
+
+    #[test]
+    fn topology_mode_round_trips_with_session_topology() {
+        for mode in [
+            settings::TopologyMode::Extend,
+            settings::TopologyMode::Duplicate,
+            settings::TopologyMode::PenOnly,
+        ] {
+            assert_eq!(from_session_topology(to_session_topology(mode)), mode);
+        }
+    }
+
+    #[test]
+    fn translate_event_ignores_internal_sync_and_drop_events() {
+        assert!(
+            translate_event(SessionEvent::TopologyChanged(SessionTopology::Duplicate)).is_none()
+        );
+        assert!(translate_event(SessionEvent::ClientDroppedAbruptly {
+            stream_age: Duration::from_secs(1),
+            stream_summary: "1920x1080@60 HEVC".into(),
+        })
+        .is_none());
+        assert!(matches!(
+            translate_event(SessionEvent::Disconnected),
+            Some(ServiceState::Disconnected)
+        ));
+        assert!(matches!(
+            translate_event(SessionEvent::Errored("boom".into())),
+            Some(ServiceState::Error { message }) if message == "boom"
+        ));
+    }
+
+    #[test]
+    fn update_topology_and_disable_touch_broadcast_live() {
+        let svc = Service::new(Arc::new(std::sync::RwLock::new(
+            settings::Settings::default(),
+        )));
+        let topo_rx = svc.topology_tx.subscribe();
+        let touch_rx = svc.disable_touch_tx.subscribe();
+        assert_eq!(*topo_rx.borrow(), SessionTopology::Extend);
+        assert!(!*touch_rx.borrow());
+
+        svc.update_topology(settings::TopologyMode::PenOnly);
+        svc.update_disable_touch(true);
+        assert_eq!(*topo_rx.borrow(), SessionTopology::PenOnly);
+        assert!(*touch_rx.borrow());
     }
 
     #[test]

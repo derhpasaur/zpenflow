@@ -15,7 +15,7 @@
 //! - To the worker: `START`, then `REQUEST_IDR` or `STOP` at any time.
 //!   End of input means stop.
 //! - From the worker: `STARTED` or `FAILED`, then `PACKET`s until it stops;
-//!   `FAILED` again if the pipeline fails.
+//!   `FAILED` if the pipeline fails.
 //!
 //! The worker's log lines (its stderr) are copied into this process's log
 //! with a `[media]` prefix.
@@ -94,6 +94,10 @@ pub struct StartRequest {
     /// worker sets its epoch that far in the past, so packet timestamps
     /// share the session's clock.
     pub since_epoch: Duration,
+    /// Optional aspect-fit GPU downscale cap `(max_w, max_h)` (never upscales,
+    /// rounds both axes to even pixels). `None` or a `0` dimension = native
+    /// capture size.
+    pub max_encode_size: Option<(u32, u32)>,
 }
 
 /// What the worker reports once its engine runs.
@@ -232,6 +236,14 @@ impl StartRequest {
         b.extend_from_slice(&self.bitrate_bps.to_le_bytes());
         b.extend_from_slice(&self.fps.to_le_bytes());
         b.extend_from_slice(&(self.since_epoch.as_nanos() as u64).to_le_bytes());
+        match self.max_encode_size {
+            Some((w, h)) => {
+                b.push(1);
+                b.extend_from_slice(&w.to_le_bytes());
+                b.extend_from_slice(&h.to_le_bytes());
+            }
+            None => b.push(0),
+        }
         b
     }
 
@@ -242,12 +254,26 @@ impl StartRequest {
         let codecs = (0..n)
             .map(|_| c.u8().and_then(codec_of))
             .collect::<io::Result<_>>()?;
+        let bitrate_bps = c.u32()?;
+        let fps = c.u32()?;
+        let since_epoch = Duration::from_nanos(c.u64()?);
+        let max_encode_size = match c.u8()? {
+            0 => None,
+            1 => Some((c.u32()?, c.u32()?)),
+            other => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("invalid max_encode_size tag {other}"),
+                ));
+            }
+        };
         Ok(Self {
             display,
             codecs,
-            bitrate_bps: c.u32()?,
-            fps: c.u32()?,
-            since_epoch: Duration::from_nanos(c.u64()?),
+            bitrate_bps,
+            fps,
+            since_epoch,
+            max_encode_size,
         })
     }
 }
@@ -334,8 +360,12 @@ impl WorkerEngine {
             .name("penflow-media-log".into())
             .spawn(move || {
                 use std::io::BufRead;
-                for line in io::BufReader::new(stderr).lines().map_while(Result::ok) {
-                    eprintln!("[media] {line}");
+                let mut reader = io::BufReader::new(stderr);
+                let mut buf = Vec::new();
+                while matches!(reader.read_until(b'\n', &mut buf), Ok(n) if n > 0) {
+                    let line = String::from_utf8_lossy(&buf);
+                    eprintln!("[media] {}", line.trim_end_matches(['\r', '\n']));
+                    buf.clear();
                 }
             });
         let fail = |child: &mut Child, why: String| {
@@ -356,16 +386,19 @@ impl WorkerEngine {
             thread::Builder::new()
                 .name("penflow-media-reader".into())
                 .spawn(move || read_worker(&mut stdout, started_tx, &queue, &failure))
-                .map_err(|e| EngineError::Worker(format!("reader thread: {e}")))?
+                .map_err(|e| fail(&mut child, format!("reader thread: {e}")))?
         };
         let started = match started_rx.recv_timeout(START_TIMEOUT) {
             Ok(Ok(s)) => s,
-            Ok(Err(why)) => return Err(fail(&mut child, why)),
+            Ok(Err(why)) => {
+                let err = fail(&mut child, why);
+                let _ = reader.join();
+                return Err(err);
+            }
             Err(_) => {
-                return Err(fail(
-                    &mut child,
-                    format!("no answer within {START_TIMEOUT:?}"),
-                ))
+                let err = fail(&mut child, format!("no answer within {START_TIMEOUT:?}"));
+                let _ = reader.join();
+                return Err(err);
             }
         };
         Ok((
@@ -476,22 +509,30 @@ fn read_worker(
 /// says stop or goes away. Returns the process exit code.
 pub fn run_worker() -> i32 {
     let mut out = BufWriter::new(io::stdout().lock());
-    let request = match read_msg(&mut io::stdin().lock()) {
-        Ok(Some((START, p))) => match StartRequest::decode(&p) {
-            Ok(r) => r,
-            Err(e) => {
-                eprintln!("bad START message: {e}");
-                return 2;
-            }
-        },
-        _ => return 2,
-    };
-    eprintln!("started for {}", request.display);
     let fail = |out: &mut BufWriter<_>, why: String| {
         eprintln!("{why}");
         let _ = write_msg(out, FAILED, why.as_bytes());
         1
     };
+    let request = match read_msg(&mut io::stdin().lock()) {
+        Ok(Some((START, p))) => match StartRequest::decode(&p) {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = fail(&mut out, format!("bad START message: {e}"));
+                return 2;
+            }
+        },
+        Ok(Some((kind, _))) => {
+            let _ = fail(&mut out, format!("expected START, got message {kind}"));
+            return 2;
+        }
+        Ok(None) => return 2,
+        Err(e) => {
+            let _ = fail(&mut out, format!("reading START: {e}"));
+            return 2;
+        }
+    };
+    eprintln!("started for {}", request.display);
 
     let monitor = match crate::Engine::list_monitors() {
         Ok(m) => m
@@ -510,6 +551,7 @@ pub fn run_worker() -> i32 {
         .bitrate_bps(request.bitrate_bps)
         .fps(request.fps)
         .pts_epoch(epoch)
+        .max_encode_size(request.max_encode_size)
         .in_process_only()
         .start()
     {
@@ -583,8 +625,26 @@ mod tests {
             bitrate_bps: 30_000_000,
             fps: 120,
             since_epoch: Duration::from_millis(1234),
+            max_encode_size: Some((1920, 1200)),
         };
         assert_eq!(StartRequest::decode(&req.encode()).unwrap(), req);
+
+        let req_native = StartRequest {
+            max_encode_size: None,
+            ..req
+        };
+        assert_eq!(
+            StartRequest::decode(&req_native.encode()).unwrap(),
+            req_native
+        );
+
+        let mut bad_tag = req_native.encode();
+        *bad_tag.last_mut().unwrap() = 2;
+        assert!(StartRequest::decode(&bad_tag).is_err());
+
+        let mut truncated = req_native.encode();
+        *truncated.last_mut().unwrap() = 1;
+        assert!(StartRequest::decode(&truncated).is_err());
 
         let st = Started {
             frame_size: (2880, 1800),

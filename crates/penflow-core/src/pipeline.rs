@@ -7,7 +7,9 @@
 //! Loop shape:
 //!   1. Read the IDR-request flag (cleared atomically).
 //!   2. `acquire_frame(timeout)` from DDA.
-//!   3. If a real frame arrived, `CopyResource` it into the keepalive.
+//!   3. If a real frame arrived (and the user desktop is shown), move it into
+//!      the keepalive via `CopyResource` (same-size BGRA8) or `TonemapBlitter`
+//!      (HDR / non-BGRA8 / downscaled), then composite the cursor sprite.
 //!      If it timed out, the keepalive holds the last frame — reusing it
 //!      keeps the encoder warm and avoids the 80 ms cold-start spike.
 //!   4. `converter.convert(&keepalive)` writes the cached NV12 output.
@@ -75,13 +77,18 @@ impl Drop for MmcssGuard {
 /// Tunables for the encoder loop. Defaults match the v1.0 reference rig.
 #[derive(Clone, Copy, Debug)]
 pub struct PipelineConfig {
+    /// Encode / keepalive width (pixels).
     pub width: u32,
+    /// Encode / keepalive height (pixels).
     pub height: u32,
+    /// Expected captured frame width (pixels). May exceed `width` when downscaling.
+    pub capture_width: u32,
+    /// Expected captured frame height (pixels). May exceed `height` when downscaling.
+    pub capture_height: u32,
     pub fps: u32,
-    /// `acquire_frame` timeout. Sunshine recommends 200 ms (HANDOFF §1.2);
-    /// shorter values mean faster cold-recovery from DDA hiccups but also
-    /// more CPU spinning when the desktop is static. 200 ms is fine because
-    /// we resubmit the keepalive on timeout.
+    /// `acquire_frame` timeout. Shorter values increase CPU wakeups when the
+    /// desktop is static; `Default` uses 16 ms to pace keepalive resubmissions
+    /// near 60 fps (Sunshine uses 200 ms, HANDOFF §1.2).
     pub acquire_timeout: Duration,
     /// Packet queue capacity. Drop-oldest-on-overflow (see `PacketQueue`),
     /// so depth tunes how many frames of consumer stall can stack up before
@@ -115,6 +122,8 @@ impl Default for PipelineConfig {
         Self {
             width: 2560,
             height: 1440,
+            capture_width: 2560,
+            capture_height: 1440,
             fps: 60,
             // 16 ms = one frame at 60 fps. See `EngineBuilder`'s default
             // for the full rationale — this is also the **decoder feed
@@ -174,7 +183,14 @@ impl Pipeline {
         // stream rather than refusing to start. The most likely failure is
         // D3DCompile / D3DCompiler_47.dll missing, which is rare on Win10+
         // but possible on hardened images.
-        let cursor_blitter = match CursorBlitter::new(&ctx, &keepalive, cfg.width, cfg.height) {
+        let cursor_blitter = match CursorBlitter::new(
+            &ctx,
+            &keepalive,
+            cfg.capture_width,
+            cfg.capture_height,
+            cfg.width,
+            cfg.height,
+        ) {
             Ok(b) => Some(b),
             Err(e) => {
                 eprintln!(
@@ -186,13 +202,13 @@ impl Pipeline {
             }
         };
 
-        // Tonemap blitter: handles the case where DDA returns a non-BGRA
-        // format (HDR10 PQ from a fullscreen-exclusive HDR app, scRGB
-        // float from a Windows-HDR-on desktop). When the DDA frame is
-        // already BGRA8 we take the `CopyResource` fast path and the
-        // blitter goes unused for the session. Build it eagerly so we
-        // surface shader-compile failures at session start rather than
-        // mid-stream when HDR happens to switch on.
+        // Tonemap blitter: handles non-BGRA formats (HDR10 PQ, scRGB float,
+        // RGBA8) AND any capture→encode downscale (including BGRA8). When the
+        // DDA frame is already same-size BGRA8 we take the `CopyResource` fast
+        // path and the blitter goes unused. Build it eagerly so we surface
+        // shader-compile failures at session start rather than mid-stream when
+        // HDR switches on — and fail fast here if downscaling is required.
+        let cfg_needs_scale = (cfg.capture_width, cfg.capture_height) != (cfg.width, cfg.height);
         let tonemap_blitter = match TonemapBlitter::new(&ctx, &keepalive, cfg.width, cfg.height) {
             Ok(b) => {
                 // Push the user's "SDR content brightness" slider value
@@ -209,9 +225,17 @@ impl Pipeline {
                 Some(b)
             }
             Err(e) => {
+                if cfg_needs_scale {
+                    eprintln!(
+                        "[pipeline] TonemapBlitter::new failed ({:?}); cannot downscale \
+                         {}x{} -> {}x{}.",
+                        e, cfg.capture_width, cfg.capture_height, cfg.width, cfg.height
+                    );
+                    return Err(e);
+                }
                 eprintln!(
                     "[pipeline] TonemapBlitter::new failed ({:?}); HDR-display capture will \
-                     show as black. SDR (BGRA) capture is unaffected.",
+                     show as black. Same-size SDR (BGRA) capture is unaffected.",
                     e
                 );
                 None
@@ -261,6 +285,7 @@ impl Pipeline {
                     start_instant: pts_epoch,
                     last_dda_format: None,
                     blanked: false,
+                    trace: std::env::var_os("PENFLOW_PIPELINE_TRACE").is_some(),
                 };
                 // A panic must end the stream like an error does: record
                 // it and close the queue, or the session waits on a
@@ -333,7 +358,8 @@ impl Pipeline {
     }
 
     /// Total number of times the loop fell back to encoding the keepalive
-    /// because DDA timed out (HANDOFF §2.3 #2 prevention metric).
+    /// because DDA timed out while the user desktop was shown
+    /// (HANDOFF §2.3 #2 prevention metric).
     pub fn keepalive_uses(&self) -> u64 {
         self.keepalive_uses.load(Ordering::Acquire)
     }
@@ -372,16 +398,16 @@ struct LoopState {
     /// `None` if compositor failed to build (see Pipeline::start). When
     /// `None`, cursor blits are silently skipped.
     cursor_blitter: Option<CursorBlitter>,
-    /// Format-conversion + tonemap shader, used when DDA returns
-    /// non-BGRA frames (HDR10 PQ, scRGB float). `None` only if shader
-    /// compile failed at startup — in which case HDR captures will be
-    /// black. SDR captures fall through to the `CopyResource` fast
-    /// path and don't depend on this.
+    /// Format-conversion, tonemap, and downscale shader, used when DDA
+    /// returns non-BGRA frames (HDR10 PQ, scRGB float, RGBA8) or when
+    /// `capture_size != encode_size`. `None` only if shader compile failed
+    /// at startup without downscaling (in which case HDR captures will be
+    /// black; same-size SDR BGRA captures still use `CopyResource`).
     tonemap_blitter: Option<TonemapBlitter>,
     /// Last pointer position seen from DDA. Persisted across frames because
     /// `AcquiredFrame::pointer_position()` returns `None` on frames where
     /// the cursor didn't move; we still need to draw it at the previous
-    /// location since `CopyResource` overwrites the keepalive each tick.
+    /// location since each copy/blit overwrites the keepalive.
     last_pointer: Option<PointerPosition>,
     queue: Arc<PacketQueue<EncodedPacket>>,
     stop: Arc<AtomicBool>,
@@ -398,6 +424,8 @@ struct LoopState {
     /// The keepalive was cleared to black because the user's desktop is
     /// not on screen (PC locked, UAC prompt).
     blanked: bool,
+    /// Cached `PENFLOW_PIPELINE_TRACE` flag, read once at `Pipeline::start`.
+    trace: bool,
 }
 
 impl LoopState {
@@ -410,7 +438,7 @@ impl LoopState {
 
     fn tick(&mut self) -> EngineResult<()> {
         let force_idr = self.idr_request.swap(false, Ordering::AcqRel);
-        let trace = std::env::var_os("PENFLOW_PIPELINE_TRACE").is_some();
+        let trace = self.trace;
         if trace {
             eprintln!(
                 "[pipeline] tick: acquiring (timeout={:?})",
@@ -431,6 +459,7 @@ impl LoopState {
         if !desktop_shown && !self.blanked {
             clear_bgra_texture_to_black(&self.ctx, &self.keepalive)?;
             self.blanked = true;
+            self.last_pointer = None;
         } else if desktop_shown {
             self.blanked = false;
         }
@@ -452,41 +481,54 @@ impl LoopState {
 
                 // Move DDA pixels into the BGRA keepalive. Two paths:
                 //
-                //   - **Fast path**: when DDA returns BGRA8 (the common
-                //     SDR case, also always true for the bundled VDD),
-                //     `CopyResource` is a pure GPU memcpy — ~150 µs at
-                //     4K on RTX 5070.
+                //   - **Fast path**: when DDA returns same-size BGRA8 (the
+                //     common unscaled SDR case, also always true for the
+                //     bundled VDD), `CopyResource` is a pure GPU memcpy —
+                //     ~150 µs at 4K on RTX 5070.
                 //
                 //   - **Tonemap path**: when DDA returns RGBA8 / HDR10
-                //     PQ / scRGB float, run a pixel shader that does
-                //     transfer-function decode + tonemap + sRGB encode.
-                //     Sits at ~300-500 µs at 4K. Required because
-                //     `CopyResource` between mismatched formats silently
-                //     no-ops, leaving the keepalive black (the bug
-                //     behind "tablet shows black + only the cursor").
+                //     PQ / scRGB float or when downscaling (`needs_scale`),
+                //     run a pixel shader that does transfer-function decode
+                //     + tonemap + sRGB encode (or passthrough linear sample
+                //     for BGRA8 downscale). Required because `CopyResource`
+                //     between mismatched formats or sizes silently no-ops.
                 //
                 // The tonemap blitter is `None` only if shader
-                // compilation failed at session start; in that case we
-                // fall through to `CopyResource` for everything, which
-                // will be visibly broken on HDR sources but at least
-                // SDR captures still work.
+                // compilation failed at session start on an unscaled
+                // stream; scaled streams fail fast in `Pipeline::start`
+                // (and guard against `None` here too).
                 // CopyResource between textures of different sizes is a
                 // silent no-op: the stream would freeze on the last frame
                 // while looking connected. The capturer catches mode changes
                 // on reinit; this catches any it can't see.
                 let (fw, fh) = texture_size(frame.texture());
-                if (fw, fh) != (self.cfg.width, self.cfg.height) {
+                if (fw, fh) != (self.cfg.capture_width, self.cfg.capture_height) {
                     return Err(crate::error::EngineError::DisplayChanged(format!(
-                        "captured frames are {fw}x{fh}, the stream is {}x{}",
-                        self.cfg.width, self.cfg.height
+                        "captured frames are {fw}x{fh}, expected {}x{}",
+                        self.cfg.capture_width, self.cfg.capture_height
                     )));
                 }
                 let dda_format = texture_format(frame.texture());
                 let needs_tonemap = !is_bgra8(dda_format);
-                if needs_tonemap {
+                let needs_scale = (fw, fh) != (self.cfg.width, self.cfg.height);
+                if needs_tonemap || needs_scale {
                     if let Some(blitter) = self.tonemap_blitter.as_ref() {
-                        log_format_change_once(&mut self.last_dda_format, dda_format);
+                        log_format_change_once(
+                            &mut self.last_dda_format,
+                            dda_format,
+                            needs_scale,
+                            true,
+                            (fw, fh),
+                            (self.cfg.width, self.cfg.height),
+                        );
                         if let Err(e) = blitter.convert(&self.ctx, frame.texture(), dda_format) {
+                            if needs_scale {
+                                eprintln!(
+                                    "[pipeline] shader downscale {fw}x{fh} -> {}x{} failed: {e:?}",
+                                    self.cfg.width, self.cfg.height
+                                );
+                                return Err(e);
+                            }
                             eprintln!(
                                 "[pipeline] tonemap convert ERR (fmt={}): {e:?} — \
                                  falling back to CopyResource (will be black)",
@@ -498,11 +540,24 @@ impl LoopState {
                                     .CopyResource(&self.keepalive, frame.texture());
                             }
                         }
+                    } else if needs_scale {
+                        eprintln!(
+                            "[pipeline] cannot downscale {fw}x{fh} -> {}x{} without TonemapBlitter",
+                            self.cfg.width, self.cfg.height
+                        );
+                        return Err(crate::error::EngineError::NotInitialized);
                     } else {
                         // Tonemap blitter unavailable (shader compile
                         // failed at startup). Logging once is enough —
                         // every subsequent tick would otherwise spam.
-                        log_format_change_once(&mut self.last_dda_format, dda_format);
+                        log_format_change_once(
+                            &mut self.last_dda_format,
+                            dda_format,
+                            false,
+                            false,
+                            (fw, fh),
+                            (self.cfg.width, self.cfg.height),
+                        );
                         unsafe {
                             self.ctx
                                 .immediate_context
@@ -510,10 +565,16 @@ impl LoopState {
                         }
                     }
                 } else {
-                    // BGRA8 fast path. Reset the "last format we logged
-                    // about" tracker so a future HDR-on toggle gets
-                    // logged again.
-                    log_format_change_once(&mut self.last_dda_format, dda_format);
+                    // Same-size BGRA8 fast path. Record the current format so
+                    // a future HDR-on toggle gets logged once when it occurs.
+                    log_format_change_once(
+                        &mut self.last_dda_format,
+                        dda_format,
+                        false,
+                        self.tonemap_blitter.is_some(),
+                        (fw, fh),
+                        (self.cfg.width, self.cfg.height),
+                    );
                     unsafe {
                         self.ctx
                             .immediate_context
@@ -544,8 +605,8 @@ impl LoopState {
                 }
                 drop(frame);
 
-                // Composite the cursor onto the freshly-copied keepalive. The
-                // CopyResource above wipes any cursor we drew last tick, so we
+                // Composite the cursor onto the freshly-written keepalive. The
+                // copy/blit above wipes any cursor we drew last tick, so we
                 // always re-blit. When `Visible=false` (cursor on a different
                 // monitor) we skip — the keepalive then carries no cursor
                 // until DDA tells us otherwise.
@@ -565,17 +626,17 @@ impl LoopState {
                 //   - has_real_frame=true → keepalive holds the last
                 //     captured DDA frame (HANDOFF §2.3 #2 cold-start
                 //     protection).
-                //   - has_real_frame=false → keepalive is the zero-
-                //     initialised black BGRA texture from
-                //     create_bgra_keepalive_texture. We still encode it
+                //   - has_real_frame=false → keepalive holds the explicit
+                //     black clear from `Pipeline::start`. We still encode it
                 //     so wait_for_keyframe sees an IDR; otherwise on a
                 //     freshly-extended VDD output (where the desktop can be
                 //     blank with no content changes, so DDA may not fire)
-                //     wait_for_keyframe times out forever. Pipeline::start
-                //     explicitly cleared the keepalive texture to black, so
-                //     the first frame is valid even before anything paints
-                //     onto the new desktop.
-                self.keepalive_uses.fetch_add(1, Ordering::AcqRel);
+                //     wait_for_keyframe times out forever.
+                // Don't count ticks intentionally blanked while the PC is
+                // locked or a UAC prompt is up (no DDA timeout fallback).
+                if desktop_shown {
+                    self.keepalive_uses.fetch_add(1, Ordering::AcqRel);
+                }
             }
         }
 
@@ -680,8 +741,8 @@ fn texture_size(tex: &windows::Win32::Graphics::Direct3D11::ID3D11Texture2D) -> 
 }
 
 /// Read just the texture's DXGI format. Used by the pipeline tick to
-/// route between the BGRA `CopyResource` fast path and the HDR-aware
-/// `TonemapBlitter`.
+/// route between the same-size BGRA `CopyResource` fast path and
+/// `TonemapBlitter` (HDR / non-BGRA8 / downscaling).
 fn texture_format(
     tex: &windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
 ) -> windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT {
@@ -690,7 +751,8 @@ fn texture_format(
     desc.Format
 }
 
-/// Whether the DDA format can take the `CopyResource` fast path.
+/// Whether the DDA format alone is compatible with `CopyResource` (the caller
+/// must also check that capture and encode sizes match).
 /// D3D11 `CopyResource` requires identical source/destination formats,
 /// so this is strictly `B8G8R8A8_UNORM`. RGBA8, R10G10B10A2, and
 /// RGBA16F all go through the tonemap shader.
@@ -705,6 +767,10 @@ fn is_bgra8(fmt: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT) -> bool {
 fn log_format_change_once(
     last: &mut Option<windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT>,
     current: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
+    needs_scale: bool,
+    blitter_available: bool,
+    capture_size: (u32, u32),
+    encode_size: (u32, u32),
 ) {
     if *last == Some(current) {
         return;
@@ -712,15 +778,28 @@ fn log_format_change_once(
     let prev_str = last
         .map(|f| format!("{}", f.0))
         .unwrap_or_else(|| "<initial>".into());
-    let path = if is_bgra8(current) {
+    let path = if !is_bgra8(current) && !blitter_available {
+        "CopyResource fallback — TonemapBlitter unavailable (will be black)"
+    } else if !is_bgra8(current) && needs_scale {
+        "TonemapBlitter shader + downscale path"
+    } else if needs_scale {
+        "TonemapBlitter downscale path"
+    } else if is_bgra8(current) {
         "CopyResource fast path"
     } else {
         "TonemapBlitter shader path"
     };
-    eprintln!(
-        "[pipeline] DDA format {} → {} ({})",
-        prev_str, current.0, path
-    );
+    if needs_scale {
+        eprintln!(
+            "[pipeline] DDA format {} → {} ({}, {}x{} → {}x{})",
+            prev_str, current.0, path, capture_size.0, capture_size.1, encode_size.0, encode_size.1
+        );
+    } else {
+        eprintln!(
+            "[pipeline] DDA format {} → {} ({})",
+            prev_str, current.0, path
+        );
+    }
     *last = Some(current);
 }
 
@@ -760,6 +839,8 @@ mod tests {
         let cfg = PipelineConfig {
             width,
             height,
+            capture_width: width,
+            capture_height: height,
             fps: 60,
             acquire_timeout: Duration::from_millis(50),
             packet_queue_capacity: 16,
@@ -767,9 +848,7 @@ mod tests {
             scrgb_sdr_scale: 1.0,
         };
         let conv = ColorConverter::new(&ctx, cfg.width, cfg.height, cfg.fps).expect("conv");
-        // Build the encoder session BEFORE moving ctx into the capturer
-        // (capturer takes ownership; we need ctx for both, so clone the
-        // adapter and rebuild a second context for the encoder).
+        // Share the same D3D11 context with the encoder (matching `Engine::start`).
         let backend = MfBackend::new().expect("MfBackend");
         let session_cfg = SessionConfig {
             width: cfg.width,

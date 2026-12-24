@@ -19,10 +19,14 @@ pub mod vdd;
 
 #[cfg(windows)]
 pub use session::{
-    InjectorFactory, Session, SessionConfig, SessionError, SessionEvent, VddSettingsWriter,
+    InjectorFactory, Session, SessionConfig, SessionError, SessionEvent, SessionTopology,
+    VddSettingsWriter,
 };
 #[cfg(windows)]
-pub use vdd::{install_driver, uninstall_driver, VddController, VddError};
+pub use vdd::{
+    apply_vdd_topology, install_driver, query_vdd_topology, uninstall_driver,
+    wait_for_vdd_target_available, DesiredVddTopology, VddController, VddError, VddTopology,
+};
 
 #[cfg(test)]
 mod tests {

@@ -802,10 +802,7 @@ fn leaving_proximity_clears_held_eraser() {
     let reentry = vmulti_reports(&m.pen(&hover(0, 0, 0)));
     assert_eq!(reentry.len(), 1);
     assert!(
-        reentry[0].in_range
-            && !reentry[0].inverted
-            && !reentry[0].eraser
-            && !reentry[0].tip_down
+        reentry[0].in_range && !reentry[0].inverted && !reentry[0].eraser && !reentry[0].tip_down
     );
 }
 

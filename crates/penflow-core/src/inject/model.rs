@@ -491,8 +491,7 @@ impl InputModel {
         let mut frames = Vec::with_capacity(snapshot.len() + if split { 0 } else { lifted.len() });
         for tp in snapshot {
             let was_down = self.last_touch_pos.contains_key(&tp.id);
-            let mut flags =
-                POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_CONFIDENCE;
+            let mut flags = POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_CONFIDENCE;
             if was_down {
                 flags |= POINTER_FLAG_UPDATE;
             } else {
@@ -716,10 +715,7 @@ fn same_binding(a: &Binding, b: &Binding) -> bool {
         (Binding::None, Binding::None)
         | (Binding::EraserToggle, Binding::EraserToggle)
         | (Binding::Barrel, Binding::Barrel) => true,
-        (
-            Binding::Shortcut { keys: ak, mode: am },
-            Binding::Shortcut { keys: bk, mode: bm },
-        ) => {
+        (Binding::Shortcut { keys: ak, mode: am }, Binding::Shortcut { keys: bk, mode: bm }) => {
             ak == bk
                 && matches!(
                     (am, bm),
@@ -727,8 +723,14 @@ fn same_binding(a: &Binding, b: &Binding) -> bool {
                 )
         }
         (
-            Binding::Mouse { button: ab, mode: am },
-            Binding::Mouse { button: bb, mode: bm },
+            Binding::Mouse {
+                button: ab,
+                mode: am,
+            },
+            Binding::Mouse {
+                button: bb,
+                mode: bm,
+            },
         ) => {
             ab == bb
                 && matches!(

@@ -76,6 +76,7 @@ class MainActivity : Activity() {
      *  session; re-evaluated on reconnect. */
     @Volatile
     private var screenOff: Boolean = false
+    private var lastClientState: PenflowClient.State = PenflowClient.State.Disconnected
 
     private var statusBarInsetTop = 0
     private var lastSourceWidth = 0
@@ -183,12 +184,29 @@ class MainActivity : Activity() {
                     hud.visibility = vis
                     statusView.visibility = vis
 
-                    // Screen-off: hide the video surface and dim the panel
-                    // (no video will arrive). Pen + touch input still flow.
+                    // Screen-off (Pen only): hide/show the video surface and dim/restore
+                    // the panel. Toggling mid-session fires surfaceDestroyed /
+                    // surfaceCreated automatically so PenflowClient pauses or
+                    // re-attaches the MediaCodec decoder without reconnecting.
+                    val wasScreenOff = screenOff
                     screenOff = cfg.screenOff
                     surfaceView.visibility =
                         if (cfg.screenOff) View.GONE else View.VISIBLE
-                    applyScreenBrightness(cfg.screenOff)
+                    if (isConnected) {
+                        applyScreenBrightness(cfg.screenOff)
+                    } else if (!cfg.screenOff) {
+                        applyScreenBrightness(false)
+                    }
+                    if (wasScreenOff != cfg.screenOff && isConnected) {
+                        if (cfg.screenOff) {
+                            // Entering PenOnly: immediately switch label to "pen only".
+                            renderState(lastClientState)
+                        } else {
+                            // Leaving PenOnly: avoid flashing stale target dims before
+                            // startNewStream emits the new video dimensions.
+                            statusView.text = "connected"
+                        }
+                    }
                 }
             },
         )
@@ -317,19 +335,24 @@ class MainActivity : Activity() {
     }
 
     private fun renderState(st: PenflowClient.State) {
+        lastClientState = st
         val wasConnected = isConnected
         val nowConnected = st is PenflowClient.State.Connected
         isConnected = nowConnected
-        if (!nowConnected) {
-            // Undo screen-off dimming when disconnected so the status is
-            // readable (it used to stay black until the next session).
-            if (screenOff) applyScreenBrightness(false)
+        if (nowConnected) {
+            applyScreenBrightness(screenOff)
+        } else if (screenOff) {
+            // Undo screen-off dimming and restore SurfaceView visibility when
+            // disconnected so status is readable and the surface is ready if
+            // the next session streams video.
+            applyScreenBrightness(false)
+            surfaceView.visibility = View.VISIBLE
         }
         statusView.text = when (st) {
             PenflowClient.State.Disconnected -> "disconnected"
             PenflowClient.State.Connecting -> "connecting…"
             is PenflowClient.State.Connected -> if (screenOff)
-                "pen tablet — display off (${st.width}x${st.height} target)"
+                "pen only (${st.width}x${st.height} target)"
             else
                 "connected ${st.width}x${st.height}@${st.fps}"
             is PenflowClient.State.Error -> "error: ${st.message}"

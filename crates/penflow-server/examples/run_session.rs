@@ -20,7 +20,7 @@ use std::process::ExitCode;
 use penflow_core::encoder::Codec;
 use penflow_core::Engine;
 use penflow_server::vdd;
-use penflow_server::{Session, SessionConfig, SessionEvent, VddController};
+use penflow_server::{Session, SessionConfig, SessionEvent, SessionTopology, VddController};
 use penflow_transport::adb::AdbLocalAbstractTransport;
 use penflow_transport::Transport;
 
@@ -180,8 +180,12 @@ async fn run_session_main() -> Result<(), Box<dyn std::error::Error>> {
         vdd_target_resolution: None,
         vdd_prepare_settings: None,
         hud_enabled: true,
-        screen_off: false,
+        topology: SessionTopology::Extend,
+        max_encode_size: None,
+        target_monitor_device: None,
+        topology_watch: None,
         disable_touch: false,
+        disable_touch_watch: None,
         pen_profile: penflow_core::inject::binding::PenButtonProfile::default(),
         pen_profile_watch: None,
         pressure_curve: penflow_core::inject::pressure::PressureCurve::default(),
@@ -213,6 +217,18 @@ async fn run_session_main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 SessionEvent::Errored(e) => {
                     eprintln!("[run_session] session error: {e}");
+                }
+                SessionEvent::TopologyChanged(topo) => {
+                    println!("[run_session] topology changed by Windows: {topo:?}");
+                }
+                SessionEvent::ClientDroppedAbruptly {
+                    stream_age,
+                    stream_summary,
+                } => {
+                    eprintln!(
+                        "[run_session] client dropped abruptly after {:.1}s ({stream_summary})",
+                        stream_age.as_secs_f32()
+                    );
                 }
             }
         }

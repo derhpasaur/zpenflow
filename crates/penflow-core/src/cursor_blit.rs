@@ -1,8 +1,10 @@
-//! GPU compositor: blit one cursor sprite onto the captured BGRA keepalive
-//! before colour conversion. Lets us keep `HardwareCursor=true` on the VDD
-//! (so DWM does NOT compose the cursor into the framebuffer at all) and
-//! still ship a cursor-bearing video stream — saving the one-frame DWM
-//! compositor delay that the `HardwareCursor=false` workaround pays for.
+//! GPU compositor: blit one cursor sprite onto the BGRA keepalive before
+//! colour conversion. In Extend mode this lets us keep `HardwareCursor=true`
+//! on the VDD (so DWM does NOT compose the cursor into the framebuffer at all)
+//! and still ship a cursor-bearing video stream — saving the one-frame DWM
+//! compositor delay that the `HardwareCursor=false` workaround pays for. In
+//! Duplicate/scaled capture modes it projects DDA's capture-space cursor
+//! coordinates and shape into the encode-sized keepalive viewport.
 //!
 //! Path is: VS pass-through (NDC pos + UV) → PS samples a BGRA cursor
 //! texture → blend state SRC=ONE, DEST=INV_SRC_ALPHA (premultiplied alpha).
@@ -12,9 +14,10 @@
 //! blend state covers all three.
 //!
 //! State pollution: this module unconditionally re-binds VS, PS, IA, RS,
-//! OM, blend, and viewport on every `composite()` call. The pipeline's
-//! `ColorConverter::convert` runs through `ID3D11VideoContext1::VideoProcessorBlt`,
-//! which doesn't share state with the regular render pipeline, so stomping
+//! OM, blend, and viewport on every `composite()` call (leaving `target_rtv`
+//! bound and unbinding the SRV). `TonemapBlitter::convert` also rebinds its
+//! own graphics state, and `ColorConverter::convert` runs through
+//! `ID3D11VideoContext1::VideoProcessorBlt` (separate state), so stomping
 //! the immediate context is safe.
 
 use std::ffi::CString;
@@ -26,10 +29,10 @@ use windows::Win32::Graphics::Direct3D::{
 use windows::Win32::Graphics::Direct3D11::{
     ID3D11BlendState, ID3D11Buffer, ID3D11InputLayout, ID3D11PixelShader, ID3D11RasterizerState,
     ID3D11RenderTargetView, ID3D11SamplerState, ID3D11ShaderResourceView, ID3D11Texture2D,
-    ID3D11VertexShader, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE,
-    D3D11_BIND_VERTEX_BUFFER, D3D11_BLEND_DESC, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_ONE,
-    D3D11_BLEND_OP_ADD, D3D11_BLEND_ZERO, D3D11_BUFFER_DESC, D3D11_COLOR_WRITE_ENABLE_ALL,
-    D3D11_COMPARISON_NEVER, D3D11_CPU_ACCESS_WRITE, D3D11_CULL_NONE, D3D11_FILL_SOLID,
+    ID3D11VertexShader, D3D11_BIND_SHADER_RESOURCE, D3D11_BIND_VERTEX_BUFFER, D3D11_BLEND_DESC,
+    D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD, D3D11_BLEND_ZERO,
+    D3D11_BUFFER_DESC, D3D11_COLOR_WRITE_ENABLE_ALL, D3D11_COMPARISON_NEVER,
+    D3D11_CPU_ACCESS_WRITE, D3D11_CULL_NONE, D3D11_FILL_SOLID, D3D11_FILTER_MIN_MAG_MIP_LINEAR,
     D3D11_FILTER_MIN_MAG_MIP_POINT, D3D11_INPUT_ELEMENT_DESC, D3D11_INPUT_PER_VERTEX_DATA,
     D3D11_MAP_WRITE_DISCARD, D3D11_RASTERIZER_DESC, D3D11_RENDER_TARGET_BLEND_DESC,
     D3D11_RENDER_TARGET_VIEW_DESC, D3D11_RENDER_TARGET_VIEW_DESC_0, D3D11_RTV_DIMENSION_TEXTURE2D,
@@ -90,6 +93,8 @@ const VERTEX_BUFFER_BYTES: u32 = VERTEX_SIZE * 4;
 /// its render-target view. If the keepalive is ever swapped (it isn't,
 /// today), recreate the blitter.
 pub struct CursorBlitter {
+    source_w: u32,
+    source_h: u32,
     target_w: u32,
     target_h: u32,
 
@@ -124,12 +129,16 @@ unsafe impl Send for CursorBlitter {}
 
 impl CursorBlitter {
     /// Build a blitter pointed at `target` (the pipeline's BGRA keepalive).
-    /// `target_w`/`target_h` MUST match the texture's actual dimensions —
-    /// the same values the keepalive was created with — so NDC math lands
-    /// on the right pixels.
+    /// `source_w`/`source_h` are the capture-space dimensions (the coordinate
+    /// system DDA reports cursor positions and shapes in). `target_w`/`target_h`
+    /// MUST match `target`'s actual dimensions (the encode keepalive). When
+    /// `source != target`, NDC projection in capture space scales both cursor
+    /// position and sprite size accurately into the target viewport.
     pub fn new(
         ctx: &D3d11Context,
         target: &ID3D11Texture2D,
+        source_w: u32,
+        source_h: u32,
         target_w: u32,
         target_h: u32,
     ) -> EngineResult<Self> {
@@ -200,10 +209,16 @@ impl CursorBlitter {
         }
         let vertex_buffer = vb.ok_or(EngineError::NotInitialized)?;
 
-        // Sampler: point + clamp. Cursor sprites are pixel-art-perfect at
-        // 1:1; bilinear would smear the alpha edge.
+        // Sampler: point at 1:1 so cursor sprites stay pixel-art crisp;
+        // bilinear when scaling so 1 px cursor outlines (I-beam,
+        // crosshair, pen hover diamond) don't drop out under decimation.
+        let filter = if (source_w, source_h) == (target_w, target_h) {
+            D3D11_FILTER_MIN_MAG_MIP_POINT
+        } else {
+            D3D11_FILTER_MIN_MAG_MIP_LINEAR
+        };
         let samp_desc = D3D11_SAMPLER_DESC {
-            Filter: D3D11_FILTER_MIN_MAG_MIP_POINT,
+            Filter: filter,
             AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
             AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
             AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
@@ -277,6 +292,8 @@ impl CursorBlitter {
         let target_rtv = rtv.ok_or(EngineError::NotInitialized)?;
 
         Ok(Self {
+            source_w,
+            source_h,
             target_w,
             target_h,
             vs,
@@ -292,8 +309,9 @@ impl CursorBlitter {
     }
 
     /// Replace the cached cursor sprite with `shape`. Allocates a fresh
-    /// BGRA texture sized to the shape and uploads the pixels in one
-    /// `UpdateSubresource` call. Returns the new generation counter so
+    /// BGRA texture sized to the shape and uploads the pixels via initial
+    /// `D3D11_SUBRESOURCE_DATA` passed to `CreateTexture2D`. Returns the
+    /// new generation counter so
     /// callers can invalidate any draw-side state if needed (today the
     /// pipeline doesn't track this — every `composite()` references the
     /// current cached texture).
@@ -339,19 +357,18 @@ impl CursorBlitter {
             _texture: tex,
             srv,
         });
-        let _ = D3D11_BIND_RENDER_TARGET; // silence unused (kept for symmetry)
         Ok(next_gen)
     }
 
-    /// Composite the cached cursor onto the bound target at screen position
-    /// `(pos_x, pos_y)`, in target-local pixels. That is where the shape's
+    /// Composite the cached cursor onto `self.target_rtv` at screen position
+    /// `(pos_x, pos_y)`, in capture-local pixels. That is where the shape's
     /// top-left goes: DDA's `PointerPosition` already has the hotspot
     /// subtracted. Subtracting it again drew centred-hotspot cursors (the
     /// pen's hover diamond, the crosshair) off by one hotspot.
     ///
-    /// Returns silently when there's no cached shape, when the cursor lies
-    /// fully off-target, or when DDA reported `visible == false` (caller
-    /// should already have filtered that, but defensive).
+    /// Returns silently when there's no cached shape or when the cursor lies
+    /// fully outside capture space. Callers must skip `composite()` when DDA
+    /// reports `visible == false`.
     pub fn composite(&self, ctx: &D3d11Context, pos_x: i32, pos_y: i32) -> EngineResult<()> {
         let cursor = match &self.cursor {
             Some(c) => c,
@@ -362,8 +379,8 @@ impl CursorBlitter {
             pos_y,
             cursor.width,
             cursor.height,
-            self.target_w,
-            self.target_h,
+            self.source_w,
+            self.source_h,
         ) {
             Some(q) => q,
             None => return Ok(()),
@@ -466,8 +483,8 @@ impl CursorBlitter {
     }
 }
 
-/// Clipped quad for one cursor-on-target draw. Coordinates are NDC for
-/// position (so the vertex shader is a pass-through) and `[0,1]` for UV.
+/// Clipped quad for one cursor draw, computed in capture-space coordinates.
+/// Coordinates are NDC for position (pass-through VS) and `[0,1]` for UV.
 struct ClippedQuad {
     ndc_l: f32,
     ndc_r: f32,
@@ -484,29 +501,34 @@ fn compute_clipped_quad(
     cursor_y: i32,
     cursor_w: u32,
     cursor_h: u32,
-    target_w: u32,
-    target_h: u32,
+    source_w: u32,
+    source_h: u32,
 ) -> Option<ClippedQuad> {
-    let cw = cursor_w as i32;
-    let ch = cursor_h as i32;
-    let tw = target_w as i32;
-    let th = target_h as i32;
-    let dst_l = cursor_x.max(0);
-    let dst_t = cursor_y.max(0);
-    let dst_r = (cursor_x + cw).min(tw);
-    let dst_b = (cursor_y + ch).min(th);
+    let cw = cursor_w as i64;
+    let ch = cursor_h as i64;
+    let sw = source_w as i64;
+    let sh = source_h as i64;
+    if cw == 0 || ch == 0 || sw == 0 || sh == 0 {
+        return None;
+    }
+    let cx = cursor_x as i64;
+    let cy = cursor_y as i64;
+    let dst_l = cx.max(0);
+    let dst_t = cy.max(0);
+    let dst_r = (cx + cw).min(sw);
+    let dst_b = (cy + ch).min(sh);
     if dst_l >= dst_r || dst_t >= dst_b {
         return None;
     }
-    let u_l = (dst_l - cursor_x) as f32 / cw as f32;
-    let v_t = (dst_t - cursor_y) as f32 / ch as f32;
-    let u_r = (dst_r - cursor_x) as f32 / cw as f32;
-    let v_b = (dst_b - cursor_y) as f32 / ch as f32;
+    let u_l = (dst_l - cx) as f32 / cw as f32;
+    let v_t = (dst_t - cy) as f32 / ch as f32;
+    let u_r = (dst_r - cx) as f32 / cw as f32;
+    let v_b = (dst_b - cy) as f32 / ch as f32;
     Some(ClippedQuad {
-        ndc_l: (dst_l as f32 / tw as f32) * 2.0 - 1.0,
-        ndc_r: (dst_r as f32 / tw as f32) * 2.0 - 1.0,
-        ndc_t: 1.0 - (dst_t as f32 / th as f32) * 2.0,
-        ndc_b: 1.0 - (dst_b as f32 / th as f32) * 2.0,
+        ndc_l: (dst_l as f32 / sw as f32) * 2.0 - 1.0,
+        ndc_r: (dst_r as f32 / sw as f32) * 2.0 - 1.0,
+        ndc_t: 1.0 - (dst_t as f32 / sh as f32) * 2.0,
+        ndc_b: 1.0 - (dst_b as f32 / sh as f32) * 2.0,
         u_l,
         u_r,
         v_t,
@@ -546,5 +568,16 @@ mod tests {
     fn quad_off_screen_returns_none() {
         assert!(compute_clipped_quad(2000, 50, 32, 32, 1920, 1080).is_none());
         assert!(compute_clipped_quad(50, -100, 32, 32, 1920, 1080).is_none());
+    }
+
+    #[test]
+    fn quad_downscale_projects_in_capture_space() {
+        // 64x64 HiDPI cursor at center of a 3840x2400 capture surface maps to
+        // NDC [0, 64/3840*2] horizontally, which spans exactly 32 px on a 1920-wide viewport.
+        let q = compute_clipped_quad(1920, 1200, 64, 64, 3840, 2400).unwrap();
+        assert!((q.ndc_l - 0.0).abs() < 1e-6);
+        assert!((q.ndc_t - 0.0).abs() < 1e-6);
+        assert!((q.ndc_r - (64.0 / 3840.0) * 2.0).abs() < 1e-6);
+        assert!((q.ndc_b + (64.0 / 2400.0) * 2.0).abs() < 1e-6);
     }
 }

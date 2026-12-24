@@ -1,6 +1,7 @@
 //! GPU compositor that converts a DDA frame texture (any of the four
 //! supported scan-out formats) into the pipeline's BGRA8 keepalive,
-//! applying the appropriate tonemap when the source is HDR.
+//! applying the appropriate tonemap when the source is HDR and/or
+//! bilinear downscaling when capture and encode dimensions differ.
 //!
 //! # Why
 //!
@@ -9,7 +10,7 @@
 //! display in HDR mode, Windows' compositor scans out in
 //! `DXGI_FORMAT_R16G16B16A16_FLOAT` (scRGB linear) — `CopyResource`
 //! between mismatched formats silently no-ops, leaving the keepalive at
-//! the zero-initialised black it was cleared to. Symptom on the tablet:
+//! the black it was explicitly cleared to. Symptom on the tablet:
 //! a pure-black video stream with only the OS cursor visible.
 //!
 //! `ID3D11VideoProcessor` (the API we already use for BGRA→NV12) **cannot
@@ -27,10 +28,10 @@
 //!
 //! | DDA format                    | `input_color_space` | Path                                       |
 //! |-------------------------------|---------------------|--------------------------------------------|
-//! | `B8G8R8A8_UNORM`              | (handled upstream)  | `CopyResource` fast path in `pipeline.rs`  |
+//! | `B8G8R8A8_UNORM`              | 0 (sRGB SDR)        | `CopyResource` at 1:1; shader when scaling |
 //! | `R8G8B8A8_UNORM`              | 0 (sRGB SDR)        | sample → swizzle → write                   |
 //! | `R10G10B10A2_UNORM` (HDR10)   | 2 (PQ)              | PQ decode → BT.2020→BT.709 → ACES → sRGB   |
-//! | `R16G16B16A16_FLOAT` (scRGB)  | 1 (scRGB linear)    | already linear → ACES → sRGB               |
+//! | `R16G16B16A16_FLOAT` (scRGB)  | 1 (scRGB linear)    | linear ÷ `scrgb_sdr_scale` → saturate → sRGB |
 //!
 //! Generality is preserved by D3D11's design: `Texture2D<float4>` sampling
 //! is format-agnostic at the shader level — the SRV's `Format` field
@@ -123,9 +124,9 @@ float3 ST2084ToLinear(float3 v) {
 }
 
 float3 LinearToSRGB(float3 c) {
-    // Matches DirectXTK's LinearToSRGBEst — fast pow-based approximation.
-    // Differs from the exact piecewise sRGB curve by < 0.5 / 255 in
-    // every channel, well below 8-bit quantisation.
+    // Fast pow-based sRGB approximation. Differs from the exact piecewise
+    // sRGB curve by up to ~8.6 / 255 in very dark shadows (c ≈ 0.002),
+    // shrinking quickly across midtones and highlights.
     return pow(abs(c), 1.0 / 2.2);
 }
 
@@ -151,8 +152,8 @@ float4 ps_main(VS_OUT i) : SV_TARGET {
     if (input_color_space == 0) {
         // Source is sRGB-encoded SDR (BGRA8 / RGBA8). Sampler returns
         // raw gamma-encoded values; RTV is BGRA8_UNORM; no transform
-        // needed. (Channel swizzle is handled by the SRV format choice
-        // upstream — RGBA8 input is auto-swizzled to BGRA on RTV write.)
+        // needed. (Both RGBA8 and BGRA8 sample as logical (R,G,B,A); the
+        // BGRA8_UNORM RTV writes channels in BGRA memory order.)
         return src;
     }
 
@@ -188,7 +189,9 @@ float4 ps_main(VS_OUT i) : SV_TARGET {
         float3 linear_bt2020_abs = ST2084ToLinear(src.rgb);
         float3 linear_bt2020_scrgb = linear_bt2020_abs * (10000.0 / SCRGB_WHITE_NITS);
         float3 linear_rec709 = mul(REC2020_TO_REC709, linear_bt2020_scrgb);
-        sdr_linear = ToneMapACESFilmic(linear_rec709);
+        // Clamp out-of-gamut negatives before ACES: negative inputs bend
+        // back positive in its numerator and lift saturated colors to white.
+        sdr_linear = ToneMapACESFilmic(max(linear_rec709, 0.0));
     }
 
     // Encode for the BGRA8 keepalive (RTV is `_UNORM` not `_UNORM_SRGB`,
@@ -225,11 +228,16 @@ pub enum InputColorSpace {
 
 /// Map a DXGI scan-out format to the `InputColorSpace` we feed the
 /// shader. Returns `None` for formats the blitter doesn't handle —
-/// caller should fall back to `CopyResource` (BGRA8) or fail loudly.
+/// callers must either use `CopyResource` (1:1 BGRA8 only) or fail loudly.
+///
+/// `B8G8R8A8_UNORM` maps to `InputColorSpace::SdrSrgb` so callers can
+/// intentionally route BGRA8 frames through the shader path whenever
+/// `capture_size != encode_size` (GPU bilinear downscaling).
 pub fn input_color_space_for(fmt: DXGI_FORMAT) -> Option<InputColorSpace> {
     match fmt {
-        // Caller should NOT route BGRA through here — it's a wasted GPU
-        // pass when CopyResource works. We accept it for completeness.
+        // At 1:1 dimensions, callers take the `CopyResource` fast path instead.
+        // When `capture_size != encode_size`, BGRA8 is intentionally routed
+        // here for bilinear GPU downscaling (passthrough color space).
         f if f == DXGI_FORMAT_B8G8R8A8_UNORM => Some(InputColorSpace::SdrSrgb),
         f if f == DXGI_FORMAT_R8G8B8A8_UNORM => Some(InputColorSpace::SdrSrgb),
         f if f == DXGI_FORMAT_R16G16B16A16_FLOAT => Some(InputColorSpace::ScrgbLinear),
@@ -238,6 +246,13 @@ pub fn input_color_space_for(fmt: DXGI_FORMAT) -> Option<InputColorSpace> {
     }
 }
 
+/// GPU shader blitter that composites captured DDA/WGC frames into the
+/// pipeline's encode-sized BGRA8 keepalive (`target_w × target_h`).
+///
+/// Handles both HDR/non-BGRA8 format conversion (scRGB linear, HDR10 PQ,
+/// RGBA8 swizzle) and bilinear GPU downscaling — including `B8G8R8A8_UNORM`
+/// SDR sources intentionally routed through the shader path whenever
+/// `capture_size != encode_size`.
 pub struct TonemapBlitter {
     target_w: u32,
     target_h: u32,
@@ -251,8 +266,8 @@ pub struct TonemapBlitter {
     /// scRGB → SDR-range divisor read from `DisplayConfigGetDeviceInfo`.
     /// Default 1.0 = "slider at default / unknown / non-HDR display".
     /// `Pipeline::start` sets it to the queried value before the loop
-    /// begins. Stored as `f32` because that's what gets written to the
-    /// cbuffer; rebuild not needed if it changes at runtime — we just
+    /// begins. Stored as bit-cast `f32` in an `AtomicU32` for lock-free
+    /// updates; rebuild not needed if it changes at runtime — we just
     /// rewrite the cbuffer on the next `convert`.
     scrgb_sdr_scale: std::sync::atomic::AtomicU32,
 }
@@ -260,7 +275,10 @@ pub struct TonemapBlitter {
 impl TonemapBlitter {
     /// Build a tonemap blitter that writes into `target_keepalive`
     /// (a BGRA8 texture; same buffer the rest of the pipeline already
-    /// uses).
+    /// uses). `target_w` and `target_h` are the encode keepalive
+    /// dimensions (MUST match `target_keepalive`'s actual size), which
+    /// may be smaller than the captured frame when GPU downscaling is
+    /// active.
     pub fn new(
         ctx: &D3d11Context,
         target_keepalive: &ID3D11Texture2D,
@@ -286,9 +304,9 @@ impl TonemapBlitter {
         }
         let ps = ps.ok_or(EngineError::NotInitialized)?;
 
-        // Linear sampler — a tiny bit of softening on edge cases is
-        // preferable to point-sampled aliasing when DDA dimensions
-        // don't match the keepalive (they should; defensive).
+        // Linear sampler — required for clean GPU downscaling when capture
+        // dimensions exceed the encode keepalive (e.g. 4K Duplicate → 1920×1200)
+        // and also avoids point-sampled aliasing on any non-1:1 source.
         let samp_desc = D3D11_SAMPLER_DESC {
             Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
             AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
@@ -375,7 +393,13 @@ impl TonemapBlitter {
     /// HDR settings slider). Cheap, lock-free; the next `convert` call
     /// will use the new value. Call this once on session start with the
     /// value from `query_sdr_white_level_scale(&monitor.device_name)`.
+    /// Non-finite or non-positive values fall back to `1.0`.
     pub fn set_scrgb_sdr_scale(&self, scale: f32) {
+        let scale = if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            1.0
+        };
         self.scrgb_sdr_scale
             .store(scale.to_bits(), std::sync::atomic::Ordering::Release);
     }
@@ -387,12 +411,16 @@ impl TonemapBlitter {
         )
     }
 
-    /// Render `dda_frame` into the keepalive RTV with the appropriate
-    /// transfer function and tonemap for `dda_format`.
+    /// Render `dda_frame` into the keepalive RTV (`target_w × target_h`)
+    /// with the appropriate transfer function, tonemap, and bilinear
+    /// scaling for `dda_format`.
     ///
     /// `dda_format` MUST be one of the formats `input_color_space_for`
-    /// recognises — caller is responsible for routing BGRA-fast-path
-    /// frames to `CopyResource` instead.
+    /// recognises. At 1:1 dimensions, callers should route BGRA8 frames
+    /// to `CopyResource`; whenever `capture_size != encode_size`
+    /// (downscaling), BGRA8 frames are intentionally routed here so the
+    /// shader performs a bilinear-filtered SDR passthrough blit (since
+    /// `CopyResource` silently no-ops on mismatched dimensions).
     pub fn convert(
         &self,
         ctx: &D3d11Context,
@@ -492,10 +520,9 @@ impl TonemapBlitter {
                 .PSSetConstantBuffers(0, Some(&cb_array));
             ctx.immediate_context.Draw(3, 0);
 
-            // Defensive unbind: leaving the SRV bound after the call
-            // would prevent the keepalive from being used as an SRV in
-            // the very next stage of the pipeline. We never do that
-            // today, but unbinding keeps state hygiene.
+            // Defensive unbind: release the immediate context's reference to
+            // `dda_frame`'s SRV before the caller drops/releases the frame
+            // (and avoid read/write hazards if it is later bound as an RTV).
             let null_srv: [Option<ID3D11ShaderResourceView>; 1] = [None];
             ctx.immediate_context
                 .PSSetShaderResources(0, Some(&null_srv));

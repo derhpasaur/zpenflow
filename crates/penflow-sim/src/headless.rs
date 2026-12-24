@@ -8,7 +8,9 @@ use penflow_core::inject::binding::PenButtonProfile;
 use penflow_core::inject::model::{InputSink, OsAction, PenBackendKind};
 use penflow_core::inject::win_ink::InputInjector;
 use penflow_core::monitors::MonitorInfo;
-use penflow_server::{InjectorFactory, Session, SessionConfig, SessionError, SessionEvent};
+use penflow_server::{
+    InjectorFactory, Session, SessionConfig, SessionError, SessionEvent, SessionTopology,
+};
 use penflow_transport::tcp::TcpTransport;
 use penflow_transport::Transport;
 use tokio::task::JoinHandle;
@@ -90,7 +92,11 @@ pub async fn start(opts: HeadlessOptions) -> std::io::Result<Headless> {
     };
     let mut cfg = SessionConfig {
         monitor: opts.monitor,
-        screen_off: opts.video.is_none(),
+        topology: if opts.video.is_none() {
+            SessionTopology::PenOnly
+        } else {
+            SessionTopology::Extend
+        },
         hud_enabled: false,
         disable_touch: opts.disable_touch,
         pen_profile: opts.profile,

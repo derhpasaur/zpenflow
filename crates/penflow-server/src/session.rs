@@ -4,21 +4,28 @@
 //!    here on every message to the tablet goes through that one task,
 //!    control before video, each write with a deadline.
 //! 2. `MSG_HELLO_ANDROID` (with a timeout).
-//! 3. Bring up the virtual display if there is one, then start the engine
-//!    (both on blocking threads, both cancellable by `finish`).
-//! 4. Wait for the first keyframe, send `HELLO_PC`, `CLIENT_CONFIG`,
-//!    `VIDEO_CONFIG` and that frame.
-//! 5. Run the frame pump, the telemetry pump and the read loop (input,
-//!    time sync, keyframe requests; it ends a connection that goes silent)
-//!    until the tablet leaves, a write fails, the engine dies, or the
-//!    caller asks to finish.
-//! 6. Every way out sends `PC_GOODBYE`, then stops the engine and releases
-//!    the virtual display.
+//! 3. If a virtual display is configured, enable it once on a blocking
+//!    thread, wait for its CCD target, and apply the initial
+//!    [`SessionTopology`] (`Extend`, `Duplicate`, or `PenOnly`).
+//! 4. Run a unified live-topology phase loop with a single [`InputWorker`]
+//!    and `read_loop`:
+//!    - `Extend` / `Duplicate`: resolve a fresh capture monitor, start the
+//!      engine (applying `max_encode_size` in `Duplicate`), wait for the
+//!      first keyframe, send `HELLO_PC` / `CLIENT_CONFIG` / `VIDEO_CONFIG`
+//!      and that frame, then run the frame and telemetry pumps.
+//!    - `PenOnly`: skip capture/encode and send `HELLO_PC` +
+//!      `CLIENT_CONFIG` (`SCREEN_OFF`) while mapping pen input to the
+//!      target physical display.
+//!    - Live switches from `topology_watch` or external Windows CCD changes
+//!      (`Win+P` / Display Settings) transition phases without dropping the
+//!      socket, input worker, or VDD PnP device.
+//! 5. Every way out sends `PC_GOODBYE`, stops the engine, shuts down the
+//!    input worker, and disables the virtual display once.
 
 use std::collections::VecDeque;
 use std::future::Future;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
@@ -53,9 +60,46 @@ use crate::outbound::Outbound;
 use crate::trace::{TraceHeader, TraceWriter};
 
 use crate::vdd::{
-    force_monitor_mode, snapshot_attached_monitor_keys, wait_for_virtual_monitor, VddController,
-    VddError,
+    apply_vdd_topology, force_monitor_mode, query_vdd_topology, snapshot_attached_monitor_keys,
+    vdd_topology_matches_desired, wait_for_vdd_target_available, wait_for_virtual_monitor,
+    DesiredVddTopology, VddController, VddError, VddTopology,
 };
+
+/// Client supports live `MSG_CLIENT_CONFIG` `SCREEN_OFF` transitions mid-session
+/// (entering and leaving `PenOnly` without reconnecting).
+pub const CLIENT_PROTOCOL_LIVE_SCREEN_OFF: u8 = 3;
+
+/// Active display topology mode for a live session.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SessionTopology {
+    /// Virtual display extended as an independent desktop.
+    #[default]
+    Extend,
+    /// Physical display mirrored (cloned via VDD when installed, or captured directly).
+    Duplicate,
+    /// Input-only pen tablet mode (`SCREEN_OFF` flag; VDD path deactivated in CCD).
+    PenOnly,
+}
+
+impl SessionTopology {
+    /// Map to the desired Windows CCD virtual display topology.
+    pub fn to_vdd(self) -> DesiredVddTopology {
+        match self {
+            Self::Extend => DesiredVddTopology::Extend,
+            Self::Duplicate => DesiredVddTopology::Duplicate,
+            Self::PenOnly => DesiredVddTopology::PenOnly,
+        }
+    }
+
+    /// Map an observed Windows CCD VDD topology back into a `SessionTopology`.
+    pub fn from_vdd(t: &VddTopology) -> Self {
+        match t {
+            VddTopology::Extended { .. } => Self::Extend,
+            VddTopology::Cloned { .. } => Self::Duplicate,
+            VddTopology::Disconnected => Self::PenOnly,
+        }
+    }
+}
 
 /// Session-level errors. Most fan-in from the engine, transport, or protocol;
 /// the variants below capture the few cases where the orchestrator wants to
@@ -118,6 +162,11 @@ pub enum SessionError {
     /// The capture/encode thread stopped mid-session; the video is gone.
     #[error("video capture/encode stopped: {0}")]
     EngineStopped(String),
+
+    /// The Android client reported a fatal error (e.g. hardware MediaCodec rejected
+    /// the stream resolution/FPS/codec) before disconnecting.
+    #[error("tablet error: {0}")]
+    ClientFatal(String),
 }
 
 /// What [`Session::run`] sends to its caller through the event channel.
@@ -144,6 +193,17 @@ pub enum SessionEvent {
     /// Recoverable error — the read or write loop ended unexpectedly. The
     /// caller can re-run the session.
     Errored(String),
+    /// Windows externally changed the VDD display topology (e.g. via Win+P or
+    /// Display Settings). Never emitted for Penflow-initiated switches.
+    TopologyChanged(SessionTopology),
+    /// The tablet socket closed abruptly (EOF/reset without `MSG_ANDROID_GOODBYE`)
+    /// while streaming video. Used by `service.rs` to catch silent decoder crash loops.
+    ClientDroppedAbruptly {
+        /// Elapsed duration since the active video stream sent its first keyframe.
+        stream_age: Duration,
+        /// Human-readable `<w>x<h>@<fps> <codec>` description of the active stream.
+        stream_summary: String,
+    },
 }
 
 /// Configuration for one session.
@@ -171,21 +231,22 @@ pub struct SessionConfig {
     /// Minimum interval between motion-triggered IDR requests.
     pub motion_idr_min_interval: Duration,
     /// Optional Virtual Display Driver controller. When set, the session
-    /// calls `enable()` after the handshake completes and captures the
-    /// virtual monitor that appears; on disconnect (or panic / Drop) the
-    /// `disable()` is called to remove the virtual monitor from idle
-    /// desktop. Discovered by `VddController::detect()` at process startup.
+    /// calls `enable()` once after `HELLO_ANDROID`, applies the active
+    /// [`SessionTopology`] via Windows CCD (`Extend`, `Duplicate`, or
+    /// `PenOnly`), and keeps the PnP device enabled across live mode
+    /// switches so `Win+P` / Display Settings stay synced. On disconnect
+    /// (or panic / Drop), `disable()` removes the virtual monitor from the
+    /// idle desktop.
     pub vdd: Option<VddController>,
     /// Desired `(width, height)` for the VDD monitor. After Windows attaches
-    /// the virtual output via `SDC_TOPOLOGY_EXTEND`, the session compares
-    /// the actual mode DXGI reports against this target and — if they
-    /// disagree — calls `force_monitor_mode` to override the saved
-    /// topology. Required because `vdd_settings.xml` controls what the
-    /// driver publishes via EDID, but Windows replays the *last saved*
-    /// extend topology (which can be a stale resolution) under
-    /// `SDC_VIRTUAL_MODE_AWARE` virtual scaling — so refresh rate
-    /// follows the new xml while resolution stays pinned. `None` skips the
-    /// override (legacy behaviour).
+    /// the virtual output in `SessionTopology::Extend`, the session verifies
+    /// `VddTopology::Extended` in CCD, compares the actual mode DXGI reports
+    /// against this target (trimmed for `top_inset_px`), and — if they
+    /// disagree — calls `force_monitor_mode` to override the saved extend
+    /// mode. Required because `vdd_settings.xml` controls what the driver
+    /// publishes via EDID, while Windows replays the *last saved* extend
+    /// resolution under `SDC_VIRTUAL_MODE_AWARE`. Never invoked on cloned
+    /// physical monitors. `None` skips the override.
     pub vdd_target_resolution: Option<(u32, u32)>,
     /// Optional callback that writes `vdd_settings.xml` with the final
     /// resolved `(width, height)` right before the VDD PnP device is enabled.
@@ -193,12 +254,23 @@ pub struct SessionConfig {
     /// Whether the Android HUD overlay should be enabled. Forwarded to
     /// the client via `MSG_CLIENT_CONFIG` immediately after the handshake.
     pub hud_enabled: bool,
-    /// Screen-off mode (Duplicate topology only — `service.rs` enforces).
-    /// Skips engine + video pumps; only input dispatch runs.
-    pub screen_off: bool,
+    /// Initial display topology for the session (`Extend`, `Duplicate`, or `PenOnly`).
+    pub topology: SessionTopology,
+    /// Optional aspect-fit GPU downscale cap `(max_w, max_h)` applied only in
+    /// `SessionTopology::Duplicate`.
+    pub max_encode_size: Option<(u32, u32)>,
+    /// Optional target physical monitor GDI device name (e.g. `\\.\DISPLAY1`) for
+    /// `Duplicate` and `PenOnly` modes. `None` picks the primary display.
+    pub target_monitor_device: Option<String>,
+    /// Optional live topology channel (GUI -> Session) for mid-session mode switches.
+    pub topology_watch: Option<tokio::sync::watch::Receiver<SessionTopology>>,
     /// Drop inbound `MSG_TOUCH_EVENT` frames before they reach the
     /// injector. Pen samples are unaffected.
     pub disable_touch: bool,
+    /// Optional live-update stream for `disable_touch`. Applied immediately
+    /// without tearing down the session; toggling on releases any currently
+    /// pressed touch contacts.
+    pub disable_touch_watch: Option<tokio::sync::watch::Receiver<bool>>,
     /// Pen-button bindings to apply on the per-session injector. Default
     /// is the engine's `PenButtonProfile::default()` (Ctrl/Shift/E). The
     /// GUI converts user-edited `settings::PenBindings` to this struct
@@ -302,8 +374,12 @@ impl Default for SessionConfig {
             vdd_target_resolution: None,
             vdd_prepare_settings: None,
             hud_enabled: true,
-            screen_off: false,
+            topology: SessionTopology::Extend,
+            max_encode_size: None,
+            target_monitor_device: None,
+            topology_watch: None,
             disable_touch: false,
+            disable_touch_watch: None,
             pen_profile: penflow_core::inject::binding::PenButtonProfile::default(),
             pen_profile_watch: None,
             pressure_curve: penflow_core::inject::pressure::PressureCurve::default(),
@@ -365,6 +441,11 @@ impl Restarts {
         }
         self.0.push_back(now);
         true
+    }
+
+    /// Clear the restart history (used after topology transitions).
+    fn reset(&mut self) {
+        self.0.clear();
     }
 }
 
@@ -518,8 +599,8 @@ impl Session {
         result
     }
 
-    /// Everything after the connection is accepted: HELLO, then video and
-    /// input, or input only.
+    /// Everything after the connection is accepted: `HELLO_ANDROID`, then
+    /// the unified live-topology session loop.
     async fn serve(
         self,
         link: &Link,
@@ -545,8 +626,10 @@ impl Session {
             return Err(SessionError::UnexpectedHandshakeMessage(msg_id));
         }
         let android = HelloAndroid::decode(&payload)?;
+        let initial_topology =
+            peek_initial_watch_value(self.cfg.topology_watch.as_ref(), self.cfg.topology);
         eprintln!(
-            "[session] HELLO_ANDROID from {}: {}x{} (top_inset={}px) pen_max_pressure={} caps=0b{:08b} protocol={}{}",
+            "[session] HELLO_ANDROID from {}: {}x{} (top_inset={}px) pen_max_pressure={} caps=0b{:08b} protocol={} topology={:?}",
             link.peer,
             android.display_width,
             android.display_height,
@@ -554,19 +637,16 @@ impl Session {
             android.pen_max_pressure,
             android.codec_caps,
             android.protocol_version,
-            if self.cfg.screen_off { " (screen off)" } else { "" },
+            initial_topology,
         );
 
-        if self.cfg.screen_off {
-            self.serve_input_only(link, reader, finish, android).await
-        } else {
-            self.serve_video(link, reader, finish, android).await
-        }
+        self.serve_session(link, reader, finish, android).await
     }
 
-    /// Video and input. The virtual display (if any) lives exactly as long
-    /// as this, and is released on a blocking thread after the engine.
-    async fn serve_video(
+    /// Unified session lifecycle across `Extend`, `Duplicate`, and `PenOnly`.
+    /// The virtual display (if any) stays enabled across live mode switches
+    /// and is released once on a blocking thread when the session exits.
+    async fn serve_session(
         mut self,
         link: &Link,
         reader: Box<dyn AsyncRead + Send + Unpin>,
@@ -577,7 +657,7 @@ impl Session {
         let mut vdd_in_flight: Option<tokio::task::JoinHandle<VddController>> = None;
         let vdd_cancel = Arc::new(AtomicBool::new(false));
         let result = self
-            .stream_video(
+            .run_session_loop(
                 link,
                 reader,
                 finish,
@@ -599,35 +679,22 @@ impl Session {
         result
     }
 
-    /// Bring up the virtual display: enable it after HELLO_ANDROID (so it
-    /// only exists while a tablet is connected) and before the engine
-    /// enumerates displays.
-    async fn bring_up_vdd(
+    /// Enable the virtual display once after `HELLO_ANDROID`, wait for its
+    /// CCD target to publish, and apply the initial Windows CCD topology.
+    #[allow(clippy::too_many_arguments)]
+    async fn enable_vdd_once(
         &self,
         vdd: &mut Option<VddController>,
         vdd_in_flight: &mut Option<tokio::task::JoinHandle<VddController>>,
         vdd_cancel: &Arc<AtomicBool>,
-        android: &HelloAndroid,
-    ) -> Result<MonitorInfo, SessionError> {
-        let target_res = self.cfg.vdd_target_resolution.map(|(req_w, req_h)| {
-            let (adj_w, adj_h) = adjust_resolution_for_top_inset(
-                req_w,
-                req_h,
-                android.display_width,
-                android.display_height,
-                android.top_inset_px,
-            );
-            if (adj_w, adj_h) != (req_w, req_h) {
-                eprintln!(
-                    "[session] adjusted VDD target {req_w}x{req_h} -> {adj_w}x{adj_h} \
-                     (tablet {}x{}, top_inset={}px)",
-                    android.display_width, android.display_height, android.top_inset_px
-                );
-            }
-            (adj_w, adj_h)
-        });
-
-        let mut v = vdd.take().expect("bring_up_vdd without a VDD");
+        vdd_target_res: Option<(u32, u32)>,
+        current_topology: &mut SessionTopology,
+        topology_watch: &mut Option<tokio::sync::watch::Receiver<SessionTopology>>,
+        expected_topology: &Arc<StdMutex<SessionTopology>>,
+        ignore_ccd_until: &Arc<StdMutex<Instant>>,
+        ccd_epoch: &Arc<AtomicU64>,
+    ) -> Result<(String, Vec<String>), SessionError> {
+        let mut v = vdd.take().expect("enable_vdd_once without a VDD");
         eprintln!(
             "[session] enabling VDD device '{}' ({})",
             v.friendly_name(),
@@ -641,7 +708,7 @@ impl Session {
             if cancel.load(Ordering::Acquire) {
                 return v;
             }
-            if let (Some(prepare), Some((w, h))) = (prepare, target_res) {
+            if let (Some(prepare), Some((w, h))) = (prepare, vdd_target_res) {
                 if let Err(e) = (prepare.0)(w, h) {
                     let _ = res_tx.send(Err(SessionError::Io(std::io::Error::other(format!(
                         "VDD settings update failed for {w}x{h}: {e}"
@@ -673,127 +740,280 @@ impl Session {
                 "VDD enable task terminated before reporting a result",
             ))
         })?;
-        let v = vdd_in_flight
-            .take()
+        // Keep the JoinHandle in `vdd_in_flight` across `.await` so `finish`
+        // cancellation still hands ownership back to `serve_session` cleanup.
+        let join_res = vdd_in_flight
+            .as_mut()
             .expect("VDD enable handle missing")
-            .await
-            .map_err(|e| std::io::Error::other(format!("VDD enable: {e}")))?;
+            .await;
+        *vdd_in_flight = None;
+        let v = join_res.map_err(|e| std::io::Error::other(format!("VDD enable: {e}")))?;
         *vdd = Some(v);
         let baseline_attached = enabled?;
 
-        // Windows and the driver can take a couple of seconds to publish
-        // the new monitor through DXGI on a cold start.
-        let mut virt = wait_for_virtual_monitor(
-            Duration::from_secs(15),
-            Some(&instance_id),
-            Some(&baseline_attached),
-        )
-        .await?;
+        let published = wait_for_vdd_target_available(Duration::from_secs(10)).await?;
+
+        // Pick up any GUI topology change made while the VDD PnP device was
+        // enabling or waiting for CCD publication.
+        if let Some(rx) = topology_watch.as_mut() {
+            if rx.has_changed().unwrap_or(false) {
+                let updated = *rx.borrow_and_update();
+                if updated != *current_topology {
+                    eprintln!(
+                        "[session] topology changed in GUI while enabling VDD: {:?} -> {:?}",
+                        *current_topology, updated
+                    );
+                    *current_topology = updated;
+                }
+            }
+        }
+        let target_topology = *current_topology;
+        *expected_topology.lock().unwrap_or_else(|e| e.into_inner()) = target_topology;
+
+        // Only mutate Windows CCD on startup if the observed VDD topology does
+        // not already match the desired mode and target physical display.
+        if vdd_topology_matches_desired(
+            &published,
+            target_topology.to_vdd(),
+            self.cfg.target_monitor_device.as_deref(),
+        ) {
+            eprintln!(
+                "[session] VDD target published in CCD ({published:?}) already matches {target_topology:?}; skipping startup apply_vdd_topology"
+            );
+            return Ok((instance_id, baseline_attached));
+        }
         eprintln!(
-            "[session] virtual monitor up: {} {}x{} on {} (adapter LUID 0x{:016x})",
-            virt.device_name, virt.width, virt.height, virt.adapter_name, virt.adapter_luid
+            "[session] VDD target published in CCD ({published:?}); applying {target_topology:?}"
         );
 
-        // Windows replays the last saved extend topology, which can pin a
-        // stale resolution: force the configured mode when they differ.
-        if let Some((target_w, target_h)) = target_res {
-            if virt.width != target_w || virt.height != target_h {
+        ccd_epoch.fetch_add(1, Ordering::AcqRel);
+        *ignore_ccd_until.lock().unwrap_or_else(|e| e.into_inner()) =
+            Instant::now() + Duration::from_millis(750);
+        let target_dev = self.cfg.target_monitor_device.clone();
+        let applied = tokio::task::spawn_blocking(move || {
+            apply_vdd_topology(target_topology.to_vdd(), target_dev.as_deref())
+        })
+        .await
+        .map_err(|e| std::io::Error::other(format!("apply_vdd_topology join: {e}")))?;
+        ccd_epoch.fetch_add(1, Ordering::AcqRel);
+        *ignore_ccd_until.lock().unwrap_or_else(|e| e.into_inner()) =
+            Instant::now() + Duration::from_millis(750);
+        if let Err(e) = applied {
+            if target_topology == SessionTopology::Extend {
+                return Err(e.into());
+            }
+            eprintln!(
+                "[session] initial apply_vdd_topology({target_topology:?}) failed: {e} (continuing with physical display)"
+            );
+            // Keep expected_topology aligned with actual CCD state so the
+            // background poller does not snap the session back after 750 ms.
+            if let Ok(Ok(Some(actual))) = tokio::task::spawn_blocking(query_vdd_topology).await {
+                *expected_topology.lock().unwrap_or_else(|e| e.into_inner()) =
+                    SessionTopology::from_vdd(&actual);
+            }
+        }
+        Ok((instance_id, baseline_attached))
+    }
+
+    /// Re-enumerate DXGI displays and pick the target physical monitor for
+    /// `Duplicate` / `PenOnly` (or VDD-less `Extend` fallback).
+    async fn resolve_physical_monitor(&self, preferred_device: Option<&str>) -> MonitorInfo {
+        let fallback = self.cfg.monitor.clone();
+        let target = preferred_device
+            .map(str::to_string)
+            .or_else(|| self.cfg.target_monitor_device.clone())
+            .filter(|s| !s.trim().is_empty());
+        if target.is_none() && is_synthetic_monitor(&fallback) {
+            return fallback;
+        }
+        match tokio::task::spawn_blocking(Engine::list_monitors).await {
+            Ok(Ok(mons)) => pick_target_physical_monitor(&mons, target.as_deref(), &fallback),
+            Ok(Err(e)) => {
                 eprintln!(
-                    "[session] VDD resolution mismatch — actual {}x{}, target {}x{}; forcing via ChangeDisplaySettingsEx",
-                    virt.width, virt.height, target_w, target_h
+                    "[session] re-enumerate monitors failed: {e:?}; using cached monitor info"
                 );
-                if let Err(e) =
-                    force_monitor_mode(&virt.device_name, target_w, target_h, self.cfg.fps)
-                {
-                    eprintln!(
-                        "[session] force_monitor_mode failed: {e} — continuing at {}x{}",
-                        virt.width, virt.height
-                    );
-                } else {
-                    let deadline = std::time::Instant::now() + Duration::from_secs(3);
-                    loop {
-                        match wait_for_virtual_monitor(
-                            Duration::from_secs(1),
-                            Some(&instance_id),
-                            Some(&baseline_attached),
-                        )
-                        .await
+                fallback
+            }
+            Err(e) => {
+                eprintln!(
+                    "[session] re-enumerate monitors join failed: {e}; using cached monitor info"
+                );
+                fallback
+            }
+        }
+    }
+
+    /// Resolve a fresh [`MonitorInfo`] for a video phase (`Extend` or `Duplicate`).
+    ///
+    /// In `Extend` with VDD, verifies `VddTopology::Extended` before ever
+    /// calling [`force_monitor_mode`] so a cloned physical display is never
+    /// touched by `ChangeDisplaySettingsEx`.
+    #[allow(clippy::too_many_arguments)]
+    async fn resolve_video_monitor(
+        &self,
+        topology: SessionTopology,
+        has_vdd: bool,
+        vdd_instance_id: Option<&str>,
+        baseline_attached: Option<&[String]>,
+        vdd_target_res: Option<(u32, u32)>,
+        ignore_ccd_until: &Arc<StdMutex<Instant>>,
+        ccd_epoch: &Arc<AtomicU64>,
+    ) -> Result<MonitorInfo, SessionError> {
+        match topology {
+            SessionTopology::Extend => {
+                if !has_vdd {
+                    if self.cfg.target_monitor_device.is_none()
+                        && !self.cfg.monitor.device_name.is_empty()
+                        && !is_synthetic_monitor(&self.cfg.monitor)
+                    {
+                        let want_luid = self.cfg.monitor.adapter_luid;
+                        let want_dev = self.cfg.monitor.device_name.clone();
+                        if let Ok(Ok(mons)) =
+                            tokio::task::spawn_blocking(Engine::list_monitors).await
                         {
-                            Ok(refreshed)
-                                if refreshed.width == target_w && refreshed.height == target_h =>
-                            {
-                                eprintln!(
-                                    "[session] VDD resolution forced: {} {}x{}",
-                                    refreshed.device_name, refreshed.width, refreshed.height
-                                );
-                                virt = refreshed;
-                                break;
+                            if let Some(m) = mons.into_iter().find(|m| {
+                                m.attached_to_desktop
+                                    && !m.adapter_is_software
+                                    && m.adapter_luid == want_luid
+                                    && m.device_name.eq_ignore_ascii_case(&want_dev)
+                            }) {
+                                return Ok(m);
                             }
-                            Ok(refreshed) if std::time::Instant::now() >= deadline => {
-                                eprintln!(
-                                    "[session] VDD mode after force_monitor_mode still {}x{} (wanted {}x{}) — proceeding",
-                                    refreshed.width, refreshed.height, target_w, target_h
-                                );
-                                virt = refreshed;
-                                break;
-                            }
-                            Ok(_) => tokio::time::sleep(Duration::from_millis(100)).await,
-                            Err(e) => {
-                                eprintln!(
-                                    "[session] re-poll after force_monitor_mode failed: {e} — proceeding with stale dims {}x{}",
-                                    virt.width, virt.height
-                                );
-                                break;
+                        }
+                        return Ok(self.cfg.monitor.clone());
+                    }
+                    return Ok(self.resolve_physical_monitor(None).await);
+                }
+                let mut virt = wait_for_virtual_monitor(
+                    Duration::from_secs(15),
+                    vdd_instance_id,
+                    baseline_attached,
+                )
+                .await?;
+                eprintln!(
+                    "[session] virtual monitor up: {} {}x{} on {} (adapter LUID 0x{:016x})",
+                    virt.device_name, virt.width, virt.height, virt.adapter_name, virt.adapter_luid
+                );
+
+                if let Some((target_w, target_h)) = vdd_target_res {
+                    if virt.width != target_w || virt.height != target_h {
+                        let confirmed_extended = matches!(
+                            tokio::task::spawn_blocking(query_vdd_topology).await,
+                            Ok(Ok(Some(VddTopology::Extended { gdi_device_name })))
+                                if gdi_device_name.eq_ignore_ascii_case(&virt.device_name)
+                        );
+                        if !confirmed_extended {
+                            eprintln!(
+                                "[session] skipping force_monitor_mode on {} — CCD does not report it as Extended VDD",
+                                virt.device_name
+                            );
+                        } else {
+                            eprintln!(
+                                "[session] VDD resolution mismatch — actual {}x{}, target {}x{}; forcing via ChangeDisplaySettingsEx",
+                                virt.width, virt.height, target_w, target_h
+                            );
+                            ccd_epoch.fetch_add(1, Ordering::AcqRel);
+                            *ignore_ccd_until.lock().unwrap_or_else(|e| e.into_inner()) =
+                                Instant::now() + Duration::from_millis(750);
+                            let dev_name = virt.device_name.clone();
+                            let fps = self.cfg.fps;
+                            let forced = tokio::task::spawn_blocking(move || {
+                                force_monitor_mode(&dev_name, target_w, target_h, fps)
+                            })
+                            .await;
+                            ccd_epoch.fetch_add(1, Ordering::AcqRel);
+                            *ignore_ccd_until.lock().unwrap_or_else(|e| e.into_inner()) =
+                                Instant::now() + Duration::from_millis(750);
+                            match forced {
+                                Ok(Err(e)) => {
+                                    eprintln!(
+                                        "[session] force_monitor_mode failed: {e} — continuing at {}x{}",
+                                        virt.width, virt.height
+                                    );
+                                }
+                                Err(e) => {
+                                    eprintln!(
+                                        "[session] force_monitor_mode join failed: {e} — continuing at {}x{}",
+                                        virt.width, virt.height
+                                    );
+                                }
+                                Ok(Ok(())) => {
+                                    let deadline = Instant::now() + Duration::from_secs(3);
+                                    loop {
+                                        match wait_for_virtual_monitor(
+                                            Duration::from_secs(1),
+                                            vdd_instance_id,
+                                            baseline_attached,
+                                        )
+                                        .await
+                                        {
+                                            Ok(refreshed)
+                                                if refreshed.width == target_w
+                                                    && refreshed.height == target_h =>
+                                            {
+                                                eprintln!(
+                                                    "[session] VDD resolution forced: {} {}x{}",
+                                                    refreshed.device_name,
+                                                    refreshed.width,
+                                                    refreshed.height
+                                                );
+                                                virt = refreshed;
+                                                break;
+                                            }
+                                            Ok(refreshed) if Instant::now() >= deadline => {
+                                                eprintln!(
+                                                    "[session] VDD mode after force_monitor_mode still {}x{} (wanted {}x{}) — proceeding",
+                                                    refreshed.width,
+                                                    refreshed.height,
+                                                    target_w,
+                                                    target_h
+                                                );
+                                                virt = refreshed;
+                                                break;
+                                            }
+                                            Ok(_) => {
+                                                tokio::time::sleep(Duration::from_millis(100))
+                                                    .await;
+                                            }
+                                            Err(e) => {
+                                                eprintln!(
+                                                    "[session] re-poll after force_monitor_mode failed: {e} — proceeding with stale dims {}x{}",
+                                                    virt.width, virt.height
+                                                );
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
                 }
+
+                // DXGI can take a moment to settle a freshly attached output.
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                Ok(virt)
+            }
+            SessionTopology::Duplicate => {
+                let cloned_device = if has_vdd {
+                    match tokio::task::spawn_blocking(query_vdd_topology).await {
+                        Ok(Ok(Some(VddTopology::Cloned {
+                            source_gdi_device_name,
+                        }))) if !source_gdi_device_name.is_empty() => Some(source_gdi_device_name),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                let preferred = cloned_device
+                    .as_deref()
+                    .or(self.cfg.target_monitor_device.as_deref());
+                Ok(self.resolve_physical_monitor(preferred).await)
+            }
+            SessionTopology::PenOnly => {
+                unreachable!("resolve_video_monitor called for PenOnly")
             }
         }
-
-        // DXGI can take a moment to settle a freshly attached output.
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        Ok(virt)
-    }
-
-    async fn stream_video(
-        &self,
-        link: &Link,
-        reader: Box<dyn AsyncRead + Send + Unpin>,
-        finish: &mut Finish,
-        android: HelloAndroid,
-        vdd: &mut Option<VddController>,
-        vdd_in_flight: &mut Option<tokio::task::JoinHandle<VddController>>,
-        vdd_cancel: &Arc<AtomicBool>,
-    ) -> Result<(), SessionError> {
-        let capture_monitor = if vdd.is_some() {
-            match finish
-                .unless(self.bring_up_vdd(vdd, vdd_in_flight, vdd_cancel, &android))
-                .await
-            {
-                None => return Ok(()),
-                Some(m) => m?,
-            }
-        } else {
-            self.cfg.monitor.clone()
-        };
-        let mut engine = None;
-        let result = self
-            .stream(
-                link,
-                reader,
-                finish,
-                &android,
-                &capture_monitor,
-                &mut engine,
-            )
-            .await;
-        // Tell the tablet first: stopping the engine can take a moment.
-        link.out.goodbye();
-        if let Some(engine) = engine {
-            let _ = tokio::task::spawn_blocking(move || engine.stop()).await;
-        }
-        result
     }
 
     /// Start the engine on a blocking thread (trying routes can take
@@ -806,15 +1026,20 @@ impl Session {
         finish: &mut Finish,
         monitor: &MonitorInfo,
         android: &HelloAndroid,
+        max_encode_size: Option<(u32, u32)>,
     ) -> Option<Result<Engine, SessionError>> {
         let codecs = codec_order(self.cfg.codec, android.codec_caps);
+        let cap_desc = max_encode_size
+            .map(|(w, h)| format!(" (cap {w}x{h})"))
+            .unwrap_or_default();
         let detail = format!(
-            "{}x{}@{} {:?} {} Mbps on {} \"{}\" (adapter \"{}\", vendor 0x{:04X})",
+            "{}x{}@{} {:?} {} Mbps{} on {} \"{}\" (adapter \"{}\", vendor 0x{:04X})",
             monitor.width,
             monitor.height,
             self.cfg.fps,
             codecs,
             self.cfg.bitrate_bps / 1_000_000,
+            cap_desc,
             monitor.device_name,
             if monitor.looks_virtual {
                 "virtual"
@@ -828,7 +1053,8 @@ impl Session {
             .codecs(codecs)
             .bitrate_bps(self.cfg.bitrate_bps)
             .fps(self.cfg.fps)
-            .pts_epoch(link.session_start);
+            .pts_epoch(link.session_start)
+            .max_encode_size(max_encode_size);
         let joined = finish
             .unless(tokio::task::spawn_blocking(move || builder.start()))
             .await?;
@@ -838,54 +1064,96 @@ impl Session {
         })
     }
 
-    /// Stream until the tablet leaves, a write fails, the caller asks to
-    /// finish, or the engine fails and can't be restarted. `engine` holds
-    /// the running engine for the caller to stop.
-    ///
-    /// When the engine fails (display changed, capture lost, encoder or
-    /// worker died) and the client takes a new stream mid-session, the
-    /// engine is started again and the tablet gets a new `HELLO_PC` and
-    /// `VIDEO_CONFIG`; the connection, the input and the virtual display
-    /// carry on. Older clients ignore a second `VIDEO_CONFIG`; their session
-    /// ends and they reconnect.
-    async fn stream(
+    /// Run the unified live session loop across `Extend`, `Duplicate`, and
+    /// `PenOnly` with a single `InputWorker`, single `read_loop`, and single
+    /// VDD lifetime.
+    #[allow(clippy::too_many_arguments)]
+    async fn run_session_loop(
         &self,
         link: &Link,
         reader: Box<dyn AsyncRead + Send + Unpin>,
         finish: &mut Finish,
-        android: &HelloAndroid,
-        monitor: &MonitorInfo,
-        engine: &mut Option<Engine>,
+        android: HelloAndroid,
+        vdd: &mut Option<VddController>,
+        vdd_in_flight: &mut Option<tokio::task::JoinHandle<VddController>>,
+        vdd_cancel: &Arc<AtomicBool>,
     ) -> Result<(), SessionError> {
         let out = &link.out;
-        // Build the injector before starting the engine: it sets
-        // PER_MONITOR_AWARE_V2 process-wide (keeping captured and injected
-        // coordinates in physical pixels) and keeps synthetic-pointer / VMulti
-        // HID setup out of the unconsumed-queue window where a busy desktop
-        // can evict the encoder's first keyframe before `wait_for_keyframe`.
-        let mut injector = self.make_injector()?;
+        let mut topology_watch = self.cfg.topology_watch.clone();
+        let mut current_topology =
+            resolve_initial_watch_value(&mut topology_watch, self.cfg.topology);
+        let mut disable_touch_watch = self.cfg.disable_touch_watch.clone();
+        let initial_disable_touch =
+            resolve_initial_watch_value(&mut disable_touch_watch, self.cfg.disable_touch);
         let mut pressure_curve_watch = self.cfg.pressure_curve_watch.clone();
         let mut pen_profile_watch = self.cfg.pen_profile_watch.clone();
-        injector.set_release_bindings_on_leave(
-            android.protocol_version >= CLIENT_PROTOCOL_REAL_LEAVE,
-        );
-        let initial_profile = pen_profile_watch
-            .as_mut()
-            .map(|rx| rx.borrow_and_update().clone())
-            .unwrap_or_else(|| self.cfg.pen_profile.clone());
+        let client_supports_live_screen_off =
+            android.protocol_version >= CLIENT_PROTOCOL_LIVE_SCREEN_OFF;
+        let can_restart = android.protocol_version >= CLIENT_PROTOCOL_STREAM_RESTART;
+
+        // Build the injector before VDD/DXGI enumeration and engine startup:
+        // it sets PER_MONITOR_AWARE_V2 process-wide (keeping captured and
+        // injected coordinates in physical pixels) and keeps HID setup out
+        // of the unconsumed-queue window before `wait_for_keyframe`.
+        let mut injector = self.make_injector()?;
+        injector
+            .set_release_bindings_on_leave(android.protocol_version >= CLIENT_PROTOCOL_REAL_LEAVE);
+        let initial_profile =
+            resolve_initial_watch_value(&mut pen_profile_watch, self.cfg.pen_profile.clone());
         injector.set_pen_profile(initial_profile);
-        let initial_curve = pressure_curve_watch
-            .as_mut()
-            .map(|rx| *rx.borrow_and_update())
-            .unwrap_or(self.cfg.pressure_curve);
+        let initial_curve =
+            resolve_initial_watch_value(&mut pressure_curve_watch, self.cfg.pressure_curve);
         injector.set_pressure_curve(initial_curve);
-        match self.start_engine(link, finish, monitor, android).await {
-            None => return Ok(()),
-            Some(e) => *engine = Some(e?),
-        }
+
+        let vdd_target_res = self.cfg.vdd_target_resolution.map(|(req_w, req_h)| {
+            let (adj_w, adj_h) = adjust_resolution_for_top_inset(
+                req_w,
+                req_h,
+                android.display_width,
+                android.display_height,
+                android.top_inset_px,
+            );
+            if (adj_w, adj_h) != (req_w, req_h) {
+                eprintln!(
+                    "[session] adjusted VDD target {req_w}x{req_h} -> {adj_w}x{adj_h} \
+                     (tablet {}x{}, top_inset={}px)",
+                    android.display_width, android.display_height, android.top_inset_px
+                );
+            }
+            (adj_w, adj_h)
+        });
+
+        let has_vdd = vdd.is_some();
+        let expected_topology = Arc::new(StdMutex::new(current_topology));
+        let ignore_ccd_until = Arc::new(StdMutex::new(Instant::now()));
+        let ccd_epoch = Arc::new(AtomicU64::new(0));
+
+        let (vdd_instance_id, baseline_attached) = if has_vdd {
+            match finish
+                .unless(self.enable_vdd_once(
+                    vdd,
+                    vdd_in_flight,
+                    vdd_cancel,
+                    vdd_target_res,
+                    &mut current_topology,
+                    &mut topology_watch,
+                    &expected_topology,
+                    &ignore_ccd_until,
+                    &ccd_epoch,
+                ))
+                .await
+            {
+                None => return Ok(()),
+                Some(Ok((inst, base))) => (Some(inst), Some(base)),
+                Some(Err(e)) => return Err(e),
+            }
+        } else {
+            (None, None)
+        };
+
         let input_worker = InputWorker::spawn(injector)?;
         let input_tx = input_worker.handle();
-        let can_restart = android.protocol_version >= CLIENT_PROTOCOL_STREAM_RESTART;
+        let pen_backend = input_worker.pen_backend();
         let mut restarts = Restarts::default();
         let stats = Arc::new(Stats::default());
         let (idr_tx, mut idr_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
@@ -905,252 +1173,732 @@ impl Session {
                     }
                 })
             });
-        // Started with the first stream; runs across restarts.
+
+        let (os_topology_tx, mut os_topology_rx) = tokio::sync::mpsc::channel::<SessionTopology>(4);
+        let arrangement_target = Arc::new(StdMutex::new(ArrangementTarget {
+            device_name: self.cfg.monitor.device_name.clone(),
+            adapter_luid: self.cfg.monitor.adapter_luid,
+            full_mode: matches!(current_topology, SessionTopology::PenOnly),
+        }));
+
+        // Persistent across live topology switches and engine restarts.
         let mut reader = Some(reader);
-        let mut dispatch: Option<tokio::task::JoinHandle<Result<(), SessionError>>> = None;
+        let mut engine: Option<Engine> = None;
+        let mut dispatch: Option<tokio::task::JoinHandle<Result<ReadLoopExit, SessionError>>> =
+            None;
         let mut mapping_tx: Option<Arc<tokio::sync::watch::Sender<Mapping>>> = None;
         let mut arrangement: Option<tokio::task::JoinHandle<()>> = None;
+        let mut was_screen_off = false;
+        let mut active_stream_started: Option<Instant> = None;
+        let mut active_stream_summary: Option<String> = None;
 
-        let result = loop {
-            let running = engine.as_ref().expect("an engine is running");
-            let queue = running.packet_queue();
-            // The first packet is the keyframe that carries the parameter
-            // sets. If it was evicted before we started reading, ask the
-            // engine for a fresh IDR instead of timing out after 5 s.
-            let first_pkt = match finish
-                .unless(wait_for_keyframe(&queue, Duration::from_secs(5), || {
-                    running.request_idr();
-                }))
-                .await
-            {
-                None => break Ok(()),
-                Some(Err(SessionError::EngineStopped(msg))) => {
-                    break Err(SessionError::EngineStopped(
-                        running.failure().unwrap_or(msg),
-                    ));
-                }
-                Some(Err(e)) => break Err(e),
-                Some(Ok(p)) => p,
-            };
-            // H.264 csd-0 = SPS + PPS; HEVC csd-0 = VPS + SPS + PPS.
-            let (csd0, codec_wire_id) = match running.codec() {
-                Codec::H264 => (extract_h264_nals(&first_pkt.bytes, &[7, 8]), CODEC_H264),
-                Codec::Hevc => (
-                    extract_hevc_nals(&first_pkt.bytes, &[32, 33, 34]),
-                    CODEC_HEVC,
-                ),
-            };
-            if csd0.is_empty() {
-                // A keyframe without parameter sets breaks the encoder
-                // contract; fail loudly.
-                break Err(SessionError::EngineStopped(
-                    "first keyframe contained no codec parameter sets (SPS/PPS/VPS)".into(),
-                ));
-            }
+        enum PhaseEvent {
+            Done(Result<(), SessionError>),
+            ReadExited(Result<ReadLoopExit, SessionError>),
+            OutboundClosed(SessionError),
+            GuiTopology(SessionTopology),
+            OsTopology(SessionTopology),
+            EngineFailed(String),
+        }
 
-            // HELLO_PC (CLIENT_CONFIG on the first stream only),
-            // VIDEO_CONFIG and the first frame. The video's size is the
-            // mode's unrotated size on a rotated display.
-            if dispatch.is_some() {
-                // Drop any trailing old-stream video frame before sending the new header.
-                out.clear_video();
-            }
-            let (video_w, video_h) = running.frame_size();
-            let hello_pc = HelloPc {
-                protocol_version: 0,
-                width: video_w.min(u16::MAX as u32) as u16,
-                height: video_h.min(u16::MAX as u32) as u16,
-                codec: codec_wire_id,
-                bitrate_bps: self.cfg.bitrate_bps,
-                fps: self.cfg.fps.min(255) as u8,
-            };
-            out.send(MSG_HELLO_PC, hello_pc.encode());
-            if dispatch.is_none() {
-                // Clients older than CLIENT_CONFIG skip the unknown id.
-                let flags = if self.cfg.hud_enabled {
-                    CLIENT_CFG_FLAG_HUD
-                } else {
-                    0
-                };
-                out.send(MSG_CLIENT_CONFIG, ClientConfig { flags }.encode());
-            }
-            out.send(MSG_VIDEO_CONFIG, csd0);
-            let mut first_flags = FRAME_FLAG_KEYFRAME;
-            if first_pkt.encode_us.is_some() {
-                first_flags |= FRAME_FLAG_EXTENDED;
-            }
-            let first_vf = VideoFrame {
-                pts_ns: first_pkt.pts_ns,
-                flags: first_flags,
-                capture_us: None,
-                encode_us: first_pkt.encode_us,
-                coded: first_pkt.bytes,
-            };
-            out.send(MSG_VIDEO_FRAME, first_vf.encode());
-
-            // The tablet shows the video as captured, so pen coordinates
-            // turn with the video's rotation. That is not always the
-            // output's rotation: the virtual display driver delivers a
-            // rotated desktop upright.
-            let m = running.monitor();
-            let mapping = Mapping {
-                target: (
-                    m.desktop_coords.0,
-                    m.desktop_coords.1,
-                    m.width,
-                    m.height,
-                    running.frame_rotation_degrees(),
-                ),
-                vscreen: virtual_screen(),
-            };
-            match (&mapping_tx, reader.take()) {
-                (Some(tx), _) => {
-                    let _ = tx.send(mapping);
-                }
-                (None, Some(reader)) => {
-                    let pen_backend = input_worker.pen_backend();
-                    notify(
-                        &link.events,
-                        SessionEvent::Connected {
-                            peer: link.peer.clone(),
-                            device_width: android.display_width,
-                            device_height: android.display_height,
-                            pen_backend,
+        let result = 'session: loop {
+            let phase_ev = match current_topology {
+                SessionTopology::PenOnly => {
+                    active_stream_started = None;
+                    active_stream_summary = None;
+                    let monitor = match finish.unless(self.resolve_physical_monitor(None)).await {
+                        None => break 'session Ok(()),
+                        Some(m) => m,
+                    };
+                    eprintln!(
+                        "[session] PenOnly — capture+encode SKIPPED; pen targets {} ({}x{} at {:?})",
+                        monitor.device_name, monitor.width, monitor.height, monitor.desktop_coords,
+                    );
+                    let rotation_deg: u32 = match monitor.rotation {
+                        2 => 90,
+                        3 => 180,
+                        4 => 270,
+                        _ => 0,
+                    };
+                    let mapping = Mapping {
+                        target: (
+                            monitor.desktop_coords.0,
+                            monitor.desktop_coords.1,
+                            monitor.width,
+                            monitor.height,
+                            rotation_deg,
+                        ),
+                        vscreen: virtual_screen(),
+                    };
+                    if dispatch.is_some() {
+                        out.clear_video();
+                    }
+                    let hello_pc = HelloPc {
+                        protocol_version: 0,
+                        width: monitor.width.min(u16::MAX as u32) as u16,
+                        height: monitor.height.min(u16::MAX as u32) as u16,
+                        codec: match self.cfg.codec {
+                            Codec::H264 => CODEC_H264,
+                            Codec::Hevc => CODEC_HEVC,
                         },
-                    )
-                    .await;
-                    let (tx, rx) = tokio::sync::watch::channel(mapping);
-                    let tx = Arc::new(tx);
-                    arrangement = Some(tokio::spawn(follow_arrangement(
-                        m.device_name.clone(),
-                        m.adapter_luid,
-                        false,
-                        tx.clone(),
-                    )));
-                    mapping_tx = Some(tx);
-                    dispatch = Some(tokio::spawn(read_loop(
-                        reader,
-                        out.clone(),
-                        input_tx.clone(),
-                        rx,
-                        self.open_trace(android, mapping.target, mapping.vscreen),
-                        idr_tx.clone(),
-                        link.session_start,
-                        self.cfg.disable_touch,
-                        android.protocol_version,
-                        pressure_curve_watch.take(),
-                        pen_profile_watch.take(),
-                    )));
-                }
-                (None, None) => unreachable!("the reader is taken with the first stream"),
-            }
+                        bitrate_bps: self.cfg.bitrate_bps,
+                        fps: self.cfg.fps.min(255) as u8,
+                    };
+                    out.send(MSG_HELLO_PC, hello_pc.encode());
+                    let mut cfg_flags = CLIENT_CFG_FLAG_SCREEN_OFF;
+                    if self.cfg.hud_enabled {
+                        cfg_flags |= CLIENT_CFG_FLAG_HUD;
+                    }
+                    out.send(
+                        MSG_CLIENT_CONFIG,
+                        ClientConfig { flags: cfg_flags }.encode(),
+                    );
+                    was_screen_off = true;
 
-            // This stream's pumps.
-            stats.frames_skipped.store(0, Ordering::Relaxed);
-            let stop = Arc::new(tokio::sync::Notify::new());
-            let stop_frames = Arc::new(AtomicBool::new(false));
-            let mut frame_pump = tokio::task::spawn_blocking({
-                let (queue, out, stats, stop, idr_tx) = (
-                    queue.clone(),
-                    out.clone(),
-                    stats.clone(),
-                    stop_frames.clone(),
-                    idr_tx.clone(),
-                );
-                let motion = (
-                    self.cfg.motion_idr_threshold_bytes,
-                    self.cfg.motion_idr_min_interval,
-                );
-                move || frame_pump(queue, out, stats, stop, idr_tx, motion.0, motion.1)
-            });
-            let mut telemetry_pump = tokio::spawn(telemetry_pump(
-                out.clone(),
-                stats.clone(),
-                queue.clone(),
-                stop.clone(),
-            ));
-            let read = dispatch.as_mut().expect("the read loop runs");
-            // `Err(why)`: the engine failed.
-            let end: Result<Result<(), SessionError>, String> = loop {
-                tokio::select! {
-                    r = &mut frame_pump => {
-                        match r {
-                            Ok(true) => {
-                                break Err(running
-                                    .failure()
-                                    .unwrap_or_else(|| "video packet queue closed unexpectedly".into()));
+                    *arrangement_target.lock().unwrap_or_else(|e| e.into_inner()) =
+                        ArrangementTarget {
+                            device_name: monitor.device_name.clone(),
+                            adapter_luid: monitor.adapter_luid,
+                            full_mode: true,
+                        };
+                    match (&mapping_tx, reader.take()) {
+                        (Some(tx), _) => {
+                            let _ = tx.send(mapping);
+                        }
+                        (None, Some(reader)) => {
+                            notify(
+                                &link.events,
+                                SessionEvent::Connected {
+                                    peer: link.peer.clone(),
+                                    device_width: android.display_width,
+                                    device_height: android.display_height,
+                                    pen_backend,
+                                },
+                            )
+                            .await;
+                            let (tx, rx) = tokio::sync::watch::channel(mapping);
+                            let tx = Arc::new(tx);
+                            arrangement = Some(tokio::spawn(follow_arrangement(
+                                arrangement_target.clone(),
+                                tx.clone(),
+                                has_vdd,
+                                expected_topology.clone(),
+                                ignore_ccd_until.clone(),
+                                ccd_epoch.clone(),
+                                os_topology_tx.clone(),
+                            )));
+                            mapping_tx = Some(tx);
+                            dispatch = Some(tokio::spawn(read_loop(
+                                reader,
+                                out.clone(),
+                                input_tx.clone(),
+                                rx,
+                                self.open_trace(&android, mapping.target, mapping.vscreen),
+                                idr_tx.clone(),
+                                link.session_start,
+                                initial_disable_touch,
+                                disable_touch_watch.take(),
+                                android.protocol_version,
+                                pressure_curve_watch.take(),
+                                pen_profile_watch.take(),
+                            )));
+                        }
+                        (None, None) => unreachable!("the reader is taken with the first phase"),
+                    }
+
+                    let read = dispatch.as_mut().expect("the read loop runs");
+                    loop {
+                        tokio::select! {
+                            r = &mut *read => {
+                                break match r {
+                                    Ok(res) => PhaseEvent::ReadExited(res),
+                                    Err(join_err) => PhaseEvent::Done(Err(SessionError::Io(
+                                        std::io::Error::other(format!("read_loop join: {join_err}")),
+                                    ))),
+                                };
                             }
-                            Ok(false) => {
-                                break Ok(Err(out.take_error().unwrap_or_else(|| {
+                            _ = out.closed() => {
+                                break PhaseEvent::OutboundClosed(out.take_error().unwrap_or_else(|| {
                                     SessionError::Io(std::io::ErrorKind::BrokenPipe.into())
-                                })));
+                                }));
                             }
-                            Err(join_err) => {
-                                break Err(format!("frame_pump join: {join_err}"));
+                            Some(()) = idr_rx.recv() => {}
+                            requested = wait_topology_change(&mut topology_watch) => {
+                                if requested != current_topology {
+                                    break PhaseEvent::GuiTopology(requested);
+                                }
+                            }
+                            Some(observed) = os_topology_rx.recv() => {
+                                if observed != current_topology {
+                                    break PhaseEvent::OsTopology(observed);
+                                }
+                            }
+                            _ = finish.wait() => {
+                                eprintln!("[session] finish signal (PenOnly) — ending the session");
+                                break PhaseEvent::Done(Ok(()));
                             }
                         }
                     }
-                    r = &mut *read => break Ok(r.unwrap_or_else(|join_err| {
-                        Err(SessionError::Io(std::io::Error::other(format!(
-                            "read_loop join: {join_err}"
-                        ))))
-                    })),
-                    _ = out.closed() => {
-                        break Ok(Err(out.take_error().unwrap_or_else(|| {
-                            SessionError::Io(std::io::ErrorKind::BrokenPipe.into())
-                        })));
+                }
+                SessionTopology::Extend | SessionTopology::Duplicate => 'video: {
+                    let capture_monitor = match finish
+                        .unless(self.resolve_video_monitor(
+                            current_topology,
+                            has_vdd,
+                            vdd_instance_id.as_deref(),
+                            baseline_attached.as_deref(),
+                            vdd_target_res,
+                            &ignore_ccd_until,
+                            &ccd_epoch,
+                        ))
+                        .await
+                    {
+                        None => break 'session Ok(()),
+                        Some(Ok(m)) => m,
+                        Some(Err(e)) => {
+                            if has_vdd {
+                                if let Ok(Ok(Some(vdd_topo))) =
+                                    tokio::task::spawn_blocking(query_vdd_topology).await
+                                {
+                                    let observed = SessionTopology::from_vdd(&vdd_topo);
+                                    let expected = *expected_topology
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    if observed != expected {
+                                        eprintln!(
+                                            "[session] monitor resolve failed during external CCD change {expected:?} -> {observed:?}: {e}"
+                                        );
+                                        let prev = current_topology;
+                                        *expected_topology
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner()) = observed;
+                                        current_topology = observed;
+                                        restarts.reset();
+                                        while os_topology_rx.try_recv().is_ok() {}
+                                        notify(
+                                            &link.events,
+                                            SessionEvent::TopologyChanged(observed),
+                                        )
+                                        .await;
+                                        if !can_live_switch(
+                                            prev,
+                                            observed,
+                                            dispatch.is_some(),
+                                            can_restart,
+                                            client_supports_live_screen_off,
+                                        ) {
+                                            break 'session Ok(());
+                                        }
+                                        continue 'session;
+                                    }
+                                }
+                            }
+                            break 'session Err(e);
+                        }
+                    };
+
+                    let max_encode_size = if current_topology == SessionTopology::Duplicate {
+                        self.cfg.max_encode_size
+                    } else {
+                        None
+                    };
+                    match self
+                        .start_engine(link, finish, &capture_monitor, &android, max_encode_size)
+                        .await
+                    {
+                        None => break 'session Ok(()),
+                        Some(Ok(e)) => engine = Some(e),
+                        Some(Err(e)) => {
+                            if has_vdd {
+                                if let Ok(Ok(Some(vdd_topo))) =
+                                    tokio::task::spawn_blocking(query_vdd_topology).await
+                                {
+                                    let observed = SessionTopology::from_vdd(&vdd_topo);
+                                    let expected = *expected_topology
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    if observed != expected {
+                                        eprintln!(
+                                            "[session] engine start failed during external CCD change {expected:?} -> {observed:?}: {e}"
+                                        );
+                                        let prev = current_topology;
+                                        *expected_topology
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner()) = observed;
+                                        current_topology = observed;
+                                        restarts.reset();
+                                        while os_topology_rx.try_recv().is_ok() {}
+                                        notify(
+                                            &link.events,
+                                            SessionEvent::TopologyChanged(observed),
+                                        )
+                                        .await;
+                                        if !can_live_switch(
+                                            prev,
+                                            observed,
+                                            dispatch.is_some(),
+                                            can_restart,
+                                            client_supports_live_screen_off,
+                                        ) {
+                                            break 'session Ok(());
+                                        }
+                                        continue 'session;
+                                    }
+                                }
+                            }
+                            break 'session Err(e);
+                        }
                     }
-                    Some(()) = idr_rx.recv() => running.request_idr(),
-                    _ = finish.wait() => {
-                        eprintln!("[session] finish signal — ending the session");
-                        break Ok(Ok(()));
+
+                    let running = engine.as_ref().expect("an engine is running");
+                    let queue = running.packet_queue();
+                    let first_pkt = match finish
+                        .unless(wait_for_keyframe(&queue, Duration::from_secs(5), || {
+                            running.request_idr();
+                        }))
+                        .await
+                    {
+                        None => break 'session Ok(()),
+                        Some(Err(SessionError::EngineStopped(msg))) => {
+                            break 'video PhaseEvent::EngineFailed(
+                                running.failure().unwrap_or(msg),
+                            );
+                        }
+                        Some(Err(e)) => break 'session Err(e),
+                        Some(Ok(p)) => p,
+                    };
+                    let (csd0, codec_wire_id) = match running.codec() {
+                        Codec::H264 => (extract_h264_nals(&first_pkt.bytes, &[7, 8]), CODEC_H264),
+                        Codec::Hevc => (
+                            extract_hevc_nals(&first_pkt.bytes, &[32, 33, 34]),
+                            CODEC_HEVC,
+                        ),
+                    };
+                    if csd0.is_empty() {
+                        break 'session Err(SessionError::EngineStopped(
+                            "first keyframe contained no codec parameter sets (SPS/PPS/VPS)".into(),
+                        ));
                     }
+
+                    if dispatch.is_some() {
+                        out.clear_video();
+                    }
+                    let (video_w, video_h) = running.frame_size();
+                    let hello_pc = HelloPc {
+                        protocol_version: 0,
+                        width: video_w.min(u16::MAX as u32) as u16,
+                        height: video_h.min(u16::MAX as u32) as u16,
+                        codec: codec_wire_id,
+                        bitrate_bps: self.cfg.bitrate_bps,
+                        fps: self.cfg.fps.min(255) as u8,
+                    };
+                    let clear_cfg = ClientConfig {
+                        flags: if self.cfg.hud_enabled {
+                            CLIENT_CFG_FLAG_HUD
+                        } else {
+                            0
+                        },
+                    };
+                    if dispatch.is_none() {
+                        // Initial handshake: PenflowClient requires HELLO_PC first.
+                        out.send(MSG_HELLO_PC, hello_pc.encode());
+                        out.send(MSG_CLIENT_CONFIG, clear_cfg.encode());
+                    } else {
+                        // Live PenOnly -> video: clear SCREEN_OFF first so Android
+                        // begins restoring its SurfaceView before HELLO_PC / VIDEO_CONFIG.
+                        if was_screen_off {
+                            out.send(MSG_CLIENT_CONFIG, clear_cfg.encode());
+                        }
+                        out.send(MSG_HELLO_PC, hello_pc.encode());
+                    }
+                    was_screen_off = false;
+                    out.send(MSG_VIDEO_CONFIG, csd0);
+                    let mut first_flags = FRAME_FLAG_KEYFRAME;
+                    if first_pkt.encode_us.is_some() {
+                        first_flags |= FRAME_FLAG_EXTENDED;
+                    }
+                    let first_vf = VideoFrame {
+                        pts_ns: first_pkt.pts_ns,
+                        flags: first_flags,
+                        capture_us: None,
+                        encode_us: first_pkt.encode_us,
+                        coded: first_pkt.bytes,
+                    };
+                    out.send(MSG_VIDEO_FRAME, first_vf.encode());
+
+                    active_stream_started = Some(Instant::now());
+                    active_stream_summary = Some(format!(
+                        "{}x{}@{} {:?}",
+                        video_w,
+                        video_h,
+                        self.cfg.fps,
+                        running.codec(),
+                    ));
+
+                    let m = running.monitor();
+                    let mapping = Mapping {
+                        target: (
+                            m.desktop_coords.0,
+                            m.desktop_coords.1,
+                            m.width,
+                            m.height,
+                            running.frame_rotation_degrees(),
+                        ),
+                        vscreen: virtual_screen(),
+                    };
+                    *arrangement_target.lock().unwrap_or_else(|e| e.into_inner()) =
+                        ArrangementTarget {
+                            device_name: m.device_name.clone(),
+                            adapter_luid: m.adapter_luid,
+                            full_mode: false,
+                        };
+                    match (&mapping_tx, reader.take()) {
+                        (Some(tx), _) => {
+                            let _ = tx.send(mapping);
+                        }
+                        (None, Some(reader)) => {
+                            notify(
+                                &link.events,
+                                SessionEvent::Connected {
+                                    peer: link.peer.clone(),
+                                    device_width: android.display_width,
+                                    device_height: android.display_height,
+                                    pen_backend,
+                                },
+                            )
+                            .await;
+                            let (tx, rx) = tokio::sync::watch::channel(mapping);
+                            let tx = Arc::new(tx);
+                            arrangement = Some(tokio::spawn(follow_arrangement(
+                                arrangement_target.clone(),
+                                tx.clone(),
+                                has_vdd,
+                                expected_topology.clone(),
+                                ignore_ccd_until.clone(),
+                                ccd_epoch.clone(),
+                                os_topology_tx.clone(),
+                            )));
+                            mapping_tx = Some(tx);
+                            dispatch = Some(tokio::spawn(read_loop(
+                                reader,
+                                out.clone(),
+                                input_tx.clone(),
+                                rx,
+                                self.open_trace(&android, mapping.target, mapping.vscreen),
+                                idr_tx.clone(),
+                                link.session_start,
+                                initial_disable_touch,
+                                disable_touch_watch.take(),
+                                android.protocol_version,
+                                pressure_curve_watch.take(),
+                                pen_profile_watch.take(),
+                            )));
+                        }
+                        (None, None) => unreachable!("the reader is taken with the first phase"),
+                    }
+
+                    stats.frames_skipped.store(0, Ordering::Relaxed);
+                    while idr_rx.try_recv().is_ok() {}
+                    let stop = Arc::new(tokio::sync::Notify::new());
+                    let stop_frames = Arc::new(AtomicBool::new(false));
+                    let mut frame_pump = tokio::task::spawn_blocking({
+                        let (queue, out, stats, stop, idr_tx) = (
+                            queue.clone(),
+                            out.clone(),
+                            stats.clone(),
+                            stop_frames.clone(),
+                            idr_tx.clone(),
+                        );
+                        let motion = (
+                            self.cfg.motion_idr_threshold_bytes,
+                            self.cfg.motion_idr_min_interval,
+                        );
+                        move || frame_pump(queue, out, stats, stop, idr_tx, motion.0, motion.1)
+                    });
+                    let mut telemetry_pump = tokio::spawn(telemetry_pump(
+                        out.clone(),
+                        stats.clone(),
+                        queue.clone(),
+                        stop.clone(),
+                    ));
+                    let read = dispatch.as_mut().expect("the read loop runs");
+                    let ev = loop {
+                        tokio::select! {
+                            r = &mut frame_pump => {
+                                break match r {
+                                    Ok(true) => PhaseEvent::EngineFailed(
+                                        running.failure().unwrap_or_else(|| {
+                                            "video packet queue closed unexpectedly".into()
+                                        }),
+                                    ),
+                                    Ok(false) => PhaseEvent::OutboundClosed(
+                                        out.take_error().unwrap_or_else(|| {
+                                            SessionError::Io(std::io::ErrorKind::BrokenPipe.into())
+                                        }),
+                                    ),
+                                    Err(join_err) => {
+                                        PhaseEvent::EngineFailed(format!("frame_pump join: {join_err}"))
+                                    }
+                                };
+                            }
+                            r = &mut *read => {
+                                break match r {
+                                    Ok(res) => PhaseEvent::ReadExited(res),
+                                    Err(join_err) => PhaseEvent::Done(Err(SessionError::Io(
+                                        std::io::Error::other(format!("read_loop join: {join_err}")),
+                                    ))),
+                                };
+                            }
+                            _ = out.closed() => {
+                                break PhaseEvent::OutboundClosed(out.take_error().unwrap_or_else(|| {
+                                    SessionError::Io(std::io::ErrorKind::BrokenPipe.into())
+                                }));
+                            }
+                            Some(()) = idr_rx.recv() => running.request_idr(),
+                            requested = wait_topology_change(&mut topology_watch) => {
+                                if requested != current_topology {
+                                    break PhaseEvent::GuiTopology(requested);
+                                }
+                            }
+                            Some(observed) = os_topology_rx.recv() => {
+                                if observed != current_topology {
+                                    break PhaseEvent::OsTopology(observed);
+                                }
+                            }
+                            _ = finish.wait() => {
+                                eprintln!("[session] finish signal — ending the session");
+                                break PhaseEvent::Done(Ok(()));
+                            }
+                        }
+                    };
+                    stop.notify_waiters();
+                    stop_frames.store(true, Ordering::Release);
+                    if !frame_pump.is_finished()
+                        && tokio::time::timeout(Duration::from_millis(500), &mut frame_pump)
+                            .await
+                            .is_err()
+                    {
+                        frame_pump.abort();
+                    }
+                    if !telemetry_pump.is_finished()
+                        && tokio::time::timeout(Duration::from_millis(500), &mut telemetry_pump)
+                            .await
+                            .is_err()
+                    {
+                        telemetry_pump.abort();
+                    }
+                    ev
                 }
             };
-            stop.notify_waiters();
-            stop_frames.store(true, Ordering::Release);
-            // (A blocking frame pump can't be aborted; it sees the flag
-            // within one pop timeout and is left to end on its own.)
-            if !frame_pump.is_finished()
-                && tokio::time::timeout(Duration::from_millis(500), &mut frame_pump)
-                    .await
-                    .is_err()
-            {
-                frame_pump.abort();
-            }
-            if !telemetry_pump.is_finished()
-                && tokio::time::timeout(Duration::from_millis(500), &mut telemetry_pump)
-                    .await
-                    .is_err()
-            {
-                telemetry_pump.abort();
-            }
-            match end {
-                Ok(r) => break r,
-                Err(why) if !can_restart => {
-                    eprintln!("[session] engine stopped: {why}");
-                    break Err(SessionError::EngineStopped(why));
+
+            match phase_ev {
+                PhaseEvent::Done(r) => break r,
+                PhaseEvent::ReadExited(Ok(ReadLoopExit::CleanGoodbye)) => break Ok(()),
+                PhaseEvent::ReadExited(Ok(ReadLoopExit::AbruptEof)) => {
+                    if let (Some(started), Some(summary)) =
+                        (active_stream_started.take(), active_stream_summary.take())
+                    {
+                        notify(
+                            &link.events,
+                            SessionEvent::ClientDroppedAbruptly {
+                                stream_age: started.elapsed(),
+                                stream_summary: summary,
+                            },
+                        )
+                        .await;
+                    }
+                    break Ok(());
                 }
-                Err(why) if !restarts.allow() => {
+                PhaseEvent::ReadExited(Err(e)) => break Err(e),
+                PhaseEvent::OutboundClosed(err) => {
+                    // Give read_loop a brief window to finish reading an already-queued
+                    // fatal MSG_ANDROID_GOODBYE or abrupt socket EOF (Item #6) so a
+                    // racing write BrokenPipe does not mask decoder crash reporting.
+                    if let Some(read) = dispatch.as_mut() {
+                        if let Ok(join_res) =
+                            tokio::time::timeout(Duration::from_millis(150), &mut *read).await
+                        {
+                            match join_res {
+                                Ok(Ok(ReadLoopExit::CleanGoodbye)) => break Ok(()),
+                                Ok(Ok(ReadLoopExit::AbruptEof)) => {
+                                    if let (Some(started), Some(summary)) =
+                                        (active_stream_started.take(), active_stream_summary.take())
+                                    {
+                                        notify(
+                                            &link.events,
+                                            SessionEvent::ClientDroppedAbruptly {
+                                                stream_age: started.elapsed(),
+                                                stream_summary: summary,
+                                            },
+                                        )
+                                        .await;
+                                    }
+                                    break Ok(());
+                                }
+                                Ok(Err(e @ SessionError::ClientFatal(_))) => break Err(e),
+                                _ => {}
+                            }
+                        }
+                    }
+                    break Err(err);
+                }
+                PhaseEvent::GuiTopology(requested) => {
                     eprintln!(
-                        "[session] engine stopped: {why}; {MAX_RESTARTS} restarts in {RESTART_WINDOW:?} already, giving up"
+                        "[session] GUI requested topology switch {current_topology:?} -> {requested:?}"
                     );
-                    break Err(SessionError::EngineStopped(why));
-                }
-                Err(why) => {
-                    eprintln!("[session] engine stopped: {why}; starting a new stream");
                     if let Some(old) = engine.take() {
                         let _ = tokio::task::spawn_blocking(move || old.stop()).await;
                     }
-                    match self.start_engine(link, finish, monitor, android).await {
-                        None => break Ok(()),
-                        Some(Err(e)) => break Err(e),
-                        Some(Ok(e)) => *engine = Some(e),
+                    out.clear_video();
+                    active_stream_started = None;
+                    active_stream_summary = None;
+                    if !can_live_switch(
+                        current_topology,
+                        requested,
+                        dispatch.is_some(),
+                        can_restart,
+                        client_supports_live_screen_off,
+                    ) {
+                        eprintln!(
+                            "[session] tablet protocol {} does not support live switch to {requested:?}; reconnecting",
+                            android.protocol_version
+                        );
+                        break Ok(());
                     }
+                    *expected_topology.lock().unwrap_or_else(|e| e.into_inner()) = requested;
+                    if has_vdd {
+                        ccd_epoch.fetch_add(1, Ordering::AcqRel);
+                        *ignore_ccd_until.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Instant::now() + Duration::from_millis(750);
+                        let target_dev = self.cfg.target_monitor_device.clone();
+                        let apply_res = finish
+                            .unless(tokio::task::spawn_blocking(move || {
+                                apply_vdd_topology(requested.to_vdd(), target_dev.as_deref())
+                            }))
+                            .await;
+                        ccd_epoch.fetch_add(1, Ordering::AcqRel);
+                        *ignore_ccd_until.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Instant::now() + Duration::from_millis(750);
+                        match apply_res {
+                            None => break Ok(()),
+                            Some(Ok(Ok(()))) => {}
+                            Some(Ok(Err(e))) => {
+                                eprintln!(
+                                    "[session] apply_vdd_topology({requested:?}) failed: {e}"
+                                );
+                                if let Ok(Ok(Some(actual))) =
+                                    tokio::task::spawn_blocking(query_vdd_topology).await
+                                {
+                                    *expected_topology.lock().unwrap_or_else(|e| e.into_inner()) =
+                                        SessionTopology::from_vdd(&actual);
+                                }
+                            }
+                            Some(Err(e)) => {
+                                eprintln!("[session] apply_vdd_topology join failed: {e}");
+                                if let Ok(Ok(Some(actual))) =
+                                    tokio::task::spawn_blocking(query_vdd_topology).await
+                                {
+                                    *expected_topology.lock().unwrap_or_else(|e| e.into_inner()) =
+                                        SessionTopology::from_vdd(&actual);
+                                }
+                            }
+                        }
+                    }
+                    current_topology = requested;
+                    restarts.reset();
+                    while os_topology_rx.try_recv().is_ok() {}
+                    // NEVER emit TopologyChanged for Penflow-initiated switches.
+                    continue;
+                }
+                PhaseEvent::OsTopology(observed) => {
+                    eprintln!(
+                        "[session] Windows CCD topology changed externally: {current_topology:?} -> {observed:?}"
+                    );
+                    if let Some(old) = engine.take() {
+                        let _ = tokio::task::spawn_blocking(move || old.stop()).await;
+                    }
+                    out.clear_video();
+                    active_stream_started = None;
+                    active_stream_summary = None;
+                    let prev = current_topology;
+                    *expected_topology.lock().unwrap_or_else(|e| e.into_inner()) = observed;
+                    current_topology = observed;
+                    restarts.reset();
+                    while os_topology_rx.try_recv().is_ok() {}
+                    notify(&link.events, SessionEvent::TopologyChanged(observed)).await;
+                    if !can_live_switch(
+                        prev,
+                        observed,
+                        dispatch.is_some(),
+                        can_restart,
+                        client_supports_live_screen_off,
+                    ) {
+                        break Ok(());
+                    }
+                    continue;
+                }
+                PhaseEvent::EngineFailed(why) => {
+                    if let Some(old) = engine.take() {
+                        let _ = tokio::task::spawn_blocking(move || old.stop()).await;
+                    }
+                    out.clear_video();
+                    active_stream_started = None;
+                    active_stream_summary = None;
+                    // Query Windows CCD immediately rather than waiting for the 500 ms poller.
+                    if has_vdd {
+                        if let Ok(Ok(Some(vdd_topo))) =
+                            tokio::task::spawn_blocking(query_vdd_topology).await
+                        {
+                            let observed = SessionTopology::from_vdd(&vdd_topo);
+                            let expected =
+                                *expected_topology.lock().unwrap_or_else(|e| e.into_inner());
+                            if observed != expected {
+                                eprintln!(
+                                    "[session] engine stopped ({why}) due to external CCD change {expected:?} -> {observed:?}"
+                                );
+                                let prev = current_topology;
+                                *expected_topology.lock().unwrap_or_else(|e| e.into_inner()) =
+                                    observed;
+                                current_topology = observed;
+                                restarts.reset();
+                                while os_topology_rx.try_recv().is_ok() {}
+                                notify(&link.events, SessionEvent::TopologyChanged(observed)).await;
+                                if !can_live_switch(
+                                    prev,
+                                    observed,
+                                    dispatch.is_some(),
+                                    can_restart,
+                                    client_supports_live_screen_off,
+                                ) {
+                                    break Ok(());
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                    if !can_restart {
+                        eprintln!("[session] engine stopped: {why}");
+                        break Err(SessionError::EngineStopped(why));
+                    }
+                    if !restarts.allow() {
+                        eprintln!(
+                            "[session] engine stopped: {why}; {MAX_RESTARTS} restarts in {RESTART_WINDOW:?} already, giving up"
+                        );
+                        break Err(SessionError::EngineStopped(why));
+                    }
+                    eprintln!(
+                        "[session] engine stopped: {why}; re-resolving display and starting a new stream"
+                    );
+                    continue;
                 }
             }
         };
 
+        // Tell the tablet first: stopping the engine can take a moment.
+        link.out.goodbye();
+        if let Some(old) = engine.take() {
+            let _ = tokio::task::spawn_blocking(move || old.stop()).await;
+        }
         // Stop the read loop before the injector goes: its Drop releases
         // held keys and buttons and lifts the pen while the target monitor
         // still exists. (A finished task must not be awaited again.)
@@ -1163,147 +1911,6 @@ impl Session {
         for task in [periodic_idr, arrangement].into_iter().flatten() {
             task.abort();
         }
-        input_worker.shutdown().await;
-        result
-    }
-
-    /// Screen-off mode: the handshake through `CLIENT_CONFIG`, then input
-    /// only. No engine, no video or telemetry.
-    async fn serve_input_only(
-        self,
-        link: &Link,
-        reader: Box<dyn AsyncRead + Send + Unpin>,
-        finish: &mut Finish,
-        android: HelloAndroid,
-    ) -> Result<(), SessionError> {
-        debug_assert!(
-            self.cfg.vdd.is_none(),
-            "screen_off + VDD configured — service.rs should have gated this"
-        );
-        let out = &link.out;
-
-        // The injector sets PER_MONITOR_AWARE_V2 process-wide; build it
-        // before re-enumerating, or DXGI reports DIPs on scaled displays.
-        let mut injector = self.make_injector()?;
-        let mut pressure_curve_watch = self.cfg.pressure_curve_watch.clone();
-        let mut pen_profile_watch = self.cfg.pen_profile_watch.clone();
-        let initial_profile = pen_profile_watch
-            .as_mut()
-            .map(|rx| rx.borrow_and_update().clone())
-            .unwrap_or_else(|| self.cfg.pen_profile.clone());
-        injector.set_pen_profile(initial_profile);
-        injector.set_release_bindings_on_leave(
-            android.protocol_version >= CLIENT_PROTOCOL_REAL_LEAVE,
-        );
-        let initial_curve = pressure_curve_watch
-            .as_mut()
-            .map(|rx| *rx.borrow_and_update())
-            .unwrap_or(self.cfg.pressure_curve);
-        injector.set_pressure_curve(initial_curve);
-        let input_worker = InputWorker::spawn(injector)?;
-        let input_tx = input_worker.handle();
-        let monitor = match Engine::list_monitors() {
-            Ok(mons) => mons
-                .into_iter()
-                .find(|m| {
-                    m.adapter_luid == self.cfg.monitor.adapter_luid
-                        && m.device_name == self.cfg.monitor.device_name
-                })
-                .unwrap_or_else(|| self.cfg.monitor.clone()),
-            Err(e) => {
-                eprintln!(
-                    "[session] screen_off — re-enumerate monitors failed: {e:?}; using cached info"
-                );
-                self.cfg.monitor.clone()
-            }
-        };
-        eprintln!(
-            "[session] screen_off — capture+encode SKIPPED; pen targets {} ({}x{} at {:?})",
-            monitor.device_name, monitor.width, monitor.height, monitor.desktop_coords,
-        );
-        let rotation_deg: u32 = match monitor.rotation {
-            2 => 90,
-            3 => 180,
-            4 => 270,
-            _ => 0,
-        };
-        let mapping = Mapping {
-            target: (
-                monitor.desktop_coords.0,
-                monitor.desktop_coords.1,
-                monitor.width,
-                monitor.height,
-                rotation_deg,
-            ),
-            vscreen: virtual_screen(),
-        };
-        let hello_pc = HelloPc {
-            protocol_version: 0,
-            width: monitor.width.min(u16::MAX as u32) as u16,
-            height: monitor.height.min(u16::MAX as u32) as u16,
-            codec: match self.cfg.codec {
-                Codec::H264 => CODEC_H264,
-                Codec::Hevc => CODEC_HEVC,
-            },
-            bitrate_bps: self.cfg.bitrate_bps,
-            fps: self.cfg.fps.min(255) as u8,
-        };
-        out.send(MSG_HELLO_PC, hello_pc.encode());
-        let mut cfg_flags = CLIENT_CFG_FLAG_SCREEN_OFF;
-        if self.cfg.hud_enabled {
-            cfg_flags |= CLIENT_CFG_FLAG_HUD;
-        }
-        out.send(
-            MSG_CLIENT_CONFIG,
-            ClientConfig { flags: cfg_flags }.encode(),
-        );
-
-        let pen_backend = input_worker.pen_backend();
-        notify(
-            &link.events,
-            SessionEvent::Connected {
-                peer: link.peer.clone(),
-                device_width: android.display_width,
-                device_height: android.display_height,
-                pen_backend,
-            },
-        )
-        .await;
-
-        // No engine: IDR requests go nowhere.
-        let (idr_tx, _idr_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
-        let trace = self.open_trace(&android, mapping.target, mapping.vscreen);
-        let (tx, rx) = tokio::sync::watch::channel(mapping);
-        let arrangement = AbortOnDrop(tokio::spawn(follow_arrangement(
-            monitor.device_name.clone(),
-            monitor.adapter_luid,
-            true,
-            Arc::new(tx),
-        )));
-        let read = read_loop(
-            reader,
-            out.clone(),
-            input_tx,
-            rx,
-            trace,
-            idr_tx,
-            link.session_start,
-            self.cfg.disable_touch,
-            android.protocol_version,
-            pressure_curve_watch,
-            pen_profile_watch,
-        );
-        let _arrangement = arrangement;
-        let result = tokio::select! {
-            r = read => r,
-            _ = out.closed() => Err(out.take_error().unwrap_or_else(|| {
-                SessionError::Io(std::io::ErrorKind::BrokenPipe.into())
-            })),
-            _ = finish.wait() => {
-                eprintln!("[session] finish signal (screen_off) — ending the session");
-                Ok(())
-            }
-        };
         input_worker.shutdown().await;
         result
     }
@@ -1328,77 +1935,188 @@ struct Mapping {
 /// How often the display arrangement is checked.
 const ARRANGEMENT_POLL: Duration = Duration::from_millis(500);
 
-/// Follow the display arrangement. Moving a display or changing the
-/// primary moves the target's desktop corner and the virtual screen
-/// without a mode change, so the capture carries on and only the pen
-/// mapping has to follow. When `full_mode` is true (`screen_off`), size
-/// and rotation are tracked too because there is no video stream restart.
-async fn follow_arrangement(
-    device: String,
+/// Current display tracked by [`follow_arrangement`].
+#[derive(Clone, Debug)]
+struct ArrangementTarget {
+    device_name: String,
     adapter_luid: i64,
     full_mode: bool,
+}
+
+/// Follow the display arrangement and, when VDD is active, watch Windows CCD
+/// for external topology changes (Win+P / Display Settings).
+///
+/// Moving a display or changing the primary moves the target's desktop corner
+/// and the virtual screen without a mode change, so the capture carries on
+/// and only the pen mapping has to follow. When `full_mode` is true
+/// (`PenOnly`), size and rotation are tracked too because there is no video
+/// stream restart.
+async fn follow_arrangement(
+    target: Arc<StdMutex<ArrangementTarget>>,
     mapping: Arc<tokio::sync::watch::Sender<Mapping>>,
+    has_vdd: bool,
+    expected_topology: Arc<StdMutex<SessionTopology>>,
+    ignore_ccd_until: Arc<StdMutex<Instant>>,
+    ccd_epoch: Arc<AtomicU64>,
+    os_topology_tx: tokio::sync::mpsc::Sender<SessionTopology>,
 ) {
     let mut tick = tokio::time::interval(ARRANGEMENT_POLL);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    tick.tick().await; // skip immediate first tick
     loop {
         tick.tick().await;
         if mapping.is_closed() {
             return;
         }
-        if full_mode {
-            let dev = device.clone();
-            let Ok(Ok(mons)) = tokio::task::spawn_blocking(Engine::list_monitors).await else {
-                continue;
-            };
-            let Some(mon) = mons
-                .into_iter()
-                .find(|m| m.adapter_luid == adapter_luid && m.device_name == dev)
-            else {
-                continue;
-            };
-            let rot_deg: u32 = match mon.rotation {
-                2 => 90,
-                3 => 180,
-                4 => 270,
-                _ => 0,
-            };
-            let next = Mapping {
-                target: (
-                    mon.desktop_coords.0,
-                    mon.desktop_coords.1,
-                    mon.width,
-                    mon.height,
-                    rot_deg,
-                ),
-                vscreen: virtual_screen(),
-            };
-            mapping.send_if_modified(|m| {
-                if *m == next {
-                    return false;
+        let current = target.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if current.full_mode {
+            let dev = current.device_name.clone();
+            let adapter_luid = current.adapter_luid;
+            if let Ok(Ok(mons)) = tokio::task::spawn_blocking(Engine::list_monitors).await {
+                if let Some(mon) = mons.into_iter().find(|m| {
+                    m.adapter_luid == adapter_luid && m.device_name.eq_ignore_ascii_case(&dev)
+                }) {
+                    let rot_deg: u32 = match mon.rotation {
+                        2 => 90,
+                        3 => 180,
+                        4 => 270,
+                        _ => 0,
+                    };
+                    let next = Mapping {
+                        target: (
+                            mon.desktop_coords.0,
+                            mon.desktop_coords.1,
+                            mon.width,
+                            mon.height,
+                            rot_deg,
+                        ),
+                        vscreen: virtual_screen(),
+                    };
+                    mapping.send_if_modified(|m| {
+                        if *m == next {
+                            return false;
+                        }
+                        eprintln!(
+                            "[session] PenOnly display changed: {} now {:?}, virtual screen {:?}",
+                            current.device_name, next.target, next.vscreen
+                        );
+                        *m = next;
+                        true
+                    });
                 }
-                eprintln!(
-                    "[session] screen_off display changed: {device} now {:?}, virtual screen {:?}",
-                    next.target, next.vscreen
-                );
-                *m = next;
-                true
-            });
-        } else {
-            let Some((x, y)) = penflow_core::monitors::desktop_origin(&device) else {
-                continue;
-            };
+            }
+        } else if let Some((x, y)) = penflow_core::monitors::desktop_origin(&current.device_name) {
             let vscreen = virtual_screen();
             mapping.send_if_modified(|m| {
                 let moved = m.rearrange((x, y), vscreen);
                 if moved {
                     eprintln!(
-                        "[session] display arrangement changed: {device} now at ({x}, {y}), virtual screen {vscreen:?}"
+                        "[session] display arrangement changed: {} now at ({x}, {y}), virtual screen {vscreen:?}",
+                        current.device_name
                     );
                 }
                 moved
             });
         }
+
+        if has_vdd {
+            let epoch_before = ccd_epoch.load(Ordering::Acquire);
+            let settle_until = *ignore_ccd_until.lock().unwrap_or_else(|e| e.into_inner());
+            if Instant::now() >= settle_until {
+                if let Ok(Ok(Some(vdd_topo))) =
+                    tokio::task::spawn_blocking(query_vdd_topology).await
+                {
+                    // Discard results captured concurrently with a Penflow CCD mutation.
+                    let settle_after = *ignore_ccd_until.lock().unwrap_or_else(|e| e.into_inner());
+                    if ccd_epoch.load(Ordering::Acquire) == epoch_before
+                        && Instant::now() >= settle_after
+                    {
+                        let observed = SessionTopology::from_vdd(&vdd_topo);
+                        let expected = *expected_topology.lock().unwrap_or_else(|e| e.into_inner());
+                        if observed != expected {
+                            let _ = os_topology_tx.try_send(observed);
+                        }
+                    }
+                }
+            }
+        }
     }
+}
+
+/// Whether the connected tablet supports switching `prev -> next` in place
+/// without tearing down the session and reconnecting.
+fn can_live_switch(
+    prev: SessionTopology,
+    next: SessionTopology,
+    has_started_stream: bool,
+    can_restart: bool,
+    client_supports_live_screen_off: bool,
+) -> bool {
+    if !has_started_stream {
+        return true;
+    }
+    let crossing_pen_only =
+        matches!(prev, SessionTopology::PenOnly) || matches!(next, SessionTopology::PenOnly);
+    if crossing_pen_only {
+        client_supports_live_screen_off
+    } else {
+        can_restart
+    }
+}
+
+/// True for synthetic test/simulator monitors (e.g. `penflow-sim`'s
+/// `fake_monitor`), which are never attached to DXGI and must not be
+/// replaced by the host's live physical display during re-enumeration.
+///
+/// Excludes `SessionConfig::default()` / `stub_monitor()` placeholders
+/// (`width == 0 || height == 0` or empty `device_name`) and real DXGI
+/// outputs (`attached_to_desktop == true` or non-zero `adapter_luid`).
+fn is_synthetic_monitor(m: &MonitorInfo) -> bool {
+    !m.attached_to_desktop
+        && m.adapter_luid == 0
+        && m.width > 0
+        && m.height > 0
+        && !m.device_name.is_empty()
+}
+
+fn pick_target_physical_monitor(
+    monitors: &[MonitorInfo],
+    target_device: Option<&str>,
+    fallback: &MonitorInfo,
+) -> MonitorInfo {
+    let want = target_device.map(str::trim).filter(|s| !s.is_empty());
+    if want.is_none() && is_synthetic_monitor(fallback) {
+        return fallback.clone();
+    }
+    let usable: Vec<&MonitorInfo> = monitors
+        .iter()
+        .filter(|m| m.attached_to_desktop && !m.adapter_is_software && !m.looks_virtual)
+        .collect();
+    if let Some(want) = want {
+        if let Some(m) = usable
+            .iter()
+            .find(|m| m.device_name.eq_ignore_ascii_case(want))
+        {
+            return (*m).clone();
+        }
+    }
+    if let Some(m) = usable
+        .iter()
+        .find(|m| m.desktop_coords.0 == 0 && m.desktop_coords.1 == 0)
+    {
+        return (*m).clone();
+    }
+    if let Some(m) = usable.first() {
+        return (*m).clone();
+    }
+    monitors
+        .iter()
+        .find(|m| {
+            m.adapter_luid == fallback.adapter_luid
+                && m.device_name.eq_ignore_ascii_case(&fallback.device_name)
+        })
+        .cloned()
+        .unwrap_or_else(|| fallback.clone())
 }
 
 impl Mapping {
@@ -1725,7 +2443,7 @@ async fn telemetry_pump(
     queue: Arc<penflow_core::packet_queue::PacketQueue<EncodedPacket>>,
     stop: Arc<tokio::sync::Notify>,
 ) {
-    let mut prev_dropped_overflow = queue.stats().dropped_overflow as u64;
+    let mut prev_dropped_overflow = queue.stats().dropped_overflow;
     let mut interval = tokio::time::interval(Duration::from_secs(1));
     interval.tick().await; // skip the immediate first tick
     loop {
@@ -1734,7 +2452,7 @@ async fn telemetry_pump(
             _ = interval.tick() => {
                 let frames = stats.frames.swap(0, Ordering::Relaxed);
                 let queue_stats = queue.stats();
-                let cur_overflow = queue_stats.dropped_overflow as u64;
+                let cur_overflow = queue_stats.dropped_overflow;
                 let overflow_delta = cur_overflow.saturating_sub(prev_dropped_overflow);
                 prev_dropped_overflow = cur_overflow;
                 let skipped_delta = stats.frames_skipped.swap(0, Ordering::Relaxed) as u64;
@@ -1757,7 +2475,6 @@ async fn telemetry_pump(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 /// Virtual-screen rect `(x, y, w, h)`. Re-polled every `ARRANGEMENT_POLL`
 /// by `follow_arrangement` so topology moves update input mapping live.
 fn virtual_screen() -> (i32, i32, u32, u32) {
@@ -1806,7 +2523,10 @@ impl InputHandle {
                 .position(|item| matches!(item, InputItem::Pen(s) if s.in_range))
             {
                 m.queue.remove(pos);
-                errors.report("input queue", &"dropped buffered pen sample (worker stalled)");
+                errors.report(
+                    "input queue",
+                    &"dropped buffered pen sample (worker stalled)",
+                );
             } else {
                 m.queue.pop_front();
                 errors.report("input queue", &"dropped oldest input item (worker stalled)");
@@ -1900,7 +2620,9 @@ impl InputWorker {
                 }
                 drop(injector);
             })
-            .map_err(|e| SessionError::Io(std::io::Error::other(format!("spawn input worker: {e}"))))?;
+            .map_err(|e| {
+                SessionError::Io(std::io::Error::other(format!("spawn input worker: {e}")))
+            })?;
         Ok(Self {
             shared,
             thread: Some(thread),
@@ -1931,6 +2653,15 @@ impl InputWorker {
             })
             .await;
         }
+    }
+}
+
+impl Drop for InputWorker {
+    fn drop(&mut self) {
+        let (lock, cv) = &*self.shared;
+        let mut m = lock.lock().unwrap_or_else(|e| e.into_inner());
+        m.stop = true;
+        cv.notify_all();
     }
 }
 
@@ -2011,6 +2742,37 @@ pub fn touch_points_from_event(te: &TouchEvent, coords: &AffineTransform) -> Vec
         .collect()
 }
 
+/// Peek an initial setting from its `watch::Receiver` without marking it seen.
+/// Uses the watch value only when the sender has published an unseen update;
+/// otherwise preserves the explicit `fallback` from `SessionConfig`.
+fn peek_initial_watch_value<T: Copy>(
+    watch: Option<&tokio::sync::watch::Receiver<T>>,
+    fallback: T,
+) -> T {
+    match watch {
+        Some(rx) if rx.has_changed().unwrap_or(false) => *rx.borrow(),
+        _ => fallback,
+    }
+}
+
+/// Resolve an initial setting from its `watch::Receiver` and mark the current
+/// watch value seen. Picks up any GUI update made while the session sat in
+/// `Listening` or `HELLO_ANDROID`, while preserving an explicit `SessionConfig`
+/// `fallback` when the watch sender never fired (e.g. in tests).
+fn resolve_initial_watch_value<T: Clone>(
+    watch: &mut Option<tokio::sync::watch::Receiver<T>>,
+    fallback: T,
+) -> T {
+    match watch.as_mut() {
+        Some(rx) if rx.has_changed().unwrap_or(false) => rx.borrow_and_update().clone(),
+        Some(rx) => {
+            let _ = rx.borrow_and_update();
+            fallback
+        }
+        None => fallback,
+    }
+}
+
 async fn wait_curve_change(
     rx: &mut Option<tokio::sync::watch::Receiver<penflow_core::inject::pressure::PressureCurve>>,
 ) -> penflow_core::inject::pressure::PressureCurve {
@@ -2037,6 +2799,34 @@ async fn wait_profile_change(
     std::future::pending().await
 }
 
+async fn wait_topology_change(
+    rx: &mut Option<tokio::sync::watch::Receiver<SessionTopology>>,
+) -> SessionTopology {
+    if let Some(r) = rx.as_mut() {
+        if r.changed().await.is_ok() {
+            return *r.borrow_and_update();
+        }
+        *rx = None;
+    }
+    std::future::pending().await
+}
+
+async fn wait_disable_touch_change(rx: &mut Option<tokio::sync::watch::Receiver<bool>>) -> bool {
+    if let Some(r) = rx.as_mut() {
+        if r.changed().await.is_ok() {
+            return *r.borrow_and_update();
+        }
+        *rx = None;
+    }
+    std::future::pending().await
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReadLoopExit {
+    CleanGoodbye,
+    AbruptEof,
+}
+
 async fn wait_deadline(deadline: Option<Instant>) {
     match deadline {
         Some(d) => tokio::time::sleep_until(d.into()).await,
@@ -2053,7 +2843,8 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
     mut trace: Option<TraceWriter>,
     idr_tx: tokio::sync::mpsc::UnboundedSender<()>,
     session_start: Instant,
-    disable_touch: bool,
+    mut disable_touch: bool,
+    mut disable_touch_rx: Option<tokio::sync::watch::Receiver<bool>>,
     client_protocol: u8,
     mut pressure_curve: Option<
         tokio::sync::watch::Receiver<penflow_core::inject::pressure::PressureCurve>,
@@ -2061,7 +2852,7 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
     mut pen_profile: Option<
         tokio::sync::watch::Receiver<penflow_core::inject::binding::PenButtonProfile>,
     >,
-) -> Result<(), SessionError> {
+) -> Result<ReadLoopExit, SessionError> {
     // Frames are read on their own task: `read_frame` is not cancel-safe, so
     // it can't sit in a `select!` next to the leave-filter timer.
     let (frame_tx, mut frame_rx) = tokio::sync::mpsc::channel(256);
@@ -2107,6 +2898,14 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                 input.set_profile(profile);
                 continue;
             }
+            disabled = wait_disable_touch_change(&mut disable_touch_rx) => {
+                disable_touch = disabled;
+                if disable_touch && touch_may_be_down {
+                    input.push_touch(Vec::new(), &mut touch_errors);
+                    touch_may_be_down = false;
+                }
+                continue;
+            }
             _ = wait_deadline(deadline) =>
             {
                 if let Some(leave) = leave_filter.flush() {
@@ -2120,37 +2919,21 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
             Some(Err(SessionError::Protocol(penflow_protocol::ProtocolError::Io(e))))
                 if matches!(
                     e.kind(),
-                    std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset
+                    std::io::ErrorKind::UnexpectedEof
+                        | std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::ConnectionAborted
                 ) =>
             {
-                flush_leave(
-                    &mut leave_filter,
-                    &input,
-                    &coords,
-                    vscreen,
-                    &mut pen_errors,
-                );
-                return Ok(());
+                flush_leave(&mut leave_filter, &input, &coords, vscreen, &mut pen_errors);
+                return Ok(ReadLoopExit::AbruptEof);
             }
             Some(Err(e)) => {
-                flush_leave(
-                    &mut leave_filter,
-                    &input,
-                    &coords,
-                    vscreen,
-                    &mut pen_errors,
-                );
+                flush_leave(&mut leave_filter, &input, &coords, vscreen, &mut pen_errors);
                 return Err(e);
             }
             None => {
-                flush_leave(
-                    &mut leave_filter,
-                    &input,
-                    &coords,
-                    vscreen,
-                    &mut pen_errors,
-                );
-                return Ok(());
+                flush_leave(&mut leave_filter, &input, &coords, vscreen, &mut pen_errors);
+                return Ok(ReadLoopExit::AbruptEof);
             }
         };
 
@@ -2215,15 +2998,16 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                 let _ = idr_tx.send(());
             }
             MSG_ANDROID_GOODBYE => {
+                flush_leave(&mut leave_filter, &input, &coords, vscreen, &mut pen_errors);
+                if !payload.is_empty() {
+                    let reason = String::from_utf8_lossy(&payload).trim().to_string();
+                    if !reason.is_empty() {
+                        eprintln!("[read_loop] android sent fatal goodbye: {reason}");
+                        return Err(SessionError::ClientFatal(reason));
+                    }
+                }
                 eprintln!("[read_loop] android sent goodbye");
-                flush_leave(
-                    &mut leave_filter,
-                    &input,
-                    &coords,
-                    vscreen,
-                    &mut pen_errors,
-                );
-                return Ok(());
+                return Ok(ReadLoopExit::CleanGoodbye);
             }
             other => {
                 eprintln!(
@@ -2298,6 +3082,159 @@ mod tests {
             *t -= RESTART_WINDOW + Duration::from_secs(1);
         }
         assert!(r.allow());
+    }
+
+    #[test]
+    fn restarts_reset_clears_budget() {
+        let mut r = Restarts::default();
+        assert!((0..MAX_RESTARTS).all(|_| r.allow()));
+        assert!(!r.allow());
+        r.reset();
+        assert!(r.allow());
+    }
+
+    #[test]
+    fn session_topology_round_trips_with_vdd() {
+        assert_eq!(SessionTopology::Extend.to_vdd(), DesiredVddTopology::Extend);
+        assert_eq!(
+            SessionTopology::Duplicate.to_vdd(),
+            DesiredVddTopology::Duplicate
+        );
+        assert_eq!(
+            SessionTopology::PenOnly.to_vdd(),
+            DesiredVddTopology::PenOnly
+        );
+        assert_eq!(
+            SessionTopology::from_vdd(&VddTopology::Extended {
+                gdi_device_name: r"\\.\DISPLAY40".into(),
+            }),
+            SessionTopology::Extend
+        );
+        assert_eq!(
+            SessionTopology::from_vdd(&VddTopology::Cloned {
+                source_gdi_device_name: r"\\.\DISPLAY1".into(),
+            }),
+            SessionTopology::Duplicate
+        );
+        assert_eq!(
+            SessionTopology::from_vdd(&VddTopology::Disconnected),
+            SessionTopology::PenOnly
+        );
+    }
+
+    #[test]
+    fn can_live_switch_respects_protocol_and_handshake_state() {
+        use SessionTopology::{Duplicate, Extend, PenOnly};
+        // Before the first HELLO_PC is sent, any topology change is always safe.
+        assert!(can_live_switch(Extend, PenOnly, false, false, false));
+        assert!(can_live_switch(Extend, Duplicate, false, false, false));
+        // Protocol v1: neither stream restart nor live SCREEN_OFF.
+        assert!(!can_live_switch(Extend, Duplicate, true, false, false));
+        assert!(!can_live_switch(Extend, PenOnly, true, false, false));
+        // Protocol v2: Extend <-> Duplicate live, PenOnly transitions reconnect.
+        assert!(can_live_switch(Extend, Duplicate, true, true, false));
+        assert!(!can_live_switch(Extend, PenOnly, true, true, false));
+        assert!(!can_live_switch(PenOnly, Duplicate, true, true, false));
+        // Protocol v3: all transitions live.
+        assert!(can_live_switch(Extend, Duplicate, true, true, true));
+        assert!(can_live_switch(Extend, PenOnly, true, true, true));
+        assert!(can_live_switch(PenOnly, Extend, true, true, true));
+    }
+
+    #[test]
+    fn pick_target_physical_monitor_prefers_target_then_primary_and_skips_virtual() {
+        let mk = |name: &str, x: i32, y: i32, looks_virtual: bool| MonitorInfo {
+            adapter_index: 0,
+            adapter_luid: 1,
+            adapter_name: "GPU".into(),
+            adapter_vendor_id: 0x8086,
+            adapter_device_id: 1,
+            adapter_is_software: false,
+            output_index_within_adapter: 0,
+            device_name: name.into(),
+            width: 1920,
+            height: 1080,
+            desktop_coords: (x, y, x + 1920, y + 1080),
+            rotation: 1,
+            attached_to_desktop: true,
+            looks_virtual,
+        };
+        let fallback = mk(r"\\.\DISPLAY9", 0, 0, false);
+        let mons = vec![
+            mk(r"\\.\DISPLAY40", 3840, 0, true),
+            mk(r"\\.\DISPLAY2", 1920, 0, false),
+            mk(r"\\.\DISPLAY1", 0, 0, false),
+        ];
+        assert_eq!(
+            pick_target_physical_monitor(&mons, Some(r"\\.\display2"), &fallback).device_name,
+            r"\\.\DISPLAY2"
+        );
+        assert_eq!(
+            pick_target_physical_monitor(&mons, None, &fallback).device_name,
+            r"\\.\DISPLAY1"
+        );
+        assert_eq!(
+            pick_target_physical_monitor(&mons, Some(r"\\.\DISPLAY40"), &fallback).device_name,
+            r"\\.\DISPLAY1"
+        );
+    }
+
+    #[test]
+    fn pick_target_physical_monitor_preserves_synthetic_but_not_stub_fallback() {
+        let real = MonitorInfo {
+            adapter_index: 0,
+            adapter_luid: 1,
+            adapter_name: "GPU".into(),
+            adapter_vendor_id: 0x10DE,
+            adapter_device_id: 1,
+            adapter_is_software: false,
+            output_index_within_adapter: 0,
+            device_name: r"\\.\DISPLAY1".into(),
+            width: 2560,
+            height: 1440,
+            desktop_coords: (0, 0, 2560, 1440),
+            rotation: 1,
+            attached_to_desktop: true,
+            looks_virtual: false,
+        };
+        let synthetic = MonitorInfo {
+            adapter_index: 0,
+            adapter_luid: 0,
+            adapter_name: "penflow-sim".into(),
+            adapter_vendor_id: 0,
+            adapter_device_id: 0,
+            adapter_is_software: true,
+            output_index_within_adapter: 0,
+            device_name: r"\\.\PENFLOW-SIM".into(),
+            width: 1600,
+            height: 900,
+            desktop_coords: (100, 200, 1700, 1100),
+            rotation: 1,
+            attached_to_desktop: false,
+            looks_virtual: true,
+        };
+        let stub = SessionConfig::default().monitor;
+
+        assert!(is_synthetic_monitor(&synthetic));
+        assert!(!is_synthetic_monitor(&stub));
+        assert!(!is_synthetic_monitor(&real));
+
+        let picked_syn =
+            pick_target_physical_monitor(std::slice::from_ref(&real), None, &synthetic);
+        assert_eq!(picked_syn.device_name, r"\\.\PENFLOW-SIM");
+        assert_eq!(picked_syn.desktop_coords, (100, 200, 1700, 1100));
+
+        // Explicit target still overrides synthetic fallback.
+        let picked_explicit = pick_target_physical_monitor(
+            std::slice::from_ref(&real),
+            Some(r"\\.\DISPLAY1"),
+            &synthetic,
+        );
+        assert_eq!(picked_explicit.device_name, r"\\.\DISPLAY1");
+
+        // Empty stub fallback must still resolve to the real primary monitor.
+        let picked_stub = pick_target_physical_monitor(&[real], None, &stub);
+        assert_eq!(picked_stub.device_name, r"\\.\DISPLAY1");
     }
 
     /// A closed packet queue (engine stopped or died) must end the video
@@ -2440,5 +3377,35 @@ mod tests {
             matches!(res, Err(SessionError::EngineStopped(_))),
             "expected EngineStopped when queue closes"
         );
+    }
+
+    #[test]
+    fn initial_watch_value_prefers_unseen_update_and_preserves_cfg_when_unfired() {
+        use SessionTopology::{Duplicate, Extend, PenOnly};
+
+        // None falls back to cfg.
+        let mut none_rx: Option<tokio::sync::watch::Receiver<SessionTopology>> = None;
+        assert_eq!(peek_initial_watch_value(none_rx.as_ref(), PenOnly), PenOnly);
+        assert_eq!(resolve_initial_watch_value(&mut none_rx, PenOnly), PenOnly);
+
+        // Unfired watch preserves explicit cfg override and stays clean.
+        let (tx, rx) = tokio::sync::watch::channel(Extend);
+        let mut watch = Some(rx);
+        assert_eq!(peek_initial_watch_value(watch.as_ref(), PenOnly), PenOnly);
+        assert_eq!(resolve_initial_watch_value(&mut watch, PenOnly), PenOnly);
+        assert!(matches!(watch.as_ref().unwrap().has_changed(), Ok(false)));
+
+        // Live GUI update while Listening is picked up by peek without draining,
+        // then consumed by resolve_initial_watch_value.
+        tx.send(Duplicate).unwrap();
+        assert_eq!(peek_initial_watch_value(watch.as_ref(), Extend), Duplicate);
+        assert!(matches!(watch.as_ref().unwrap().has_changed(), Ok(true)));
+        assert_eq!(resolve_initial_watch_value(&mut watch, Extend), Duplicate);
+        assert!(matches!(watch.as_ref().unwrap().has_changed(), Ok(false)));
+
+        // Dropped sender with no unseen update falls back cleanly.
+        drop(tx);
+        assert_eq!(peek_initial_watch_value(watch.as_ref(), PenOnly), PenOnly);
+        assert_eq!(resolve_initial_watch_value(&mut watch, PenOnly), PenOnly);
     }
 }

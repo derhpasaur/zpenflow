@@ -291,6 +291,21 @@ fn open_log_folder() -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct OsSyncPlan {
+    /// Touch HKCU Run / Task Scheduler only when `autostart` or `run_as_admin` changed.
+    sync_startup: bool,
+    /// Probe VDD and rewrite `vdd_settings.xml` only when `vdd_resolution` changed.
+    sync_vdd_xml: bool,
+}
+
+fn plan_os_sync(prev: &Settings, new: &Settings) -> OsSyncPlan {
+    OsSyncPlan {
+        sync_startup: prev.autostart != new.autostart || prev.run_as_admin != new.run_as_admin,
+        sync_vdd_xml: prev.vdd_resolution != new.vdd_resolution,
+    }
+}
+
 /// Runs off the UI thread: creating or deleting the admin task can wait
 /// on a UAC prompt. The OS side effects go first, so a failure (UAC
 /// declined) leaves the saved settings matching what the OS does.
@@ -302,28 +317,39 @@ async fn save_settings(
 ) -> Result<(), String> {
     settings::validate(&new)?;
     let _save_guard = state.save_lock.lock().await;
+    let os_plan = {
+        let cur = state.settings.read().expect("settings poisoned");
+        plan_os_sync(&cur, &new)
+    };
     let saved = new.clone();
     tokio::task::spawn_blocking(move || {
-        apply_os_settings(&saved)?;
+        apply_os_settings(&saved, os_plan)?;
         settings::save(&saved).map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| format!("join error: {e}"))??;
 
-    let (old_language, old_theme, session_changed) = {
+    let (old_language, old_theme, live_topology_changed, live_touch_changed, idle_restart_needed) = {
         let mut cur = state.settings.write().expect("settings poisoned");
-        let changed = cur.vdd_resolution != new.vdd_resolution
+        let idle_restart = cur.vdd_resolution != new.vdd_resolution
+            || cur.duplicate_resolution != new.duplicate_resolution
+            || cur.target_monitor != new.target_monitor
             || cur.bitrate_bps != new.bitrate_bps
             || cur.fps != new.fps
             || cur.codec != new.codec
-            || cur.hud_enabled != new.hud_enabled
-            || cur.topology != new.topology
-            || cur.screen_off != new.screen_off
-            || cur.disable_touch != new.disable_touch;
+            || cur.hud_enabled != new.hud_enabled;
+        let topo_changed = cur.topology != new.topology;
+        let touch_changed = cur.disable_touch != new.disable_touch;
         let old_lang = cur.language;
         let old_theme = cur.theme;
         *cur = new.clone();
-        (old_lang, old_theme, changed)
+        (
+            old_lang,
+            old_theme,
+            topo_changed,
+            touch_changed,
+            idle_restart,
+        )
     };
     state
         .service
@@ -331,6 +357,12 @@ async fn save_settings(
     state
         .service
         .update_pen_profile(crate::service::build_pen_profile(&new));
+    if live_topology_changed {
+        state.service.update_topology(new.topology);
+    }
+    if live_touch_changed {
+        state.service.update_disable_touch(new.disable_touch);
+    }
     drop(_save_guard);
 
     if new.language != old_language {
@@ -357,7 +389,8 @@ async fn save_settings(
             }
         });
     }
-    if session_changed && matches!(state.service.current_state().await, ServiceState::Listening) {
+    if idle_restart_needed && matches!(state.service.current_state().await, ServiceState::Listening)
+    {
         state.service.stop().await;
         state.service.start().await;
     }
@@ -397,47 +430,52 @@ fn preview_tilt_sensitivity(
 }
 
 /// Apply the settings that live in the OS rather than in the settings
-/// file. The others (bitrate, fps, bindings) take effect on the next
-/// session.
-fn apply_os_settings(new: &Settings) -> Result<(), String> {
-    // The (run_as_admin × autostart) matrix:
-    //
-    //   run_as_admin | autostart || HKCU Run | Scheduled task (RL=HIGHEST)
-    //   -------------+-----------++---------+----------------------------
-    //   false        | false     || none    | absent
-    //   false        | true      || present | absent
-    //   true         | false     || none    | present (no logon trigger)
-    //   true         | true      || none    | present (ONLOGON trigger)
-    //
-    // The scheduled task variant is what makes "no UAC on subsequent
-    // launches" possible: HIGHEST run-level tasks bypass the consent
-    // dialog when triggered. Cost: one UAC at task-create time.
-    //
-    // Outside Program Files (portable copy, dev build) there is no task:
-    // run_as_admin then elevates through UAC on each launch, and
-    // autostart uses the Run key.
-    let task_allowed = os::admin_task_allowed();
-    if uses_admin_task(new, task_allowed) {
-        // Drop any HKCU Run autostart — the task replaces it. Doing
-        // this first means a failure to set up the task leaves the
-        // user without a duplicate launcher.
-        os::set_autostart(false).map_err(|e| format!("autostart cleanup failed: {e}"))?;
-        os::create_admin_task(new.autostart)
-            .map_err(|e| format!("admin task create failed: {e}"))?;
-    } else {
-        // Tear down any leftover scheduled task (one UAC if currently
-        // unelevated and the task exists; no-op if absent).
-        os::delete_admin_task().map_err(|e| format!("admin task delete failed: {e}"))?;
-        os::set_autostart(wants_run_key(new, task_allowed))
-            .map_err(|e| format!("autostart toggle failed: {e}"))?;
+/// file. Each side effect is gated by `plan` so unrelated saves skip
+/// Registry, Task Scheduler, and SetupAPI/VDD XML work.
+fn apply_os_settings(new: &Settings, plan: OsSyncPlan) -> Result<(), String> {
+    if plan.sync_startup {
+        // The (run_as_admin × autostart) matrix:
+        //
+        //   run_as_admin | autostart || HKCU Run | Scheduled task (RL=HIGHEST)
+        //   -------------+-----------++---------+----------------------------
+        //   false        | false     || none    | absent
+        //   false        | true      || present | absent
+        //   true         | false     || none    | present (no logon trigger)
+        //   true         | true      || none    | present (ONLOGON trigger)
+        //
+        // The scheduled task variant is what makes "no UAC on subsequent
+        // launches" possible: HIGHEST run-level tasks bypass the consent
+        // dialog when triggered. Cost: one UAC at task-create time.
+        //
+        // Outside Program Files (portable copy, dev build) there is no task:
+        // run_as_admin then elevates through UAC on each launch, and
+        // autostart uses the Run key.
+        let task_allowed = os::admin_task_allowed();
+        if uses_admin_task(new, task_allowed) {
+            // Drop any HKCU Run autostart — the task replaces it. Doing
+            // this first means a failure to set up the task leaves the
+            // user without a duplicate launcher.
+            os::set_autostart(false).map_err(|e| format!("autostart cleanup failed: {e}"))?;
+            os::create_admin_task(new.autostart)
+                .map_err(|e| format!("admin task create failed: {e}"))?;
+        } else {
+            // Tear down any leftover scheduled task (one UAC if currently
+            // unelevated and the task exists; no-op if absent).
+            os::delete_admin_task().map_err(|e| format!("admin task delete failed: {e}"))?;
+            os::set_autostart(wants_run_key(new, task_allowed))
+                .map_err(|e| format!("autostart toggle failed: {e}"))?;
+        }
     }
 
-    // The bundled VDD reads its settings file on its next enable, so a
-    // saved resolution takes effect on the next tablet connection.
-    if matches!(penflow_server::VddController::detect(), Ok(Some(_))) {
-        settings::write_installed_vdd_settings(new)
-            .map_err(|e| format!("VDD settings write failed: {e}"))?;
+    if plan.sync_vdd_xml {
+        // The bundled VDD reads its settings file on its next enable, so a
+        // saved resolution takes effect on the next tablet connection.
+        if matches!(penflow_server::VddController::detect(), Ok(Some(_))) {
+            settings::write_installed_vdd_settings(new)
+                .map_err(|e| format!("VDD settings write failed: {e}"))?;
+        }
     }
+
     Ok(())
 }
 
@@ -471,6 +509,54 @@ async fn is_vdd_installed() -> bool {
     tokio::task::spawn_blocking(|| matches!(penflow_server::VddController::detect(), Ok(Some(_))))
         .await
         .unwrap_or(false)
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+struct MonitorChoice {
+    device_name: String,
+    width: u32,
+    height: u32,
+    is_primary: bool,
+}
+
+#[tauri::command]
+async fn list_monitors() -> Result<Vec<MonitorChoice>, String> {
+    tokio::task::spawn_blocking(|| {
+        // When the VDD is active in Extend mode, MttVDD can enumerate in DXGI
+        // with `looks_virtual == false` on a generic `\\.\DISPLAYn` name.
+        // Only exclude `VddTopology::Extended` (never `Cloned`, which shares a
+        // physical monitor's GDI name).
+        let extended_vdd_gdi = match penflow_server::vdd::query_vdd_topology() {
+            Ok(Some(penflow_server::vdd::VddTopology::Extended { gdi_device_name })) => {
+                let trimmed = gdi_device_name.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_string())
+            }
+            _ => None,
+        };
+
+        penflow_core::Engine::list_monitors()
+            .map(|ms| {
+                ms.into_iter()
+                    .filter(|m| {
+                        m.attached_to_desktop
+                            && !m.adapter_is_software
+                            && !m.looks_virtual
+                            && !extended_vdd_gdi
+                                .as_deref()
+                                .is_some_and(|vdd| m.device_name.trim().eq_ignore_ascii_case(vdd))
+                    })
+                    .map(|m| MonitorChoice {
+                        device_name: m.device_name,
+                        width: m.width,
+                        height: m.height,
+                        is_primary: m.desktop_coords.0 == 0 && m.desktop_coords.1 == 0,
+                    })
+                    .collect()
+            })
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("join error: {e}"))?
 }
 
 /// Whether Penflow's VMulti virtual HID digitizer is installed and
@@ -811,7 +897,7 @@ fn main() -> std::process::ExitCode {
                                 == theme_to_u8(ThemePreference::System)
                             {
                                 let is_dark = read_os_theme_is_dark()
-                                    .unwrap_or_else(|| matches!(theme, tauri::Theme::Dark));
+                                    .unwrap_or(matches!(theme, tauri::Theme::Dark));
                                 st.system_is_dark.store(is_dark, Ordering::Relaxed);
                                 let _ = app_for_theme.emit("system-theme-changed", is_dark);
                             }
@@ -898,6 +984,16 @@ fn main() -> std::process::ExitCode {
                         let _ = app_handle.emit("service-state", state);
                     }
                 });
+
+                // Forward settings changes (e.g. Windows CCD / Win+P topology sync) to the UI.
+                let svc_for_settings = Arc::clone(&service);
+                let app_for_settings = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    let mut rx = svc_for_settings.subscribe_settings();
+                    while let Ok(updated) = rx.recv().await {
+                        let _ = app_for_settings.emit("settings-changed", updated);
+                    }
+                });
                 Ok(())
             }
         })
@@ -913,6 +1009,7 @@ fn main() -> std::process::ExitCode {
             relaunch_as_admin,
             is_vdd_installed,
             install_vdd,
+            list_monitors,
             is_vmulti_installed,
             vmulti_other_driver,
             install_vmulti,
@@ -973,6 +1070,70 @@ mod autostart_tests {
                 "autostart={autostart} admin={admin} task_allowed={task_allowed}"
             );
         }
+    }
+
+    #[test]
+    fn os_sync_plan_gates_each_side_effect_independently() {
+        let base = Settings::default();
+
+        // Unrelated edits (topology, touch, video, UI) trigger no OS calls.
+        let mut unrelated = base.clone();
+        unrelated.topology = crate::settings::TopologyMode::Duplicate;
+        unrelated.disable_touch = true;
+        unrelated.fps = 60;
+        unrelated.bitrate_bps = 25_000_000;
+        unrelated.theme = ThemePreference::Dark;
+        assert_eq!(
+            plan_os_sync(&base, &unrelated),
+            OsSyncPlan {
+                sync_startup: false,
+                sync_vdd_xml: false,
+            }
+        );
+
+        // Startup flags only.
+        let mut startup_only = base.clone();
+        startup_only.autostart = !base.autostart;
+        assert_eq!(
+            plan_os_sync(&base, &startup_only),
+            OsSyncPlan {
+                sync_startup: true,
+                sync_vdd_xml: false,
+            }
+        );
+
+        let mut admin_only = base.clone();
+        admin_only.run_as_admin = !base.run_as_admin;
+        assert_eq!(
+            plan_os_sync(&base, &admin_only),
+            OsSyncPlan {
+                sync_startup: true,
+                sync_vdd_xml: false,
+            }
+        );
+
+        // VDD resolution only.
+        let mut vdd_only = base.clone();
+        vdd_only.vdd_resolution.width = 1920;
+        vdd_only.vdd_resolution.height = 1080;
+        assert_eq!(
+            plan_os_sync(&base, &vdd_only),
+            OsSyncPlan {
+                sync_startup: false,
+                sync_vdd_xml: true,
+            }
+        );
+
+        // Both together.
+        let mut both = vdd_only.clone();
+        both.run_as_admin = !base.run_as_admin;
+        assert_eq!(
+            plan_os_sync(&base, &both),
+            OsSyncPlan {
+                sync_startup: true,
+                sync_vdd_xml: true,
+            }
+        );
     }
 }
 

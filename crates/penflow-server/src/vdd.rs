@@ -60,9 +60,11 @@ use windows::Win32::Devices::DeviceAndDriverInstallation::{
 use windows::Win32::Devices::Display::{
     DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QueryDisplayConfig, SetDisplayConfig,
     DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
-    DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO,
-    DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TARGET_DEVICE_NAME, QDC_ALL_PATHS,
-    QDC_ONLY_ACTIVE_PATHS, SDC_ALLOW_CHANGES, SDC_APPLY, SDC_SAVE_TO_DATABASE, SDC_TOPOLOGY_EXTEND,
+    DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE,
+    DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TARGET_DEVICE_NAME,
+    QDC_ALL_PATHS, QDC_ONLY_ACTIVE_PATHS, QDC_VIRTUAL_MODE_AWARE, QUERY_DISPLAY_CONFIG_FLAGS,
+    SDC_ALLOW_CHANGES, SDC_ALLOW_PATH_ORDER_CHANGES, SDC_APPLY, SDC_SAVE_TO_DATABASE,
+    SDC_TOPOLOGY_CLONE, SDC_TOPOLOGY_EXTEND, SDC_TOPOLOGY_SUPPLIED,
     SDC_USE_SUPPLIED_DISPLAY_CONFIG, SDC_VIRTUAL_MODE_AWARE, SDC_VIRTUAL_REFRESH_RATE_AWARE,
     SET_DISPLAY_CONFIG_FLAGS,
 };
@@ -88,6 +90,38 @@ use penflow_core::monitors::{self, MonitorInfo};
 const DISPLAYCONFIG_PATH_ACTIVE: u32 = 0x0000_0001;
 /// `DISPLAYCONFIG_PATH_MODE_IDX_INVALID` from `wingdi.h` (`0xffffffff`).
 const DISPLAYCONFIG_PATH_MODE_IDX_INVALID: u32 = u32::MAX;
+/// `DISPLAYCONFIG_PATH_CLONE_GROUP_INVALID` from `wingdi.h` (`0xffff`).
+const DISPLAYCONFIG_PATH_CLONE_GROUP_INVALID: u32 = 0x0000_ffff;
+/// Invalid 16-bit virtual-mode index sentinel from `wingdi.h` (`0xffff`).
+const DISPLAYCONFIG_PATH_MODE_IDX_INVALID_16: u32 = 0x0000_ffff;
+
+/// Observed state of the virtual display target in Windows CCD.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VddTopology {
+    /// VDD target is active on its own exclusive desktop source ("Extend" / "Second screen only").
+    Extended {
+        /// GDI device name of the exclusive virtual desktop source (e.g. `\\.\DISPLAY40`).
+        gdi_device_name: String,
+    },
+    /// VDD target is active and cloned with a physical display ("Duplicate").
+    Cloned {
+        /// GDI device name of the physical display source the VDD is cloned onto.
+        source_gdi_device_name: String,
+    },
+    /// VDD target is present in CCD (`targetAvailable == true`) but inactive ("PC screen only").
+    Disconnected,
+}
+
+/// Desired Windows display topology for the virtual display target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DesiredVddTopology {
+    /// Activate the VDD on its own exclusive desktop source.
+    Extend,
+    /// Clone the VDD target onto the chosen physical display source.
+    Duplicate,
+    /// Keep physical displays active and deactivate all VDD paths.
+    PenOnly,
+}
 
 /// Standard SYNCHRONIZE access right (winnt.h `STANDARD_RIGHTS_REQUIRED`
 /// adjacent), required for OpenEventW so the helper can WaitForSingleObject.
@@ -586,7 +620,12 @@ pub async fn wait_for_virtual_monitor(
                         "+{elapsed_ms:>5}ms display topology: activated path ({summary})"
                     )),
                     Ok(None) => {
-                        if allow_extend {
+                        if allow_extend
+                            && !matches!(
+                                query_vdd_topology(),
+                                Ok(Some(VddTopology::Extended { .. }))
+                            )
+                        {
                             ran_extend = true;
                             match extend_desktop_to_available_displays() {
                                 Ok(flags) => notes.push(format!(
@@ -602,7 +641,12 @@ pub async fn wait_for_virtual_monitor(
                         notes.push(format!(
                             "+{elapsed_ms:>5}ms display topology: QDC_ALL_PATHS activate failed ({e})"
                         ));
-                        if allow_extend {
+                        if allow_extend
+                            && !matches!(
+                                query_vdd_topology(),
+                                Ok(Some(VddTopology::Extended { .. }))
+                            )
+                        {
                             ran_extend = true;
                             match extend_desktop_to_available_displays() {
                                 Ok(flags) => notes.push(format!(
@@ -629,7 +673,7 @@ pub async fn wait_for_virtual_monitor(
                                 m.device_name, m.adapter_name, m.width, m.height, m.attached_to_desktop
                             ));
                         }
-                        let vdd_gdi_names = active_vdd_gdi_device_names();
+                        let vdd_gdi_names = active_extended_vdd_gdi_device_names();
                         picked = pick_virtual_monitor(
                             mons,
                             &vdd_gdi_names,
@@ -716,7 +760,7 @@ pub fn snapshot_attached_monitor_keys() -> Result<Vec<String>, VddError> {
         create_dxgi_factory().map_err(|e| VddError::Dxgi(format!("create_dxgi_factory: {e:?}")))?;
     let monitors =
         monitors::enumerate(&factory).map_err(|e| VddError::Dxgi(format!("enumerate: {e:?}")))?;
-    let active_vdd = active_vdd_gdi_device_names();
+    let active_vdd = active_extended_vdd_gdi_device_names();
     Ok(monitors
         .iter()
         .filter(|m| {
@@ -771,56 +815,48 @@ fn pick_virtual_monitor(
 }
 
 /// Flag sets for `SetDisplayConfig` when activating paths returned by
-/// `QueryDisplayConfig(QDC_ALL_PATHS)`. `SDC_USE_SUPPLIED_DISPLAY_CONFIG`
-/// combined with `SDC_ALLOW_CHANGES` is valid on both Windows 10 and 11;
-/// only `SDC_VIRTUAL_REFRESH_RATE_AWARE` is Windows 11-specific.
-const SUPPLIED_CONFIG_FLAG_SETS: [(SET_DISPLAY_CONFIG_FLAGS, &str); 3] = [
+/// `QueryDisplayConfig(QDC_ALL_PATHS | QDC_VIRTUAL_MODE_AWARE)`.
+/// `SDC_VIRTUAL_REFRESH_RATE_AWARE` is Windows 11-specific; Windows 10
+/// rejects it with `ERROR_INVALID_PARAMETER` and falls back to entry 1.
+/// Neither entry passes `SDC_SAVE_TO_DATABASE`, so activating a transient
+/// VDD path never overwrites the user's saved Windows display profile.
+const SUPPLIED_VIRTUAL_CONFIG_FLAG_SETS: [(SET_DISPLAY_CONFIG_FLAGS, &str); 2] = [
     (
         SET_DISPLAY_CONFIG_FLAGS(
             SDC_APPLY.0
                 | SDC_USE_SUPPLIED_DISPLAY_CONFIG.0
                 | SDC_ALLOW_CHANGES.0
-                | SDC_SAVE_TO_DATABASE.0
                 | SDC_VIRTUAL_MODE_AWARE.0
                 | SDC_VIRTUAL_REFRESH_RATE_AWARE.0,
         ),
-        "APPLY|USE_SUPPLIED_DISPLAY_CONFIG|ALLOW_CHANGES|SAVE_TO_DATABASE|VIRTUAL_MODE_AWARE|VIRTUAL_REFRESH_RATE_AWARE",
+        "APPLY|USE_SUPPLIED_DISPLAY_CONFIG|ALLOW_CHANGES|VIRTUAL_MODE_AWARE|VIRTUAL_REFRESH_RATE_AWARE",
     ),
     (
         SET_DISPLAY_CONFIG_FLAGS(
             SDC_APPLY.0
                 | SDC_USE_SUPPLIED_DISPLAY_CONFIG.0
                 | SDC_ALLOW_CHANGES.0
-                | SDC_SAVE_TO_DATABASE.0
                 | SDC_VIRTUAL_MODE_AWARE.0,
         ),
-        "APPLY|USE_SUPPLIED_DISPLAY_CONFIG|ALLOW_CHANGES|SAVE_TO_DATABASE|VIRTUAL_MODE_AWARE",
-    ),
-    (
-        SET_DISPLAY_CONFIG_FLAGS(
-            SDC_APPLY.0
-                | SDC_USE_SUPPLIED_DISPLAY_CONFIG.0
-                | SDC_ALLOW_CHANGES.0
-                | SDC_SAVE_TO_DATABASE.0,
-        ),
-        "APPLY|USE_SUPPLIED_DISPLAY_CONFIG|ALLOW_CHANGES|SAVE_TO_DATABASE",
+        "APPLY|USE_SUPPLIED_DISPLAY_CONFIG|ALLOW_CHANGES|VIRTUAL_MODE_AWARE",
     ),
 ];
 
-/// Index into [`SUPPLIED_CONFIG_FLAG_SETS`] of the first flag set accepted by
-/// this Windows build.
-static SUPPLIED_CONFIG_FLAG_SET: AtomicUsize = AtomicUsize::new(0);
+/// Index into [`SUPPLIED_VIRTUAL_CONFIG_FLAG_SETS`] of the first flag set
+/// accepted by this Windows build.
+static SUPPLIED_VIRTUAL_CONFIG_FLAG_SET: AtomicUsize = AtomicUsize::new(0);
 
-/// Query `QueryDisplayConfig(QDC_ALL_PATHS)` and explicitly activate any
-/// inactive path whose `targetInfo.targetAvailable` is true, pairing each new
-/// target with an unused VidPn source on its adapter so existing active
+/// Query `QueryDisplayConfig(QDC_ALL_PATHS | QDC_VIRTUAL_MODE_AWARE)` (falling
+/// back to `QDC_ALL_PATHS` when unsupported) and explicitly activate any
+/// inactive VDD path whose `targetInfo.targetAvailable` is true, pairing each
+/// new target with an unused VidPn source on its adapter so existing active
 /// displays keep their exact desktop layout.
 ///
 /// Returns `Ok(Some(description))` if one or more inactive paths were
 /// activated and applied via `SetDisplayConfig`, or `Ok(None)` if no inactive
-/// available target exists in CCD yet.
+/// available VDD target exists in CCD yet.
 fn activate_available_display_paths() -> Result<Option<String>, VddError> {
-    let (all_paths, modes) = query_all_display_paths()?;
+    let (all_paths, modes, virtual_aware) = query_all_display_paths_virtual_aware()?;
     let target_names: Vec<(String, String)> = all_paths
         .iter()
         .map(|p| {
@@ -833,12 +869,13 @@ fn activate_available_display_paths() -> Result<Option<String>, VddError> {
         })
         .collect();
 
-    let (chosen_paths, activated_labels) = select_paths_to_activate(&all_paths, &target_names);
+    let (chosen_paths, activated_labels) =
+        select_paths_to_activate(&all_paths, &target_names, virtual_aware);
     if activated_labels.is_empty() {
         return Ok(None);
     }
 
-    let flags_name = apply_supplied_display_config(&chosen_paths, &modes)?;
+    let flags_name = apply_supplied_display_config(&chosen_paths, &modes, virtual_aware)?;
     Ok(Some(format!(
         "{} via {flags_name}",
         activated_labels.join(", ")
@@ -888,20 +925,897 @@ fn query_all_display_paths(
     }
 }
 
+/// Query `QDC_ALL_PATHS | QDC_VIRTUAL_MODE_AWARE`, falling back to `QDC_ALL_PATHS`
+/// if the OS rejects `QDC_VIRTUAL_MODE_AWARE`. The returned `bool` reports whether
+/// virtual-mode path fields (`cloneGroupId`, split `sourceModeInfoIdx`) are active.
+fn query_all_display_paths_virtual_aware() -> Result<
+    (
+        Vec<DISPLAYCONFIG_PATH_INFO>,
+        Vec<DISPLAYCONFIG_MODE_INFO>,
+        bool,
+    ),
+    VddError,
+> {
+    let virtual_flags = QUERY_DISPLAY_CONFIG_FLAGS(QDC_ALL_PATHS.0 | QDC_VIRTUAL_MODE_AWARE.0);
+    match query_display_paths_with_flags(virtual_flags) {
+        Ok((paths, modes)) => Ok((paths, modes, true)),
+        Err(_) => query_all_display_paths().map(|(paths, modes)| (paths, modes, false)),
+    }
+}
+
+fn query_display_paths_with_flags(
+    flags: QUERY_DISPLAY_CONFIG_FLAGS,
+) -> Result<(Vec<DISPLAYCONFIG_PATH_INFO>, Vec<DISPLAYCONFIG_MODE_INFO>), VddError> {
+    loop {
+        let mut path_count = 0u32;
+        let mut mode_count = 0u32;
+        let sz_err =
+            unsafe { GetDisplayConfigBufferSizes(flags, &mut path_count, &mut mode_count) };
+        if sz_err != ERROR_SUCCESS {
+            return Err(VddError::DisplayConfig(format!(
+                "GetDisplayConfigBufferSizes(0x{:x}) returned {}",
+                flags.0, sz_err.0
+            )));
+        }
+        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); path_count as usize];
+        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); mode_count as usize];
+        let q_err = unsafe {
+            QueryDisplayConfig(
+                flags,
+                &mut path_count,
+                paths.as_mut_ptr(),
+                &mut mode_count,
+                modes.as_mut_ptr(),
+                None,
+            )
+        };
+        if q_err == ERROR_INSUFFICIENT_BUFFER {
+            continue;
+        }
+        if q_err != ERROR_SUCCESS {
+            return Err(VddError::DisplayConfig(format!(
+                "QueryDisplayConfig(0x{:x}) returned {}",
+                flags.0, q_err.0
+            )));
+        }
+        paths.truncate(path_count as usize);
+        modes.truncate(mode_count as usize);
+        return Ok((paths, modes));
+    }
+}
+
+/// Extract `cloneGroupId` from `sourceInfo.Anonymous.modeInfoIdx` (bits `0..16`
+/// under `QDC_VIRTUAL_MODE_AWARE`). Returns `None` when virtual-mode layout is
+/// inactive so a plain 32-bit `modeInfoIdx` is never misread as a clone group.
+fn path_clone_group_id(path: &DISPLAYCONFIG_PATH_INFO, virtual_aware: bool) -> Option<u32> {
+    if !virtual_aware {
+        return None;
+    }
+    let raw = unsafe { path.sourceInfo.Anonymous.modeInfoIdx };
+    let gid = raw & 0x0000_ffff;
+    (gid != DISPLAYCONFIG_PATH_CLONE_GROUP_INVALID).then_some(gid)
+}
+
+/// Extract the source mode index from `sourceInfo.Anonymous.modeInfoIdx`.
+/// Under `QDC_VIRTUAL_MODE_AWARE`, `sourceModeInfoIdx` occupies the upper 16 bits
+/// (`(raw >> 16) & 0xffff`, with `0xffff` = invalid); otherwise the full `u32` is
+/// the index (with `u32::MAX` = invalid).
+fn path_source_mode_idx(path: &DISPLAYCONFIG_PATH_INFO, virtual_aware: bool) -> Option<usize> {
+    let raw = unsafe { path.sourceInfo.Anonymous.modeInfoIdx };
+    if raw == DISPLAYCONFIG_PATH_MODE_IDX_INVALID {
+        return None;
+    }
+    if virtual_aware {
+        let idx = (raw >> 16) & 0x0000_ffff;
+        (idx != DISPLAYCONFIG_PATH_MODE_IDX_INVALID_16).then_some(idx as usize)
+    } else {
+        Some(raw as usize)
+    }
+}
+
+fn path_source_origin(
+    path: &DISPLAYCONFIG_PATH_INFO,
+    modes: &[DISPLAYCONFIG_MODE_INFO],
+    virtual_aware: bool,
+) -> Option<(i32, i32)> {
+    let idx = path_source_mode_idx(path, virtual_aware)?;
+    let m = modes.get(idx)?;
+    if m.infoType != DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE {
+        return None;
+    }
+    let pos = unsafe { m.Anonymous.sourceMode.position };
+    Some((pos.x, pos.y))
+}
+
+/// Pure, unit-testable path summary extracted from `QueryDisplayConfig`.
+#[derive(Clone, Debug)]
+struct ObservedPath {
+    is_vdd: bool,
+    active: bool,
+    target_available: bool,
+    adapter_luid: i64,
+    source_id: u32,
+    clone_group_id: Option<u32>,
+    source_origin: Option<(i32, i32)>,
+    gdi_device_name: String,
+}
+
+fn paths_are_cloned(a: &ObservedPath, b: &ObservedPath) -> bool {
+    // 1. Same adapter + same VidPn source
+    if a.adapter_luid == b.adapter_luid && a.source_id == b.source_id {
+        return true;
+    }
+    // 2. Same valid CCD cloneGroupId (handles cross-adapter clones)
+    if let (Some(ga), Some(gb)) = (a.clone_group_id, b.clone_group_id) {
+        if ga == gb {
+            return true;
+        }
+    }
+    // 3. Shared desktop source origin (fallback when drivers omit cloneGroupId)
+    if let (Some(oa), Some(ob)) = (a.source_origin, b.source_origin) {
+        if oa == ob {
+            return true;
+        }
+    }
+    false
+}
+
+fn classify_vdd_topology(paths: &[ObservedPath]) -> Option<VddTopology> {
+    if !paths.iter().any(|p| p.is_vdd && p.target_available) {
+        return None;
+    }
+    let active_vdd: Vec<&ObservedPath> = paths.iter().filter(|p| p.is_vdd && p.active).collect();
+    if active_vdd.is_empty() {
+        return Some(VddTopology::Disconnected);
+    }
+    let active_phys: Vec<&ObservedPath> = paths.iter().filter(|p| !p.is_vdd && p.active).collect();
+    for vp in &active_vdd {
+        if let Some(pp) = active_phys.iter().find(|pp| paths_are_cloned(vp, pp)) {
+            return Some(VddTopology::Cloned {
+                source_gdi_device_name: pp.gdi_device_name.clone(),
+            });
+        }
+    }
+    Some(VddTopology::Extended {
+        gdi_device_name: active_vdd[0].gdi_device_name.clone(),
+    })
+}
+
+fn build_observed_paths(
+    paths: &[DISPLAYCONFIG_PATH_INFO],
+    modes: &[DISPLAYCONFIG_MODE_INFO],
+    virtual_aware: bool,
+) -> Vec<ObservedPath> {
+    paths
+        .iter()
+        .map(|p| {
+            let active = (p.flags & DISPLAYCONFIG_PATH_ACTIVE) != 0;
+            let target_available = p.targetInfo.targetAvailable.as_bool();
+            let is_vdd = if active || target_available {
+                let (friendly, dev_path) = query_target_names(p);
+                looks_like_vdd_target(&friendly, &dev_path)
+            } else {
+                false
+            };
+            let gdi_device_name = if active {
+                query_source_gdi_device_name(p).unwrap_or_default()
+            } else {
+                String::new()
+            };
+            ObservedPath {
+                is_vdd,
+                active,
+                target_available,
+                adapter_luid: luid_to_i64(p.sourceInfo.adapterId),
+                source_id: p.sourceInfo.id,
+                clone_group_id: path_clone_group_id(p, virtual_aware),
+                source_origin: path_source_origin(p, modes, virtual_aware),
+                gdi_device_name,
+            }
+        })
+        .collect()
+}
+
+/// Query Windows CCD (`QDC_ALL_PATHS | QDC_VIRTUAL_MODE_AWARE`, falling back to
+/// `QDC_ALL_PATHS` on Win10 if needed) for the current VDD topology.
+/// Returns `Ok(None)` when the VDD target is not yet published in CCD.
+pub fn query_vdd_topology() -> Result<Option<VddTopology>, VddError> {
+    let (paths, modes, virtual_aware) = query_all_display_paths_virtual_aware()?;
+    let observed = build_observed_paths(&paths, &modes, virtual_aware);
+    Ok(classify_vdd_topology(&observed))
+}
+
+/// Wait until the enabled VDD device publishes its target in Windows CCD.
+pub async fn wait_for_vdd_target_available(timeout: Duration) -> Result<VddTopology, VddError> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if let Ok(Ok(Some(topo))) = tokio::task::spawn_blocking(query_vdd_topology).await {
+            return Ok(topo);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(VddError::DisplayConfig(
+                "VDD target did not appear in Windows CCD within timeout".into(),
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Pack `cloneGroupId` (low 16 bits) with invalid `sourceModeInfoIdx` (`0xffff`, high 16 bits)
+/// and invalidate both target mode indices for `SDC_VIRTUAL_MODE_AWARE` calls with `modes = None`.
+fn set_path_clone_group_and_clear_modes(path: &mut DISPLAYCONFIG_PATH_INFO, clone_group: u32) {
+    let packed_source =
+        (DISPLAYCONFIG_PATH_MODE_IDX_INVALID_16 << 16) | (clone_group & 0x0000_ffff);
+    path.sourceInfo.Anonymous.modeInfoIdx = packed_source;
+    path.targetInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+}
+
+/// Update cloneGroupId (low 16 bits) while preserving sourceModeInfoIdx (high 16 bits)
+/// and target/desktop mode indices so active physical monitors keep their exact desktop
+/// position, resolution, primary assignment, and refresh rate from `modes`.
+fn set_path_clone_group_preserving_modes(path: &mut DISPLAYCONFIG_PATH_INFO, clone_group: u32) {
+    let raw = unsafe { path.sourceInfo.Anonymous.modeInfoIdx };
+    let source_mode_hi = raw & 0xffff_0000;
+    path.sourceInfo.Anonymous.modeInfoIdx = source_mode_hi | (clone_group & 0x0000_ffff);
+}
+
+/// Clear all mode indices while preserving virtual-mode `cloneGroupId` assignments
+/// (required by `SDC_TOPOLOGY_SUPPLIED` and the `modes = None` last-resort fallback).
+fn strip_modes_keep_clone_groups(
+    paths: &[DISPLAYCONFIG_PATH_INFO],
+    virtual_aware: bool,
+) -> Vec<DISPLAYCONFIG_PATH_INFO> {
+    let mut out = paths.to_vec();
+    for p in &mut out {
+        if virtual_aware {
+            let gid =
+                path_clone_group_id(p, true).unwrap_or(DISPLAYCONFIG_PATH_CLONE_GROUP_INVALID);
+            set_path_clone_group_and_clear_modes(p, gid);
+        } else {
+            clear_path_modes_non_virtual(p);
+        }
+    }
+    out
+}
+
+/// Relax only `targetInfo.modeInfoIdx` on physical paths belonging to `target_group`
+/// while keeping every physical monitor's `sourceModeInfoIdx` (desktop coordinates
+/// and Main Display `(0, 0)` status) intact.
+fn relax_clone_group_target_modes(
+    paths: &[DISPLAYCONFIG_PATH_INFO],
+    phys_count: usize,
+    target_group: u32,
+) -> Vec<DISPLAYCONFIG_PATH_INFO> {
+    let mut out = paths.to_vec();
+    for p in out.iter_mut().take(phys_count) {
+        if path_clone_group_id(p, true) == Some(target_group) {
+            p.targetInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+        }
+    }
+    out
+}
+
+/// Clear mode indices only on paths belonging to `target_group`, leaving
+/// unrelated physical monitors' source/target mode indices intact so a
+/// multi-monitor `Duplicate` fallback does not disturb other displays.
+/// Returns `None` if every path belongs to `target_group` (nothing would
+/// remain preserved, so callers should go straight to the full `modes = None`
+/// fallback).
+fn clear_clone_group_modes_preserving_others(
+    paths: &[DISPLAYCONFIG_PATH_INFO],
+    target_group: u32,
+) -> Option<Vec<DISPLAYCONFIG_PATH_INFO>> {
+    let has_other_paths = paths
+        .iter()
+        .any(|p| path_clone_group_id(p, true) != Some(target_group));
+    if !has_other_paths {
+        return None;
+    }
+    let mut out = paths.to_vec();
+    for p in &mut out {
+        if path_clone_group_id(p, true) == Some(target_group) {
+            set_path_clone_group_and_clear_modes(p, target_group);
+        }
+    }
+    Some(out)
+}
+
+fn vdd_topology_matches_desired_inner(
+    observed: &VddTopology,
+    desired: DesiredVddTopology,
+    target_gdi_device: Option<&str>,
+    cloned_source_is_primary: impl FnOnce(&str) -> bool,
+) -> bool {
+    match (observed, desired) {
+        (VddTopology::Extended { .. }, DesiredVddTopology::Extend) => true,
+        (VddTopology::Disconnected, DesiredVddTopology::PenOnly) => true,
+        (
+            VddTopology::Cloned {
+                source_gdi_device_name,
+            },
+            DesiredVddTopology::Duplicate,
+        ) => match target_gdi_device.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(want) => {
+                normalize_gdi_device_name(source_gdi_device_name) == normalize_gdi_device_name(want)
+            }
+            None => cloned_source_is_primary(source_gdi_device_name),
+        },
+        _ => false,
+    }
+}
+
+/// True when the observed CCD topology already satisfies `(desired, target_gdi_device)`,
+/// allowing callers to skip a redundant `SetDisplayConfig`.
+///
+/// When `desired == Duplicate` and `target_gdi_device` is `None`/blank ("Primary"),
+/// checks that the cloned source actually sits at desktop origin `(0, 0)` so a
+/// Windows-restored clone onto a secondary monitor is re-targeted to primary.
+pub(crate) fn vdd_topology_matches_desired(
+    observed: &VddTopology,
+    desired: DesiredVddTopology,
+    target_gdi_device: Option<&str>,
+) -> bool {
+    vdd_topology_matches_desired_inner(observed, desired, target_gdi_device, |gdi_name| {
+        monitors::desktop_origin(gdi_name) == Some((0, 0))
+    })
+}
+
+/// Invalidate full 32-bit mode indices for `SetDisplayConfig` calls without `SDC_VIRTUAL_MODE_AWARE`.
+fn clear_path_modes_non_virtual(path: &mut DISPLAYCONFIG_PATH_INFO) {
+    path.sourceInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+    path.targetInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+}
+
+/// Remap physical paths' valid clone groups compactly (`0, 1, ...`) so two already-cloned
+/// physical monitors stay cloned while independent physical monitors get distinct groups.
+fn assign_physical_clone_groups(
+    active_phys: &[(usize, DISPLAYCONFIG_PATH_INFO)],
+    virtual_aware: bool,
+) -> (Vec<u32>, u32) {
+    let mut remap: Vec<(u32, u32)> = Vec::new();
+    let mut groups = Vec::with_capacity(active_phys.len());
+    let mut next_group = 0u32;
+    for (_, p) in active_phys {
+        let assigned = match path_clone_group_id(p, virtual_aware) {
+            Some(existing) => {
+                if let Some(&(_, mapped)) = remap.iter().find(|&&(orig, _)| orig == existing) {
+                    mapped
+                } else {
+                    let mapped = next_group;
+                    next_group += 1;
+                    remap.push((existing, mapped));
+                    mapped
+                }
+            }
+            None => {
+                let mapped = next_group;
+                next_group += 1;
+                mapped
+            }
+        };
+        groups.push(assigned);
+    }
+    (groups, next_group)
+}
+
+/// Pure path planner that preserves every active non-VDD physical monitor path:
+/// - `Extend`: keep all active physical paths (preserving existing physical clone pairs) +
+///   activate one available VDD path on an unused `(adapterId, sourceId)` and fresh `cloneGroupId`.
+/// - `Duplicate`: keep all active physical paths; locate the target physical path matching
+///   `target_gdi_device` (fallback: primary at `(0, 0)`, then first active physical path);
+///   pair one available VDD path into the target's clone group (preferring same
+///   `(adapterId, sourceId)` when on the same adapter) with `DISPLAYCONFIG_PATH_ACTIVE`.
+/// - `PenOnly`: keep all active physical paths untouched verbatim; omit all VDD paths.
+///
+/// Returns `(supplied_paths, active_physical_count)`.
+fn build_vdd_topology_paths(
+    all_paths: &[DISPLAYCONFIG_PATH_INFO],
+    modes: &[DISPLAYCONFIG_MODE_INFO],
+    virtual_aware: bool,
+    is_vdd_flags: &[bool],
+    source_gdi_names: &[Option<String>],
+    desired: DesiredVddTopology,
+    target_gdi_device: Option<&str>,
+) -> Result<(Vec<DISPLAYCONFIG_PATH_INFO>, usize), VddError> {
+    let mut active_phys: Vec<(usize, DISPLAYCONFIG_PATH_INFO)> = all_paths
+        .iter()
+        .enumerate()
+        .filter(|&(i, p)| !is_vdd_flags[i] && (p.flags & DISPLAYCONFIG_PATH_ACTIVE) != 0)
+        .map(|(i, p)| (i, *p))
+        .collect();
+    let phys_count = active_phys.len();
+
+    if desired == DesiredVddTopology::PenOnly {
+        if active_phys.is_empty() {
+            return Err(VddError::DisplayConfig(
+                "no active physical monitor found to keep in PenOnly".into(),
+            ));
+        }
+        let out: Vec<DISPLAYCONFIG_PATH_INFO> = active_phys.into_iter().map(|(_, p)| p).collect();
+        return Ok((out, phys_count));
+    }
+
+    // Keep the current Main Display at index 0 so even a modes = None fallback
+    // cannot accidentally promote a secondary monitor to (0, 0).
+    if let Some(primary_pos) = active_phys
+        .iter()
+        .position(|(_, p)| path_source_origin(p, modes, virtual_aware) == Some((0, 0)))
+    {
+        if primary_pos != 0 {
+            let primary = active_phys.remove(primary_pos);
+            active_phys.insert(0, primary);
+        }
+    }
+
+    let used_sources: HashSet<(i64, u32)> = active_phys
+        .iter()
+        .map(|(_, p)| (luid_to_i64(p.sourceInfo.adapterId), p.sourceInfo.id))
+        .collect();
+    let (phys_groups, next_group) = assign_physical_clone_groups(&active_phys, virtual_aware);
+
+    match desired {
+        DesiredVddTopology::Extend => {
+            // Prefer an already-active VDD path (else lowest sourceInfo.id, usually 0)
+            // so SDC_TOPOLOGY_SUPPLIED consistently hits Windows' saved DB entry.
+            let vdd_candidate = all_paths
+                .iter()
+                .enumerate()
+                .filter(|&(i, p)| {
+                    is_vdd_flags[i]
+                        && p.targetInfo.targetAvailable.as_bool()
+                        && !used_sources
+                            .contains(&(luid_to_i64(p.sourceInfo.adapterId), p.sourceInfo.id))
+                })
+                .min_by_key(|&(_, p)| ((p.flags & DISPLAYCONFIG_PATH_ACTIVE) == 0, p.sourceInfo.id))
+                .map(|(_, p)| *p)
+                .ok_or_else(|| {
+                    VddError::DisplayConfig(
+                        "no available VDD CCD path on an unused source for Extend".into(),
+                    )
+                })?;
+            let mut out = Vec::with_capacity(active_phys.len() + 1);
+            for ((_, mut p), grp) in active_phys.into_iter().zip(phys_groups) {
+                if virtual_aware {
+                    set_path_clone_group_preserving_modes(&mut p, grp);
+                }
+                out.push(p);
+            }
+            let mut vdd_path = vdd_candidate;
+            vdd_path.flags |= DISPLAYCONFIG_PATH_ACTIVE;
+            if virtual_aware {
+                set_path_clone_group_and_clear_modes(&mut vdd_path, next_group);
+            } else {
+                clear_path_modes_non_virtual(&mut vdd_path);
+            }
+            out.push(vdd_path);
+            Ok((out, phys_count))
+        }
+        DesiredVddTopology::Duplicate => {
+            if active_phys.is_empty() {
+                return Err(VddError::DisplayConfig(
+                    "no active physical monitor found to clone onto".into(),
+                ));
+            }
+            let wanted_norm = target_gdi_device
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(normalize_gdi_device_name);
+            let target_pos = wanted_norm
+                .as_deref()
+                .and_then(|want| {
+                    active_phys.iter().position(|(orig_i, _)| {
+                        source_gdi_names[*orig_i]
+                            .as_deref()
+                            .map(normalize_gdi_device_name)
+                            .as_deref()
+                            == Some(want)
+                    })
+                })
+                .or_else(|| {
+                    active_phys.iter().position(|(_, p)| {
+                        path_source_origin(p, modes, virtual_aware) == Some((0, 0))
+                    })
+                })
+                .unwrap_or(0);
+
+            let target_adapter = luid_to_i64(active_phys[target_pos].1.sourceInfo.adapterId);
+            let target_source_id = active_phys[target_pos].1.sourceInfo.id;
+            let target_group = phys_groups[target_pos];
+            let target_source_mode_raw =
+                unsafe { active_phys[target_pos].1.sourceInfo.Anonymous.modeInfoIdx };
+
+            // Prefer a VDD path sharing the target's (adapter, source) if same-adapter;
+            // otherwise pick any available VDD path (cross-adapter clone via cloneGroupId).
+            let mut vdd_path = all_paths
+                .iter()
+                .enumerate()
+                .filter(|&(i, p)| is_vdd_flags[i] && p.targetInfo.targetAvailable.as_bool())
+                .find(|&(_, p)| {
+                    luid_to_i64(p.sourceInfo.adapterId) == target_adapter
+                        && p.sourceInfo.id == target_source_id
+                })
+                .or_else(|| {
+                    all_paths
+                        .iter()
+                        .enumerate()
+                        .filter(|&(i, p)| is_vdd_flags[i] && p.targetInfo.targetAvailable.as_bool())
+                        .min_by_key(|&(_, p)| {
+                            ((p.flags & DISPLAYCONFIG_PATH_ACTIVE) == 0, p.sourceInfo.id)
+                        })
+                })
+                .map(|(_, p)| *p)
+                .ok_or_else(|| {
+                    VddError::DisplayConfig("no available VDD CCD path found for Duplicate".into())
+                })?;
+
+            let same_adapter_source = luid_to_i64(vdd_path.sourceInfo.adapterId) == target_adapter
+                && vdd_path.sourceInfo.id == target_source_id;
+
+            let mut out = Vec::with_capacity(active_phys.len() + 1);
+            for ((_, mut p), grp) in active_phys.drain(..).zip(phys_groups) {
+                if virtual_aware {
+                    set_path_clone_group_preserving_modes(&mut p, grp);
+                }
+                out.push(p);
+            }
+            vdd_path.flags |= DISPLAYCONFIG_PATH_ACTIVE;
+            if virtual_aware {
+                if same_adapter_source {
+                    // Same-adapter clone paths share one VidPn source, so CCD expects
+                    // both paths to reference the same sourceModeInfoIdx while Windows
+                    // selects the VDD target/desktop mode.
+                    vdd_path.sourceInfo.Anonymous.modeInfoIdx =
+                        (target_source_mode_raw & 0xffff_0000) | (target_group & 0x0000_ffff);
+                    vdd_path.targetInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+                } else {
+                    set_path_clone_group_and_clear_modes(&mut vdd_path, target_group);
+                }
+            } else if same_adapter_source {
+                vdd_path.sourceInfo.Anonymous.modeInfoIdx = target_source_mode_raw;
+                vdd_path.targetInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+            } else {
+                clear_path_modes_non_virtual(&mut vdd_path);
+            }
+            out.push(vdd_path);
+            Ok((out, phys_count))
+        }
+        DesiredVddTopology::PenOnly => unreachable!(),
+    }
+}
+
+/// Mutate only the VDD's CCD path while keeping all physical monitors untouched.
+/// On single-monitor laptops where a driver stack rejects cross-adapter supplied
+/// clone groups for `Duplicate`, falls back to `SDC_APPLY | SDC_TOPOLOGY_CLONE`.
+pub fn apply_vdd_topology(
+    desired: DesiredVddTopology,
+    target_gdi_device: Option<&str>,
+) -> Result<(), VddError> {
+    let (paths, modes, virtual_aware) = query_all_display_paths_virtual_aware()?;
+    let is_vdd_flags: Vec<bool> = paths
+        .iter()
+        .map(|p| {
+            if (p.flags & DISPLAYCONFIG_PATH_ACTIVE) != 0 || p.targetInfo.targetAvailable.as_bool()
+            {
+                let (friendly, dev_path) = query_target_names(p);
+                looks_like_vdd_target(&friendly, &dev_path)
+            } else {
+                false
+            }
+        })
+        .collect();
+    let source_gdi_names: Vec<Option<String>> = paths
+        .iter()
+        .map(|p| {
+            if (p.flags & DISPLAYCONFIG_PATH_ACTIVE) != 0 {
+                query_source_gdi_device_name(p)
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    // Short-circuit if Windows CCD already satisfies the requested topology so
+    // saved VDD placement and physical monitor layout are never disturbed.
+    let observed_paths: Vec<ObservedPath> = paths
+        .iter()
+        .enumerate()
+        .map(|(i, p)| ObservedPath {
+            is_vdd: is_vdd_flags[i],
+            active: (p.flags & DISPLAYCONFIG_PATH_ACTIVE) != 0,
+            target_available: p.targetInfo.targetAvailable.as_bool(),
+            adapter_luid: luid_to_i64(p.sourceInfo.adapterId),
+            source_id: p.sourceInfo.id,
+            clone_group_id: path_clone_group_id(p, virtual_aware),
+            source_origin: path_source_origin(p, &modes, virtual_aware),
+            gdi_device_name: source_gdi_names[i].clone().unwrap_or_default(),
+        })
+        .collect();
+    if let Some(current) = classify_vdd_topology(&observed_paths) {
+        let effective_target = target_gdi_device
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                paths.iter().enumerate().find_map(|(i, p)| {
+                    if !is_vdd_flags[i]
+                        && (p.flags & DISPLAYCONFIG_PATH_ACTIVE) != 0
+                        && path_source_origin(p, &modes, virtual_aware) == Some((0, 0))
+                    {
+                        source_gdi_names[i].clone()
+                    } else {
+                        None
+                    }
+                })
+            });
+        if vdd_topology_matches_desired_inner(
+            &current,
+            desired,
+            effective_target.as_deref(),
+            |_| true,
+        ) {
+            return Ok(());
+        }
+    }
+
+    let (supplied_paths, phys_count) = build_vdd_topology_paths(
+        &paths,
+        &modes,
+        virtual_aware,
+        &is_vdd_flags,
+        &source_gdi_names,
+        desired,
+        target_gdi_device,
+    )?;
+
+    if desired == DesiredVddTopology::PenOnly {
+        let flags = SET_DISPLAY_CONFIG_FLAGS(
+            SDC_APPLY.0
+                | SDC_USE_SUPPLIED_DISPLAY_CONFIG.0
+                | SDC_ALLOW_CHANGES.0
+                | if virtual_aware {
+                    SDC_VIRTUAL_MODE_AWARE.0
+                } else {
+                    0
+                },
+        );
+        let code = unsafe { SetDisplayConfig(Some(&supplied_paths), Some(&modes), flags) };
+        if code == 0 {
+            return Ok(());
+        }
+        return Err(VddError::DisplayConfig(format!(
+            "SetDisplayConfig(PenOnly) returned {code}: {}",
+            std::io::Error::from_raw_os_error(code)
+        )));
+    }
+
+    let topology_only_paths = strip_modes_keep_clone_groups(&supplied_paths, virtual_aware);
+    // Non-virtual calls cannot express cross-adapter clone groups (cloneGroupId
+    // only exists under SDC_VIRTUAL_MODE_AWARE); stripping cloneGroupId on a
+    // cross-adapter Duplicate would silently turn it into Extend.
+    let can_try_non_virtual = match desired {
+        DesiredVddTopology::Extend => true,
+        DesiredVddTopology::Duplicate => supplied_paths.last().is_some_and(|vdd_p| {
+            let vdd_src = (luid_to_i64(vdd_p.sourceInfo.adapterId), vdd_p.sourceInfo.id);
+            supplied_paths[..phys_count]
+                .iter()
+                .any(|p| (luid_to_i64(p.sourceInfo.adapterId), p.sourceInfo.id) == vdd_src)
+        }),
+        DesiredVddTopology::PenOnly => false,
+    };
+
+    // Tier 1: Replay Windows' saved layout for this exact topology from the CCD
+    // database (preserves saved monitor arrangement, Main Display, and scaling).
+    if virtual_aware || can_try_non_virtual {
+        let db_flags = SET_DISPLAY_CONFIG_FLAGS(
+            SDC_APPLY.0
+                | SDC_TOPOLOGY_SUPPLIED.0
+                | SDC_ALLOW_PATH_ORDER_CHANGES.0
+                | if virtual_aware {
+                    SDC_VIRTUAL_MODE_AWARE.0
+                } else {
+                    0
+                },
+        );
+        let code = unsafe { SetDisplayConfig(Some(&topology_only_paths), None, db_flags) };
+        if code == 0 {
+            return Ok(());
+        }
+        eprintln!(
+            "[vdd] SetDisplayConfig({desired:?}, TOPOLOGY_SUPPLIED) returned {code}: {}",
+            std::io::Error::from_raw_os_error(code)
+        );
+    }
+
+    let mut last_code: Option<i32> = None;
+    if virtual_aware {
+        let flags_nosave = SET_DISPLAY_CONFIG_FLAGS(
+            SDC_APPLY.0
+                | SDC_USE_SUPPLIED_DISPLAY_CONFIG.0
+                | SDC_ALLOW_CHANGES.0
+                | SDC_VIRTUAL_MODE_AWARE.0,
+        );
+        let flags_save = SET_DISPLAY_CONFIG_FLAGS(flags_nosave.0 | SDC_SAVE_TO_DATABASE.0);
+
+        // Tier 2a: First-time / unsaved topology — keep physical source & target
+        // modes intact via Some(&modes) so physical positions and Main Display stay put.
+        let code = unsafe { SetDisplayConfig(Some(&supplied_paths), Some(&modes), flags_save) };
+        if code == 0 {
+            return Ok(());
+        }
+        eprintln!(
+            "[vdd] SetDisplayConfig({desired:?}, VIRTUAL_MODE_AWARE + modes) returned {code}: {}",
+            std::io::Error::from_raw_os_error(code)
+        );
+
+        if desired == DesiredVddTopology::Duplicate {
+            if let Some(target_group) = supplied_paths
+                .last()
+                .and_then(|p| path_clone_group_id(p, true))
+            {
+                // Tier 2b: Some driver stacks reject cloning while the clone target's
+                // target/desktop mode index is pinned. Relax only targetInfo.modeInfoIdx
+                // while keeping sourceModeInfoIdx (position & Main Display) untouched.
+                let relaxed =
+                    relax_clone_group_target_modes(&supplied_paths, phys_count, target_group);
+                let code = unsafe { SetDisplayConfig(Some(&relaxed), Some(&modes), flags_save) };
+                if code == 0 {
+                    return Ok(());
+                }
+                eprintln!(
+                    "[vdd] SetDisplayConfig(Duplicate, relaxed target + modes) returned {code}: {}",
+                    std::io::Error::from_raw_os_error(code)
+                );
+
+                // Tier 2c (multi-monitor): If the driver rejects mixed valid/invalid
+                // source modes within the clone group, clear mode indices on the target
+                // clone group only while keeping unrelated physical monitors intact
+                // (omit SDC_SAVE_TO_DATABASE since target sourceModeInfoIdx was cleared).
+                if let Some(scoped_paths) =
+                    clear_clone_group_modes_preserving_others(&supplied_paths, target_group)
+                {
+                    let code = unsafe {
+                        SetDisplayConfig(Some(&scoped_paths), Some(&modes), flags_nosave)
+                    };
+                    if code == 0 {
+                        return Ok(());
+                    }
+                    eprintln!(
+                        "[vdd] SetDisplayConfig(Duplicate, VIRTUAL_MODE_AWARE + scoped modes) returned {code}: {}",
+                        std::io::Error::from_raw_os_error(code)
+                    );
+                }
+            }
+        }
+
+        // Tier 3 (last resort): Let Windows synthesize modes from scratch, without
+        // SDC_SAVE_TO_DATABASE so a fallback never clobbers a saved layout.
+        let code = unsafe { SetDisplayConfig(Some(&topology_only_paths), None, flags_nosave) };
+        if code == 0 {
+            eprintln!(
+                "[vdd] SetDisplayConfig({desired:?}, VIRTUAL_MODE_AWARE modes=None fallback) succeeded"
+            );
+            return Ok(());
+        }
+        eprintln!(
+            "[vdd] SetDisplayConfig({desired:?}, VIRTUAL_MODE_AWARE fallback) returned {code}: {}",
+            std::io::Error::from_raw_os_error(code)
+        );
+        last_code = Some(code);
+    }
+
+    if can_try_non_virtual {
+        if !virtual_aware {
+            let flags_with_modes = SET_DISPLAY_CONFIG_FLAGS(
+                SDC_APPLY.0
+                    | SDC_USE_SUPPLIED_DISPLAY_CONFIG.0
+                    | SDC_ALLOW_CHANGES.0
+                    | SDC_SAVE_TO_DATABASE.0,
+            );
+            let code =
+                unsafe { SetDisplayConfig(Some(&supplied_paths), Some(&modes), flags_with_modes) };
+            if code == 0 {
+                return Ok(());
+            }
+            eprintln!(
+                "[vdd] SetDisplayConfig({desired:?}, non-virtual + modes) returned {code}: {}",
+                std::io::Error::from_raw_os_error(code)
+            );
+        }
+        // Write full 32-bit DISPLAYCONFIG_PATH_MODE_IDX_INVALID so SetDisplayConfig
+        // never interprets a packed cloneGroupId as a mode index.
+        let mut non_virtual_paths = supplied_paths;
+        for p in &mut non_virtual_paths {
+            clear_path_modes_non_virtual(p);
+        }
+        let fallback_flags = SET_DISPLAY_CONFIG_FLAGS(
+            SDC_APPLY.0 | SDC_USE_SUPPLIED_DISPLAY_CONFIG.0 | SDC_ALLOW_CHANGES.0,
+        );
+        let code = unsafe { SetDisplayConfig(Some(&non_virtual_paths), None, fallback_flags) };
+        if code == 0 {
+            eprintln!(
+                "[vdd] SetDisplayConfig({desired:?}, non-virtual modes=None fallback) succeeded"
+            );
+            return Ok(());
+        }
+        last_code = Some(code);
+    }
+
+    if desired == DesiredVddTopology::Duplicate && phys_count == 1 {
+        eprintln!(
+            "[vdd] supplied Duplicate SetDisplayConfig failed ({last_code:?}); retrying SDC_TOPOLOGY_CLONE on single-monitor setup"
+        );
+        // Windows 10 rejects SDC_ALLOW_CHANGES paired with SDC_TOPOLOGY_CLONE
+        // (ERROR_INVALID_PARAMETER = 87); fall back to bare SDC_TOPOLOGY_CLONE.
+        let clone_flag_sets = [
+            SET_DISPLAY_CONFIG_FLAGS(SDC_APPLY.0 | SDC_TOPOLOGY_CLONE.0 | SDC_ALLOW_CHANGES.0),
+            SET_DISPLAY_CONFIG_FLAGS(SDC_APPLY.0 | SDC_TOPOLOGY_CLONE.0),
+        ];
+        let mut clone_code = 0i32;
+        for flags in clone_flag_sets {
+            clone_code = unsafe { SetDisplayConfig(None, None, flags) };
+            if clone_code == 0 {
+                return Ok(());
+            }
+        }
+        return Err(VddError::DisplayConfig(format!(
+            "SetDisplayConfig(Duplicate) failed (supplied={last_code:?}, clone_fallback={clone_code})"
+        )));
+    }
+
+    match last_code {
+        Some(code) => Err(VddError::DisplayConfig(format!(
+            "SetDisplayConfig({desired:?}) returned {code}: {}",
+            std::io::Error::from_raw_os_error(code)
+        ))),
+        None => Err(VddError::DisplayConfig(
+            "cross-adapter Duplicate requires QDC/SDC_VIRTUAL_MODE_AWARE support".into(),
+        )),
+    }
+}
+
+/// Only GDI names for *exclusively extended* VDD paths (explicitly excluding cloned sources).
+/// Used inside `wait_for_virtual_monitor()` and `snapshot_attached_monitor_keys()` so
+/// `\\.\DISPLAY1` in Clone mode is never mistaken for the VDD monitor.
+fn active_extended_vdd_gdi_device_names() -> HashSet<String> {
+    let mut set = HashSet::new();
+    if let Ok(Some(VddTopology::Extended { gdi_device_name })) = query_vdd_topology() {
+        if !gdi_device_name.is_empty() {
+            set.insert(normalize_gdi_device_name(&gdi_device_name));
+        }
+    }
+    set
+}
+
 fn apply_supplied_display_config(
     paths: &[DISPLAYCONFIG_PATH_INFO],
     modes: &[DISPLAYCONFIG_MODE_INFO],
+    virtual_aware: bool,
 ) -> Result<&'static str, VddError> {
-    const ERROR_INVALID_PARAMETER: i32 = 87;
-    let mut i = SUPPLIED_CONFIG_FLAG_SET.load(Ordering::Relaxed);
-    loop {
-        let (flags, name) = SUPPLIED_CONFIG_FLAG_SETS[i];
+    if !virtual_aware {
+        let flags = SET_DISPLAY_CONFIG_FLAGS(
+            SDC_APPLY.0 | SDC_USE_SUPPLIED_DISPLAY_CONFIG.0 | SDC_ALLOW_CHANGES.0,
+        );
+        let name = "APPLY|USE_SUPPLIED_DISPLAY_CONFIG|ALLOW_CHANGES";
         let code = unsafe { SetDisplayConfig(Some(paths), Some(modes), flags) };
         if code == 0 {
-            SUPPLIED_CONFIG_FLAG_SET.store(i, Ordering::Relaxed);
             return Ok(name);
         }
-        if code == ERROR_INVALID_PARAMETER && i + 1 < SUPPLIED_CONFIG_FLAG_SETS.len() {
+        return Err(VddError::DisplayConfig(format!(
+            "SetDisplayConfig({name}) returned {code}: {}",
+            std::io::Error::from_raw_os_error(code)
+        )));
+    }
+
+    const ERROR_INVALID_PARAMETER: i32 = 87;
+    let mut i = SUPPLIED_VIRTUAL_CONFIG_FLAG_SET.load(Ordering::Relaxed);
+    loop {
+        let (flags, name) = SUPPLIED_VIRTUAL_CONFIG_FLAG_SETS[i];
+        let code = unsafe { SetDisplayConfig(Some(paths), Some(modes), flags) };
+        if code == 0 {
+            SUPPLIED_VIRTUAL_CONFIG_FLAG_SET.store(i, Ordering::Relaxed);
+            return Ok(name);
+        }
+        if code == ERROR_INVALID_PARAMETER && i + 1 < SUPPLIED_VIRTUAL_CONFIG_FLAG_SETS.len() {
             i += 1;
             continue;
         }
@@ -914,17 +1828,22 @@ fn apply_supplied_display_config(
 
 /// Pure path-selection step for `QDC_ALL_PATHS`: preserves all currently
 /// active paths verbatim, then activates at most one path per unattached
-/// `targetAvailable` target using an unused `(adapterId, sourceInfo.id)`.
+/// `targetAvailable` VDD target using an unused `(adapterId, sourceInfo.id)`.
 fn select_paths_to_activate(
     all_paths: &[DISPLAYCONFIG_PATH_INFO],
     target_names: &[(String, String)],
+    virtual_aware: bool,
 ) -> (Vec<DISPLAYCONFIG_PATH_INFO>, Vec<String>) {
     let mut chosen_paths = Vec::new();
     let mut active_targets: HashSet<(i64, u32)> = HashSet::new();
     let mut used_sources: HashSet<(i64, u32)> = HashSet::new();
+    let mut used_clone_groups: HashSet<u32> = HashSet::new();
 
     for p in all_paths {
         if (p.flags & DISPLAYCONFIG_PATH_ACTIVE) != 0 {
+            if let Some(gid) = path_clone_group_id(p, virtual_aware) {
+                used_clone_groups.insert(gid);
+            }
             chosen_paths.push(*p);
             active_targets.insert((luid_to_i64(p.targetInfo.adapterId), p.targetInfo.id));
             used_sources.insert((luid_to_i64(p.sourceInfo.adapterId), p.sourceInfo.id));
@@ -956,8 +1875,6 @@ fn select_paths_to_activate(
         looks_like_vdd_target(friendly, dev_path)
     });
 
-    // Prefer targets whose monitor friendly name / device path looks like a
-    // virtual display driver, then lowest source/target IDs.
     candidates.sort_by_key(|(idx, p)| {
         let (friendly, dev_path) = target_names
             .get(*idx)
@@ -967,6 +1884,17 @@ fn select_paths_to_activate(
         (non_vdd, p.sourceInfo.id, p.targetInfo.id)
     });
 
+    let mut alloc_clone_group = || -> u32 {
+        let mut gid = 0u32;
+        while gid < DISPLAYCONFIG_PATH_CLONE_GROUP_INVALID && used_clone_groups.contains(&gid) {
+            gid += 1;
+        }
+        if gid < DISPLAYCONFIG_PATH_CLONE_GROUP_INVALID {
+            used_clone_groups.insert(gid);
+        }
+        gid
+    };
+
     let mut activated_labels = Vec::new();
     for (idx, mut p) in candidates {
         let target_key = (luid_to_i64(p.targetInfo.adapterId), p.targetInfo.id);
@@ -975,8 +1903,12 @@ fn select_paths_to_activate(
             continue;
         }
         p.flags |= DISPLAYCONFIG_PATH_ACTIVE;
-        p.sourceInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
-        p.targetInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+        if virtual_aware {
+            let gid = alloc_clone_group();
+            set_path_clone_group_and_clear_modes(&mut p, gid);
+        } else {
+            clear_path_modes_non_virtual(&mut p);
+        }
         active_targets.insert(target_key);
         used_sources.insert(source_key);
         chosen_paths.push(p);
@@ -1560,8 +2492,8 @@ fn resident_helper_main(
     // forever and re-enables on every reboot (issue #22).
     use windows::Win32::Foundation::{STILL_ACTIVE, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT};
     use windows::Win32::System::Threading::{
-        GetExitCodeProcess, OpenProcess, WaitForMultipleObjects,
-        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+        GetExitCodeProcess, OpenProcess, WaitForMultipleObjects, PROCESS_QUERY_LIMITED_INFORMATION,
+        PROCESS_SYNCHRONIZE,
     };
     let parent_access = PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION;
     let parent_handle = (parent_pid != 0)
@@ -2444,7 +3376,7 @@ mod tests {
             (String::new(), String::new()),
         ];
 
-        let (chosen, activated) = select_paths_to_activate(&all, &names);
+        let (chosen, activated) = select_paths_to_activate(&all, &names, false);
         assert_eq!(activated, vec!["VDD by MTT"]);
         assert_eq!(chosen.len(), 2);
         assert_eq!(chosen[0].sourceInfo.id, 0);
@@ -2539,5 +3471,778 @@ mod tests {
             "Generic PnP Monitor",
             r"\\?\DISPLAY#MTT1337#1&8713bca&0&UID0#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}"
         ));
+    }
+
+    #[test]
+    fn path_bitfield_helpers_respect_virtual_aware_flag() {
+        let mut p = DISPLAYCONFIG_PATH_INFO::default();
+        // cloneGroupId = 3 (low 16 bits), sourceModeInfoIdx = 7 (high 16 bits)
+        p.sourceInfo.Anonymous.modeInfoIdx = (7u32 << 16) | 3u32;
+        assert_eq!(path_clone_group_id(&p, true), Some(3));
+        assert_eq!(path_source_mode_idx(&p, true), Some(7));
+        // Non-virtual mode must treat the full u32 as modeInfoIdx and never emit a clone group.
+        assert_eq!(path_clone_group_id(&p, false), None);
+        assert_eq!(
+            path_source_mode_idx(&p, false),
+            Some((7usize << 16) | 3usize)
+        );
+
+        set_path_clone_group_and_clear_modes(&mut p, 2);
+        assert_eq!(path_clone_group_id(&p, true), Some(2));
+        assert_eq!(path_source_mode_idx(&p, true), None);
+        assert_eq!(
+            unsafe { p.targetInfo.Anonymous.modeInfoIdx },
+            DISPLAYCONFIG_PATH_MODE_IDX_INVALID
+        );
+    }
+
+    #[test]
+    fn classify_vdd_topology_handles_extend_same_and_cross_adapter_clone_and_disconnect() {
+        let phys = ObservedPath {
+            is_vdd: false,
+            active: true,
+            target_available: true,
+            adapter_luid: 100,
+            source_id: 0,
+            clone_group_id: Some(0),
+            source_origin: Some((0, 0)),
+            gdi_device_name: r"\\.\DISPLAY1".into(),
+        };
+        let vdd_ext = ObservedPath {
+            is_vdd: true,
+            active: true,
+            target_available: true,
+            adapter_luid: 200,
+            source_id: 0,
+            clone_group_id: Some(1),
+            source_origin: Some((3840, 0)),
+            gdi_device_name: r"\\.\DISPLAY40".into(),
+        };
+        assert_eq!(
+            classify_vdd_topology(&[phys.clone(), vdd_ext.clone()]),
+            Some(VddTopology::Extended {
+                gdi_device_name: r"\\.\DISPLAY40".into()
+            })
+        );
+
+        // Same-adapter clone via matching (adapter_luid, source_id)
+        let mut vdd_same_adapter = vdd_ext.clone();
+        vdd_same_adapter.adapter_luid = 100;
+        vdd_same_adapter.source_id = 0;
+        vdd_same_adapter.clone_group_id = None;
+        vdd_same_adapter.source_origin = None;
+        assert_eq!(
+            classify_vdd_topology(&[phys.clone(), vdd_same_adapter]),
+            Some(VddTopology::Cloned {
+                source_gdi_device_name: r"\\.\DISPLAY1".into()
+            })
+        );
+
+        // Cross-adapter clone via matching cloneGroupId
+        let mut vdd_clone_group = vdd_ext.clone();
+        vdd_clone_group.clone_group_id = Some(0);
+        assert_eq!(
+            classify_vdd_topology(&[phys.clone(), vdd_clone_group]),
+            Some(VddTopology::Cloned {
+                source_gdi_device_name: r"\\.\DISPLAY1".into()
+            })
+        );
+
+        // Fallback clone detection via shared desktop origin
+        let mut vdd_same_origin = vdd_ext.clone();
+        vdd_same_origin.clone_group_id = None;
+        vdd_same_origin.source_origin = Some((0, 0));
+        assert_eq!(
+            classify_vdd_topology(&[phys.clone(), vdd_same_origin]),
+            Some(VddTopology::Cloned {
+                source_gdi_device_name: r"\\.\DISPLAY1".into()
+            })
+        );
+
+        // Disconnected (PC screen only)
+        let mut vdd_off = vdd_ext;
+        vdd_off.active = false;
+        assert_eq!(
+            classify_vdd_topology(&[phys, vdd_off]),
+            Some(VddTopology::Disconnected)
+        );
+    }
+
+    #[test]
+    fn build_vdd_topology_paths_preserves_multi_monitor_physical_layout() {
+        use windows::Win32::Devices::Display::{
+            DISPLAYCONFIG_PATH_SOURCE_INFO, DISPLAYCONFIG_PATH_TARGET_INFO,
+        };
+
+        let gpu_a = LUID {
+            LowPart: 1,
+            HighPart: 0,
+        };
+        let gpu_vdd = LUID {
+            LowPart: 2,
+            HighPart: 0,
+        };
+
+        let mut phys1 = DISPLAYCONFIG_PATH_INFO {
+            flags: DISPLAYCONFIG_PATH_ACTIVE,
+            sourceInfo: DISPLAYCONFIG_PATH_SOURCE_INFO {
+                adapterId: gpu_a,
+                id: 0,
+                ..Default::default()
+            },
+            targetInfo: DISPLAYCONFIG_PATH_TARGET_INFO {
+                adapterId: gpu_a,
+                id: 10,
+                targetAvailable: true.into(),
+                ..Default::default()
+            },
+        };
+        phys1.sourceInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+        let mut phys2 = DISPLAYCONFIG_PATH_INFO {
+            flags: DISPLAYCONFIG_PATH_ACTIVE,
+            sourceInfo: DISPLAYCONFIG_PATH_SOURCE_INFO {
+                adapterId: gpu_a,
+                id: 1,
+                ..Default::default()
+            },
+            targetInfo: DISPLAYCONFIG_PATH_TARGET_INFO {
+                adapterId: gpu_a,
+                id: 11,
+                targetAvailable: true.into(),
+                ..Default::default()
+            },
+        };
+        phys2.sourceInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+        let mut vdd = DISPLAYCONFIG_PATH_INFO {
+            flags: 0,
+            sourceInfo: DISPLAYCONFIG_PATH_SOURCE_INFO {
+                adapterId: gpu_vdd,
+                id: 0,
+                ..Default::default()
+            },
+            targetInfo: DISPLAYCONFIG_PATH_TARGET_INFO {
+                adapterId: gpu_vdd,
+                id: 20,
+                targetAvailable: true.into(),
+                ..Default::default()
+            },
+        };
+        vdd.sourceInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+        let all = vec![phys1, phys2, vdd];
+        let is_vdd = vec![false, false, true];
+        let names = vec![
+            Some(r"\\.\DISPLAY1".to_string()),
+            Some(r"\\.\DISPLAY2".to_string()),
+            None,
+        ];
+
+        // Extend keeps both physical displays + activates VDD in distinct clone group 2
+        let (ext, phys_count) = build_vdd_topology_paths(
+            &all,
+            &[],
+            true,
+            &is_vdd,
+            &names,
+            DesiredVddTopology::Extend,
+            None,
+        )
+        .unwrap();
+        assert_eq!(phys_count, 2);
+        assert_eq!(ext.len(), 3);
+        assert_eq!(path_clone_group_id(&ext[2], true), Some(2));
+
+        // Duplicate targeting secondary display pairs VDD into clone group 1 (phys2)
+        let (dup, _) = build_vdd_topology_paths(
+            &all,
+            &[],
+            true,
+            &is_vdd,
+            &names,
+            DesiredVddTopology::Duplicate,
+            Some(r"\\.\DISPLAY2"),
+        )
+        .unwrap();
+        assert_eq!(dup.len(), 3);
+        assert_eq!(path_clone_group_id(&dup[1], true), Some(1));
+        assert_eq!(path_clone_group_id(&dup[2], true), Some(1));
+        assert_ne!(dup[2].flags & DISPLAYCONFIG_PATH_ACTIVE, 0);
+
+        // PenOnly keeps both physical displays untouched verbatim and omits VDD
+        let (pen_only, _) = build_vdd_topology_paths(
+            &all,
+            &[],
+            true,
+            &is_vdd,
+            &names,
+            DesiredVddTopology::PenOnly,
+            None,
+        )
+        .unwrap();
+        assert_eq!(pen_only.len(), 2);
+        assert_eq!(
+            unsafe { pen_only[0].sourceInfo.Anonymous.modeInfoIdx },
+            DISPLAYCONFIG_PATH_MODE_IDX_INVALID
+        );
+
+        // Already-cloned physical monitors keep sharing clone group 0 during Extend
+        let mut cloned_all = all;
+        cloned_all[0].sourceInfo.Anonymous.modeInfoIdx = 5;
+        cloned_all[1].sourceInfo.Anonymous.modeInfoIdx = 5;
+        let (ext_cloned, _) = build_vdd_topology_paths(
+            &cloned_all,
+            &[],
+            true,
+            &is_vdd,
+            &names,
+            DesiredVddTopology::Extend,
+            None,
+        )
+        .unwrap();
+        assert_eq!(path_clone_group_id(&ext_cloned[0], true), Some(0));
+        assert_eq!(path_clone_group_id(&ext_cloned[1], true), Some(0));
+        assert_eq!(path_clone_group_id(&ext_cloned[2], true), Some(1));
+    }
+
+    #[test]
+    fn build_vdd_topology_paths_preserves_physical_mode_indices() {
+        use windows::Win32::Devices::Display::{
+            DISPLAYCONFIG_PATH_SOURCE_INFO, DISPLAYCONFIG_PATH_TARGET_INFO,
+        };
+
+        let gpu_a = LUID {
+            LowPart: 1,
+            HighPart: 0,
+        };
+        let gpu_vdd = LUID {
+            LowPart: 2,
+            HighPart: 0,
+        };
+
+        let mut phys1 = DISPLAYCONFIG_PATH_INFO {
+            flags: DISPLAYCONFIG_PATH_ACTIVE,
+            sourceInfo: DISPLAYCONFIG_PATH_SOURCE_INFO {
+                adapterId: gpu_a,
+                id: 0,
+                ..Default::default()
+            },
+            targetInfo: DISPLAYCONFIG_PATH_TARGET_INFO {
+                adapterId: gpu_a,
+                id: 10,
+                targetAvailable: true.into(),
+                ..Default::default()
+            },
+        };
+        // Virtual-aware: sourceModeInfoIdx = 4 (hi16), cloneGroupId = 0xffff (lo16)
+        phys1.sourceInfo.Anonymous.modeInfoIdx =
+            (4u32 << 16) | DISPLAYCONFIG_PATH_CLONE_GROUP_INVALID;
+        phys1.targetInfo.Anonymous.modeInfoIdx = (5u32 << 16) | 6u32;
+
+        let mut vdd = DISPLAYCONFIG_PATH_INFO {
+            flags: 0,
+            sourceInfo: DISPLAYCONFIG_PATH_SOURCE_INFO {
+                adapterId: gpu_vdd,
+                id: 0,
+                ..Default::default()
+            },
+            targetInfo: DISPLAYCONFIG_PATH_TARGET_INFO {
+                adapterId: gpu_vdd,
+                id: 20,
+                targetAvailable: true.into(),
+                ..Default::default()
+            },
+        };
+        vdd.sourceInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+
+        let all = vec![phys1, vdd];
+        let is_vdd = vec![false, true];
+        let names = vec![Some(r"\\.\DISPLAY1".to_string()), None];
+
+        // Virtual-aware Extend & Duplicate preserve physical sourceModeInfoIdx and targetInfo.modeInfoIdx
+        for desired in [DesiredVddTopology::Extend, DesiredVddTopology::Duplicate] {
+            let (out, _) = build_vdd_topology_paths(
+                &all,
+                &[],
+                true,
+                &is_vdd,
+                &names,
+                desired,
+                Some(r"\\.\DISPLAY1"),
+            )
+            .unwrap();
+            assert_eq!(path_source_mode_idx(&out[0], true), Some(4));
+            assert_eq!(
+                unsafe { out[0].targetInfo.Anonymous.modeInfoIdx },
+                (5u32 << 16) | 6u32
+            );
+            assert_eq!(path_source_mode_idx(&out[1], true), None);
+            assert_eq!(
+                unsafe { out[1].targetInfo.Anonymous.modeInfoIdx },
+                DISPLAYCONFIG_PATH_MODE_IDX_INVALID
+            );
+        }
+
+        // Non-virtual Extend preserves physical 32-bit mode indices verbatim
+        let mut nv_all = all;
+        nv_all[0].sourceInfo.Anonymous.modeInfoIdx = 12;
+        nv_all[0].targetInfo.Anonymous.modeInfoIdx = 13;
+        let (nv_out, _) = build_vdd_topology_paths(
+            &nv_all,
+            &[],
+            false,
+            &is_vdd,
+            &names,
+            DesiredVddTopology::Extend,
+            None,
+        )
+        .unwrap();
+        assert_eq!(unsafe { nv_out[0].sourceInfo.Anonymous.modeInfoIdx }, 12);
+        assert_eq!(unsafe { nv_out[0].targetInfo.Anonymous.modeInfoIdx }, 13);
+        assert_eq!(
+            unsafe { nv_out[1].sourceInfo.Anonymous.modeInfoIdx },
+            DISPLAYCONFIG_PATH_MODE_IDX_INVALID
+        );
+    }
+
+    #[test]
+    fn vdd_topology_matches_desired_checks_target_in_duplicate() {
+        let ext = VddTopology::Extended {
+            gdi_device_name: r"\\.\DISPLAY40".into(),
+        };
+        let dup = VddTopology::Cloned {
+            source_gdi_device_name: r"\\.\DISPLAY1".into(),
+        };
+        assert!(vdd_topology_matches_desired(
+            &ext,
+            DesiredVddTopology::Extend,
+            None
+        ));
+        assert!(!vdd_topology_matches_desired(
+            &ext,
+            DesiredVddTopology::Duplicate,
+            None
+        ));
+        assert!(vdd_topology_matches_desired(
+            &dup,
+            DesiredVddTopology::Duplicate,
+            Some(r"\\.\display1"),
+        ));
+        assert!(!vdd_topology_matches_desired(
+            &dup,
+            DesiredVddTopology::Duplicate,
+            Some(r"\\.\DISPLAY2"),
+        ));
+        assert!(vdd_topology_matches_desired(
+            &VddTopology::Disconnected,
+            DesiredVddTopology::PenOnly,
+            None,
+        ));
+    }
+
+    #[test]
+    fn select_paths_virtual_aware_preserves_active_modes_and_assigns_fresh_clone_group() {
+        use windows::Win32::Devices::Display::{
+            DISPLAYCONFIG_PATH_SOURCE_INFO, DISPLAYCONFIG_PATH_TARGET_INFO,
+        };
+
+        let adapter = LUID {
+            LowPart: 1,
+            HighPart: 0,
+        };
+        let mut active_physical = DISPLAYCONFIG_PATH_INFO {
+            flags: DISPLAYCONFIG_PATH_ACTIVE,
+            sourceInfo: DISPLAYCONFIG_PATH_SOURCE_INFO {
+                adapterId: adapter,
+                id: 0,
+                ..Default::default()
+            },
+            targetInfo: DISPLAYCONFIG_PATH_TARGET_INFO {
+                adapterId: adapter,
+                id: 10,
+                targetAvailable: true.into(),
+                ..Default::default()
+            },
+        };
+        // sourceModeInfoIdx = 3 (hi16), cloneGroupId = 0 (lo16)
+        active_physical.sourceInfo.Anonymous.modeInfoIdx = 3u32 << 16;
+        active_physical.targetInfo.Anonymous.modeInfoIdx = (4u32 << 16) | 5u32;
+
+        let free_vdd = DISPLAYCONFIG_PATH_INFO {
+            sourceInfo: DISPLAYCONFIG_PATH_SOURCE_INFO {
+                adapterId: adapter,
+                id: 1,
+                ..Default::default()
+            },
+            targetInfo: DISPLAYCONFIG_PATH_TARGET_INFO {
+                adapterId: adapter,
+                id: 20,
+                targetAvailable: true.into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let all = vec![active_physical, free_vdd];
+        let names = vec![
+            ("DELL U2723QE".into(), String::new()),
+            ("VDD by MTT".into(), String::new()),
+        ];
+
+        let (chosen, activated) = select_paths_to_activate(&all, &names, true);
+        assert_eq!(activated, vec!["VDD by MTT"]);
+        assert_eq!(chosen.len(), 2);
+        // Active physical path is preserved verbatim.
+        assert_eq!(path_source_mode_idx(&chosen[0], true), Some(3));
+        assert_eq!(path_clone_group_id(&chosen[0], true), Some(0));
+        assert_eq!(
+            unsafe { chosen[0].targetInfo.Anonymous.modeInfoIdx },
+            (4u32 << 16) | 5u32
+        );
+        // New VDD path gets distinct cloneGroupId = 1 and invalid mode indices.
+        assert_eq!(path_clone_group_id(&chosen[1], true), Some(1));
+        assert_eq!(path_source_mode_idx(&chosen[1], true), None);
+        assert_eq!(
+            unsafe { chosen[1].targetInfo.Anonymous.modeInfoIdx },
+            DISPLAYCONFIG_PATH_MODE_IDX_INVALID
+        );
+    }
+
+    #[test]
+    fn duplicate_same_adapter_inherits_source_mode_and_scoped_clear_keeps_other_monitors() {
+        use windows::Win32::Devices::Display::{
+            DISPLAYCONFIG_PATH_SOURCE_INFO, DISPLAYCONFIG_PATH_TARGET_INFO,
+        };
+
+        let gpu_a = LUID {
+            LowPart: 1,
+            HighPart: 0,
+        };
+        let gpu_vdd = LUID {
+            LowPart: 2,
+            HighPart: 0,
+        };
+
+        let mut phys1 = DISPLAYCONFIG_PATH_INFO {
+            flags: DISPLAYCONFIG_PATH_ACTIVE,
+            sourceInfo: DISPLAYCONFIG_PATH_SOURCE_INFO {
+                adapterId: gpu_a,
+                id: 0,
+                ..Default::default()
+            },
+            targetInfo: DISPLAYCONFIG_PATH_TARGET_INFO {
+                adapterId: gpu_a,
+                id: 10,
+                targetAvailable: true.into(),
+                ..Default::default()
+            },
+        };
+        phys1.sourceInfo.Anonymous.modeInfoIdx = 4u32 << 16;
+        phys1.targetInfo.Anonymous.modeInfoIdx = (5u32 << 16) | 6u32;
+
+        let mut phys2 = DISPLAYCONFIG_PATH_INFO {
+            flags: DISPLAYCONFIG_PATH_ACTIVE,
+            sourceInfo: DISPLAYCONFIG_PATH_SOURCE_INFO {
+                adapterId: gpu_a,
+                id: 1,
+                ..Default::default()
+            },
+            targetInfo: DISPLAYCONFIG_PATH_TARGET_INFO {
+                adapterId: gpu_a,
+                id: 11,
+                targetAvailable: true.into(),
+                ..Default::default()
+            },
+        };
+        phys2.sourceInfo.Anonymous.modeInfoIdx = (8u32 << 16) | 1u32;
+        phys2.targetInfo.Anonymous.modeInfoIdx = (9u32 << 16) | 10u32;
+
+        // Same-adapter VDD sharing (gpu_a, source 0)
+        let mut vdd_same = DISPLAYCONFIG_PATH_INFO {
+            flags: 0,
+            sourceInfo: DISPLAYCONFIG_PATH_SOURCE_INFO {
+                adapterId: gpu_a,
+                id: 0,
+                ..Default::default()
+            },
+            targetInfo: DISPLAYCONFIG_PATH_TARGET_INFO {
+                adapterId: gpu_a,
+                id: 20,
+                targetAvailable: true.into(),
+                ..Default::default()
+            },
+        };
+        vdd_same.sourceInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+
+        let all_same = vec![phys1, phys2, vdd_same];
+        let is_vdd = vec![false, false, true];
+        let names = vec![
+            Some(r"\\.\DISPLAY1".to_string()),
+            Some(r"\\.\DISPLAY2".to_string()),
+            None,
+        ];
+
+        let (dup_same, _) = build_vdd_topology_paths(
+            &all_same,
+            &[],
+            true,
+            &is_vdd,
+            &names,
+            DesiredVddTopology::Duplicate,
+            Some(r"\\.\DISPLAY1"),
+        )
+        .unwrap();
+        // Same-adapter VDD copies phys1's sourceModeInfoIdx (4) and cloneGroupId (0).
+        assert_eq!(path_clone_group_id(&dup_same[2], true), Some(0));
+        assert_eq!(path_source_mode_idx(&dup_same[2], true), Some(4));
+        assert_eq!(
+            unsafe { dup_same[2].targetInfo.Anonymous.modeInfoIdx },
+            DISPLAYCONFIG_PATH_MODE_IDX_INVALID
+        );
+
+        // Cross-adapter Duplicate + scoped clear preserves phys2's modes verbatim.
+        let mut vdd_cross = vdd_same;
+        vdd_cross.sourceInfo.adapterId = gpu_vdd;
+        let (dup_cross, _) = build_vdd_topology_paths(
+            &[phys1, phys2, vdd_cross],
+            &[],
+            true,
+            &is_vdd,
+            &names,
+            DesiredVddTopology::Duplicate,
+            Some(r"\\.\DISPLAY1"),
+        )
+        .unwrap();
+        let scoped = clear_clone_group_modes_preserving_others(&dup_cross, 0)
+            .expect("second physical monitor should remain preserved");
+        assert_eq!(path_source_mode_idx(&scoped[0], true), None);
+        assert_eq!(path_source_mode_idx(&scoped[2], true), None);
+        assert_eq!(path_source_mode_idx(&scoped[1], true), Some(8));
+        assert_eq!(
+            unsafe { scoped[1].targetInfo.Anonymous.modeInfoIdx },
+            (9u32 << 16) | 10u32
+        );
+
+        // Single-monitor Duplicate has no unrelated paths to preserve -> returns None.
+        let (single_dup, _) = build_vdd_topology_paths(
+            &[phys1, vdd_cross],
+            &[],
+            true,
+            &[false, true],
+            &[Some(r"\\.\DISPLAY1".to_string()), None],
+            DesiredVddTopology::Duplicate,
+            Some(r"\\.\DISPLAY1"),
+        )
+        .unwrap();
+        assert!(clear_clone_group_modes_preserving_others(&single_dup, 0).is_none());
+    }
+
+    #[test]
+    fn vdd_topology_matches_desired_duplicate_none_requires_primary_source() {
+        let dup_primary = VddTopology::Cloned {
+            source_gdi_device_name: r"\\.\DISPLAY1".into(),
+        };
+        let dup_secondary = VddTopology::Cloned {
+            source_gdi_device_name: r"\\.\DISPLAY2".into(),
+        };
+        assert!(vdd_topology_matches_desired_inner(
+            &dup_primary,
+            DesiredVddTopology::Duplicate,
+            None,
+            |dev| dev == r"\\.\DISPLAY1",
+        ));
+        assert!(!vdd_topology_matches_desired_inner(
+            &dup_secondary,
+            DesiredVddTopology::Duplicate,
+            None,
+            |dev| dev == r"\\.\DISPLAY1",
+        ));
+    }
+
+    #[test]
+    fn strip_modes_keep_clone_groups_clears_modes_in_virtual_and_non_virtual_modes() {
+        let mut p1 = DISPLAYCONFIG_PATH_INFO::default();
+        p1.sourceInfo.Anonymous.modeInfoIdx = (4u32 << 16) | 2u32;
+        p1.targetInfo.Anonymous.modeInfoIdx = (5u32 << 16) | 6u32;
+
+        let mut p2 = DISPLAYCONFIG_PATH_INFO::default();
+        p2.sourceInfo.Anonymous.modeInfoIdx = (7u32 << 16) | DISPLAYCONFIG_PATH_CLONE_GROUP_INVALID;
+        p2.targetInfo.Anonymous.modeInfoIdx = 9u32;
+
+        let stripped_v = strip_modes_keep_clone_groups(&[p1, p2], true);
+        assert_eq!(path_clone_group_id(&stripped_v[0], true), Some(2));
+        assert_eq!(path_source_mode_idx(&stripped_v[0], true), None);
+        assert_eq!(
+            unsafe { stripped_v[0].targetInfo.Anonymous.modeInfoIdx },
+            DISPLAYCONFIG_PATH_MODE_IDX_INVALID
+        );
+        assert_eq!(path_clone_group_id(&stripped_v[1], true), None);
+        assert_eq!(path_source_mode_idx(&stripped_v[1], true), None);
+        assert_eq!(
+            unsafe { stripped_v[1].targetInfo.Anonymous.modeInfoIdx },
+            DISPLAYCONFIG_PATH_MODE_IDX_INVALID
+        );
+
+        let stripped_nv = strip_modes_keep_clone_groups(&[p1, p2], false);
+        for p in &stripped_nv {
+            assert_eq!(
+                unsafe { p.sourceInfo.Anonymous.modeInfoIdx },
+                DISPLAYCONFIG_PATH_MODE_IDX_INVALID
+            );
+            assert_eq!(
+                unsafe { p.targetInfo.Anonymous.modeInfoIdx },
+                DISPLAYCONFIG_PATH_MODE_IDX_INVALID
+            );
+        }
+    }
+
+    #[test]
+    fn build_vdd_topology_paths_pins_primary_first_and_prefers_active_or_lowest_vdd_source() {
+        use windows::Win32::Devices::Display::{
+            DISPLAYCONFIG_PATH_SOURCE_INFO, DISPLAYCONFIG_PATH_TARGET_INFO,
+        };
+
+        let gpu_a = LUID {
+            LowPart: 1,
+            HighPart: 0,
+        };
+        let gpu_vdd = LUID {
+            LowPart: 2,
+            HighPart: 0,
+        };
+
+        let make_source_mode = |x: i32, y: i32| {
+            let mut m = DISPLAYCONFIG_MODE_INFO {
+                infoType: DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE,
+                ..Default::default()
+            };
+            m.Anonymous.sourceMode.position.x = x;
+            m.Anonymous.sourceMode.position.y = y;
+            m
+        };
+        // mode 0 = secondary at (1920, 0), mode 1 = primary at (0, 0)
+        let modes = vec![make_source_mode(1920, 0), make_source_mode(0, 0)];
+
+        let mut secondary = DISPLAYCONFIG_PATH_INFO {
+            flags: DISPLAYCONFIG_PATH_ACTIVE,
+            sourceInfo: DISPLAYCONFIG_PATH_SOURCE_INFO {
+                adapterId: gpu_a,
+                id: 0,
+                ..Default::default()
+            },
+            targetInfo: DISPLAYCONFIG_PATH_TARGET_INFO {
+                adapterId: gpu_a,
+                id: 10,
+                targetAvailable: true.into(),
+                ..Default::default()
+            },
+        };
+        secondary.sourceInfo.Anonymous.modeInfoIdx = 0u32 << 16;
+
+        let mut primary = DISPLAYCONFIG_PATH_INFO {
+            flags: DISPLAYCONFIG_PATH_ACTIVE,
+            sourceInfo: DISPLAYCONFIG_PATH_SOURCE_INFO {
+                adapterId: gpu_a,
+                id: 1,
+                ..Default::default()
+            },
+            targetInfo: DISPLAYCONFIG_PATH_TARGET_INFO {
+                adapterId: gpu_a,
+                id: 11,
+                targetAvailable: true.into(),
+                ..Default::default()
+            },
+        };
+        primary.sourceInfo.Anonymous.modeInfoIdx = (1u32 << 16) | 1u32;
+
+        let make_vdd = |src_id: u32, active: bool| {
+            let mut p = DISPLAYCONFIG_PATH_INFO {
+                flags: if active { DISPLAYCONFIG_PATH_ACTIVE } else { 0 },
+                sourceInfo: DISPLAYCONFIG_PATH_SOURCE_INFO {
+                    adapterId: gpu_vdd,
+                    id: src_id,
+                    ..Default::default()
+                },
+                targetInfo: DISPLAYCONFIG_PATH_TARGET_INFO {
+                    adapterId: gpu_vdd,
+                    id: 20,
+                    targetAvailable: true.into(),
+                    ..Default::default()
+                },
+            };
+            p.sourceInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+            p
+        };
+
+        // Inactive VDD paths out of order (source 2 before source 0): should pick lowest id (0)
+        let all_inactive = vec![secondary, primary, make_vdd(2, false), make_vdd(0, false)];
+        let is_vdd = vec![false, false, true, true];
+        let names = vec![
+            Some(r"\\.\DISPLAY1".to_string()),
+            Some(r"\\.\DISPLAY2".to_string()),
+            None,
+            None,
+        ];
+
+        let (ext, phys_count) = build_vdd_topology_paths(
+            &all_inactive,
+            &modes,
+            true,
+            &is_vdd,
+            &names,
+            DesiredVddTopology::Extend,
+            None,
+        )
+        .unwrap();
+        assert_eq!(phys_count, 2);
+        assert_eq!(ext[0].targetInfo.id, 11);
+        assert_eq!(ext[1].targetInfo.id, 10);
+        assert_eq!(ext[2].sourceInfo.id, 0);
+
+        // Explicit Duplicate onto secondary (\\.\DISPLAY1, originally index 0) still targets it
+        // after primary is pinned to index 0, and prefers an already-active VDD path.
+        let all_with_active = vec![secondary, primary, make_vdd(0, false), make_vdd(3, true)];
+        let (dup, _) = build_vdd_topology_paths(
+            &all_with_active,
+            &modes,
+            true,
+            &is_vdd,
+            &names,
+            DesiredVddTopology::Duplicate,
+            Some(r"\\.\DISPLAY1"),
+        )
+        .unwrap();
+        assert_eq!(dup[0].targetInfo.id, 11);
+        assert_eq!(dup[1].targetInfo.id, 10);
+        assert_eq!(dup[2].sourceInfo.id, 3);
+        assert_eq!(
+            path_clone_group_id(&dup[2], true),
+            path_clone_group_id(&dup[1], true)
+        );
+    }
+
+    #[test]
+    fn relax_clone_group_target_modes_clears_only_target_mode_on_clone_target() {
+        let mut phys1 = DISPLAYCONFIG_PATH_INFO::default();
+        phys1.sourceInfo.Anonymous.modeInfoIdx = 4u32 << 16;
+        phys1.targetInfo.Anonymous.modeInfoIdx = (5u32 << 16) | 6u32;
+
+        let mut phys2 = DISPLAYCONFIG_PATH_INFO::default();
+        phys2.sourceInfo.Anonymous.modeInfoIdx = (8u32 << 16) | 1u32;
+        phys2.targetInfo.Anonymous.modeInfoIdx = (9u32 << 16) | 10u32;
+
+        let mut vdd = DISPLAYCONFIG_PATH_INFO::default();
+        set_path_clone_group_and_clear_modes(&mut vdd, 0);
+
+        let relaxed = relax_clone_group_target_modes(&[phys1, phys2, vdd], 2, 0);
+        assert_eq!(path_source_mode_idx(&relaxed[0], true), Some(4));
+        assert_eq!(path_clone_group_id(&relaxed[0], true), Some(0));
+        assert_eq!(
+            unsafe { relaxed[0].targetInfo.Anonymous.modeInfoIdx },
+            DISPLAYCONFIG_PATH_MODE_IDX_INVALID
+        );
+        assert_eq!(path_source_mode_idx(&relaxed[1], true), Some(8));
+        assert_eq!(
+            unsafe { relaxed[1].targetInfo.Anonymous.modeInfoIdx },
+            (9u32 << 16) | 10u32
+        );
     }
 }

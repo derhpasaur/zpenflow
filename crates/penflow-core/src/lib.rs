@@ -150,6 +150,7 @@ impl Engine {
             acquire_timeout: Duration::from_millis(16),
             packet_queue_capacity: 2,
             pts_epoch: None,
+            max_encode_size: None,
             with_worker: true,
         }
     }
@@ -262,6 +263,9 @@ pub struct EngineBuilder {
     /// epoch and the Android HUD's translated PTS is then off by the
     /// VDD/engine-init delay; see `PipelineConfig::pts_epoch`).
     pts_epoch: Option<Instant>,
+    /// Optional aspect-fit GPU downscale cap `(max_w, max_h)`. `None` encodes
+    /// at native capture dimensions.
+    max_encode_size: Option<(u32, u32)>,
     /// May routes run in the media worker process?
     with_worker: bool,
 }
@@ -313,6 +317,13 @@ impl EngineBuilder {
     /// reads several seconds.
     pub fn pts_epoch(mut self, e: Instant) -> Self {
         self.pts_epoch = Some(e);
+        self
+    }
+
+    /// Cap the encoded output resolution to fit within `max` while preserving
+    /// aspect ratio (never upscales; rounds both axes to even pixels).
+    pub fn max_encode_size(mut self, max: Option<(u32, u32)>) -> Self {
+        self.max_encode_size = max.filter(|&(w, h)| w >= 2 && h >= 2);
         self
     }
 
@@ -404,6 +415,17 @@ impl EngineBuilder {
                         tried.push(format!("{n}) {candidate}, {codec:?}: {stage}: {e}"));
                         // The capture failed: another codec won't help.
                         if stage == Stage::Capture {
+                            let is_cross_gpu = facts
+                                .driving
+                                .as_ref()
+                                .is_some_and(|d| d.luid != facts.listed.luid);
+                            if is_cross_gpu && candidate.method == route::CaptureMethod::Dda {
+                                route::demote(
+                                    &facts.setup_key(),
+                                    candidate.method,
+                                    candidate.gpu.luid,
+                                );
+                            }
                             break;
                         }
                     }
@@ -435,7 +457,15 @@ impl EngineBuilder {
         // rotated display those are in the mode's unrotated orientation,
         // not the desktop rectangle's.
         let frame_mode = capturer.frame_mode();
-        let (width, height) = (frame_mode.width, frame_mode.height);
+        let (capture_width, capture_height) = (frame_mode.width, frame_mode.height);
+        let (width, height) =
+            resolve_encode_size((capture_width, capture_height), self.max_encode_size);
+        if (width, height) != (capture_width, capture_height) {
+            eprintln!(
+                "[engine] downscaling capture {capture_width}x{capture_height} -> encode {width}x{height} (cap {:?})",
+                self.max_encode_size
+            );
+        }
         let converter = ColorConverter::new(&ctx, width, height, self.fps).map_err(encode)?;
         let session = MfBackend::new()
             .and_then(|b| {
@@ -460,6 +490,8 @@ impl EngineBuilder {
             PipelineConfig {
                 width,
                 height,
+                capture_width,
+                capture_height,
                 fps: self.fps,
                 acquire_timeout: self.acquire_timeout,
                 packet_queue_capacity: self.packet_queue_capacity,
@@ -494,6 +526,7 @@ impl EngineBuilder {
             bitrate_bps: self.bitrate_bps,
             fps: self.fps,
             since_epoch: self.pts_epoch.map_or(Duration::ZERO, |e| e.elapsed()),
+            max_encode_size: self.max_encode_size,
         };
         let (worker, started) =
             WorkerEngine::spawn(&exe, pref, &request, self.packet_queue_capacity)?;
@@ -511,6 +544,33 @@ impl EngineBuilder {
             backend: Some(Backend::Worker(worker)),
         })
     }
+}
+
+/// Aspect-fit `(cap_w, cap_h)` inside `cap` without upscaling, rounding
+/// both axes to even pixels (required by NV12 and hardware encoders).
+#[cfg(any(windows, test))]
+pub(crate) fn resolve_encode_size(
+    (cap_w, cap_h): (u32, u32),
+    cap: Option<(u32, u32)>,
+) -> (u32, u32) {
+    let Some((max_w, max_h)) = cap else {
+        return (cap_w, cap_h);
+    };
+    if cap_w == 0 || cap_h == 0 || max_w < 2 || max_h < 2 {
+        return (cap_w, cap_h);
+    }
+    if cap_w <= max_w && cap_h <= max_h {
+        return (cap_w, cap_h);
+    }
+    let scale = (max_w as f64 / cap_w as f64).min(max_h as f64 / cap_h as f64);
+    let round_even = |v: f64, limit: u32| -> u32 {
+        let clamped = (v.round() as u32).min(limit);
+        (clamped & !1).max(2).min(limit)
+    };
+    (
+        round_even(cap_w as f64 * scale, max_w.min(cap_w)),
+        round_even(cap_h as f64 * scale, max_h.min(cap_h)),
+    )
 }
 
 /// How long a route has to deliver its first encoded frame. Duplication's
@@ -542,6 +602,50 @@ impl std::fmt::Display for Stage {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn resolve_encode_size_fits_aspect_even_and_never_upscales() {
+        // Exact 16:10 half-scale (3840x2400 -> 1920x1200)
+        assert_eq!(
+            super::resolve_encode_size((3840, 2400), Some((1920, 1200))),
+            (1920, 1200)
+        );
+        // Aspect-preserving fit: 4K 16:9 onto 1920x1200 -> 1920x1080
+        assert_eq!(
+            super::resolve_encode_size((3840, 2160), Some((1920, 1200))),
+            (1920, 1080)
+        );
+        // Never upscales smaller captures
+        assert_eq!(
+            super::resolve_encode_size((1650, 1040), Some((1920, 1200))),
+            (1650, 1040)
+        );
+        // Exact 16:10 downscale (2560x1600 -> 1920x1200)
+        assert_eq!(
+            super::resolve_encode_size((2560, 1600), Some((1920, 1200))),
+            (1920, 1200)
+        );
+        // Portrait orientation with odd intermediate rounding (1440x2560 -> 674x1200)
+        assert_eq!(
+            super::resolve_encode_size((1440, 2560), Some((1920, 1200))),
+            (674, 1200)
+        );
+        // Odd caps round down to even dimensions
+        let (w, h) = super::resolve_encode_size((3840, 2400), Some((1919, 1199)));
+        assert_eq!((w % 2, h % 2), (0, 0));
+        assert!(w <= 1919 && h <= 1199);
+        // None and zero caps are no-ops
+        assert_eq!(super::resolve_encode_size((3840, 2400), None), (3840, 2400));
+        assert_eq!(
+            super::resolve_encode_size((3840, 2400), Some((0, 1200))),
+            (3840, 2400)
+        );
+        // Caps smaller than 2 are ignored (the encoder would reject them anyway)
+        assert_eq!(
+            super::resolve_encode_size((3840, 2400), Some((1, 1200))),
+            (3840, 2400)
+        );
+    }
+
     #[cfg(windows)]
     #[test]
     #[ignore = "requires real D3D11 + NVENC; GitHub windows-latest VM has no GPU"]

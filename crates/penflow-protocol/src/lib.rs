@@ -1012,7 +1012,10 @@ mod tests {
         let bytes = vec![0u8; HelloAndroid::MIN_SIZE + 1];
         assert!(matches!(
             HelloAndroid::decode(&bytes),
-            Err(ProtocolError::Malformed { msg: MSG_HELLO_ANDROID, .. })
+            Err(ProtocolError::Malformed {
+                msg: MSG_HELLO_ANDROID,
+                ..
+            })
         ));
     }
 

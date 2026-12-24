@@ -98,15 +98,25 @@ fn decode_color(
     hot_y: i32,
     raw: &[u8],
 ) -> EngineResult<CursorShape> {
-    let row_bytes = (width as usize) * 4;
+    let row_bytes = (width as usize)
+        .checked_mul(4)
+        .ok_or_else(|| short_buffer_err(raw.len(), usize::MAX))?;
     let pitch = pitch as usize;
-    let mut pixels = Vec::with_capacity(row_bytes * height as usize);
+    if pitch < row_bytes {
+        return Err(short_buffer_err(pitch, row_bytes));
+    }
+    let total_out = row_bytes
+        .checked_mul(height as usize)
+        .ok_or_else(|| short_buffer_err(raw.len(), usize::MAX))?;
+    let mut pixels = Vec::with_capacity(total_out);
     for y in 0..height as usize {
-        let off = y * pitch;
+        let off = y
+            .checked_mul(pitch)
+            .ok_or_else(|| short_buffer_err(raw.len(), usize::MAX))?;
         let end = off
             .checked_add(row_bytes)
             .filter(|e| *e <= raw.len())
-            .ok_or_else(|| short_buffer_err(raw.len(), off + row_bytes))?;
+            .ok_or_else(|| short_buffer_err(raw.len(), off.saturating_add(row_bytes)))?;
         pixels.extend_from_slice(&raw[off..end]);
     }
     Ok(CursorShape {
@@ -127,15 +137,25 @@ fn decode_masked_color(
     hot_y: i32,
     raw: &[u8],
 ) -> EngineResult<CursorShape> {
-    let row_bytes = (width as usize) * 4;
+    let row_bytes = (width as usize)
+        .checked_mul(4)
+        .ok_or_else(|| short_buffer_err(raw.len(), usize::MAX))?;
     let pitch = pitch as usize;
-    let mut pixels = Vec::with_capacity(row_bytes * height as usize);
+    if pitch < row_bytes {
+        return Err(short_buffer_err(pitch, row_bytes));
+    }
+    let total_out = row_bytes
+        .checked_mul(height as usize)
+        .ok_or_else(|| short_buffer_err(raw.len(), usize::MAX))?;
+    let mut pixels = Vec::with_capacity(total_out);
     for y in 0..height as usize {
-        let off = y * pitch;
+        let off = y
+            .checked_mul(pitch)
+            .ok_or_else(|| short_buffer_err(raw.len(), usize::MAX))?;
         let end = off
             .checked_add(row_bytes)
             .filter(|e| *e <= raw.len())
-            .ok_or_else(|| short_buffer_err(raw.len(), off + row_bytes))?;
+            .ok_or_else(|| short_buffer_err(raw.len(), off.saturating_add(row_bytes)))?;
         let row = &raw[off..end];
         for chunk in row.chunks_exact(4) {
             let (b, g, r, a) = (chunk[0], chunk[1], chunk[2], chunk[3]);
@@ -174,13 +194,26 @@ fn decode_monochrome(
     }
     let height = height_raw / 2;
     let pitch = pitch as usize;
+    let min_pitch = (width as usize).div_ceil(8);
+    if pitch < min_pitch {
+        return Err(short_buffer_err(pitch, min_pitch));
+    }
     // AND mask occupies `height * pitch` bytes from offset 0.
     // XOR mask occupies `height * pitch` bytes from offset `height * pitch`.
-    let xor_off = height as usize * pitch;
-    if raw.len() < xor_off * 2 {
-        return Err(short_buffer_err(raw.len(), xor_off * 2));
+    let xor_off = (height as usize)
+        .checked_mul(pitch)
+        .ok_or_else(|| short_buffer_err(raw.len(), usize::MAX))?;
+    let need = xor_off
+        .checked_mul(2)
+        .ok_or_else(|| short_buffer_err(raw.len(), usize::MAX))?;
+    if raw.len() < need {
+        return Err(short_buffer_err(raw.len(), need));
     }
-    let mut pixels = Vec::with_capacity((width as usize) * (height as usize) * 4);
+    let total_out = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| short_buffer_err(raw.len(), usize::MAX))?;
+    let mut pixels = Vec::with_capacity(total_out);
     for y in 0..height as usize {
         for x in 0..width as usize {
             let byte_idx = x / 8;

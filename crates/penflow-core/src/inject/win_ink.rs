@@ -52,8 +52,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Input::Pointer::{
     InjectSyntheticPointerInput, POINTER_FLAGS, POINTER_FLAG_INCONTACT, POINTER_FLAG_INRANGE,
-    POINTER_FLAG_SECONDBUTTON, POINTER_FLAG_UP, POINTER_INFO,
-    POINTER_PEN_INFO, POINTER_TOUCH_INFO,
+    POINTER_FLAG_SECONDBUTTON, POINTER_FLAG_UP, POINTER_INFO, POINTER_PEN_INFO, POINTER_TOUCH_INFO,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, PEN_FLAG_BARREL, PEN_FLAG_ERASER, PEN_FLAG_INVERTED, PEN_MASK_PRESSURE,
@@ -567,6 +566,7 @@ fn virtual_screen_rect() -> (i32, i32, i32, i32) {
 /// `DesktopCoordinates` space). We translate to virtual-screen-bbox-relative
 /// pixels using `(vx, vy)` so the kernel pointer router lands events on the
 /// correct monitor — see `virtual_screen_origin` for why.
+#[allow(clippy::too_many_arguments)]
 fn make_touch_info(
     id: u32,
     x: i32,
@@ -758,7 +758,11 @@ fn send_key_synced(source: InputSource, vk: VIRTUAL_KEY, down: bool) -> EngineRe
         sync.commit_key(source, vk, true);
         Ok(())
     } else {
-        let res = if emit { send_key_raw(vk, false) } else { Ok(()) };
+        let res = if emit {
+            send_key_raw(vk, false)
+        } else {
+            Ok(())
+        };
         sync.commit_key(source, vk, false);
         res
     }
@@ -1305,10 +1309,12 @@ mod tests {
     fn pen_out_of_range_clears_contact_and_skips_mouse_move() {
         let mut model = InputModel::new(PenBackendKind::SyntheticPointer);
         model.set_release_on_leave(false);
-        let mut profile = PenButtonProfile::default();
-        profile.barrel_1 = Binding::Mouse {
-            button: MouseButtonKind::Right,
-            mode: TriggerMode::Hold,
+        let profile = PenButtonProfile {
+            barrel_1: Binding::Mouse {
+                button: MouseButtonKind::Right,
+                mode: TriggerMode::Hold,
+            },
+            ..Default::default()
         };
         let _ = model.set_pen_profile(profile);
 
@@ -1322,7 +1328,9 @@ mod tests {
         leave.buttons = 0b001;
         let actions = model.pen(&leave);
         assert!(!model.pen_in_contact());
-        assert!(!actions.iter().any(|a| matches!(a, OsAction::MouseMove { .. })));
+        assert!(!actions
+            .iter()
+            .any(|a| matches!(a, OsAction::MouseMove { .. })));
 
         let hover = model.pen(&test_pen(true, false, false));
         let frame = hover

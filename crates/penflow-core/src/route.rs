@@ -12,15 +12,17 @@
 //! - the adapter that really drives the display, from the display
 //!   configuration. On a laptop with two GPUs, a process on the dedicated
 //!   GPU sees the laptop panel listed under the dedicated GPU, but the
-//!   panel is driven by the integrated one. Duplication is then refused,
-//!   and Windows.Graphics.Capture on the driving GPU is the cheaper
-//!   fallback (no copy between GPUs);
+//!   panel is driven by the integrated one. Duplication is then refused, so
+//!   Windows.Graphics.Capture on the driving GPU is tried first (no copy
+//!   between GPUs), with duplication on the listed adapter kept as
+//!   fallback;
 //! - the GPU this process renders on, for the log.
 //!
 //! A route that fails while streaming (desktop duplication that keeps
-//! losing access, as in a Hyper-V VM with a GPU partition) is demoted for
-//! that display setup: later sessions try it last. Nothing else is
-//! remembered, so a route that failed to start is tried again next time.
+//! losing access, as in a Hyper-V VM with a GPU partition), or a cross-GPU
+//! route that fails at capture startup (`EngineBuilder::start`), is demoted
+//! for that display setup: later sessions try it last. Other routes that
+//! failed to start are tried again next time.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -227,12 +229,16 @@ impl fmt::Display for Candidate {
 }
 
 /// The routes to try, best first:
-/// 1. desktop duplication on the listed adapter (the only place it works
-///    in this process);
-/// 2. Windows.Graphics.Capture on the driving GPU, if that is another one;
-/// 3. if it is, desktop duplication in the media worker, started on the
-///    driving GPU (and, in case Windows placed it elsewhere, with the
-///    other preference). Needed where Windows 10 refuses
+/// 1. when no other GPU drives the display (single-GPU, MUX-wired, or a
+///    virtual display): desktop duplication on the listed adapter;
+/// 2. when another GPU drives the display (hybrid laptop):
+///    Windows.Graphics.Capture on the driving GPU first (skipping the
+///    doomed cross-GPU duplication probe), with desktop duplication on the
+///    listed adapter as fallback;
+/// 3. if another GPU drives the display (or `PENFLOW_PLACEMENT=worker` is
+///    set), desktop duplication in the media worker, started on the driving
+///    GPU (and, in case Windows placed it elsewhere, with the other
+///    preference). Needed where Windows 10 refuses
 ///    Windows.Graphics.Capture across GPUs (#47); skipped with
 ///    `with_worker` false (in the worker itself);
 /// 4. Windows.Graphics.Capture on the listed adapter (DWM copies each
@@ -251,13 +257,19 @@ pub fn candidates(
         method,
         gpu: gpu.clone(),
     };
-    let mut list = vec![here(CaptureMethod::Dda, &facts.listed)];
     let other_driving = facts
         .driving
         .as_ref()
         .filter(|d| d.luid != facts.listed.luid);
+    let mut list = Vec::new();
     if let Some(d) = other_driving {
+        // Hybrid laptop (e.g. Intel UHD driving the panel, process on RTX):
+        // WGC on the driving GPU avoids the guaranteed cross-GPU DDA failure.
         list.push(here(CaptureMethod::Wgc, d));
+        list.push(here(CaptureMethod::Dda, &facts.listed));
+    } else {
+        // Single-GPU, MUX-wired output, or VDD on our own GPU: DDA is fastest.
+        list.push(here(CaptureMethod::Dda, &facts.listed));
     }
     let worker_only = with_worker && worker_forced();
     if with_worker && (other_driving.is_some() || worker_only) {
@@ -299,7 +311,8 @@ pub fn candidates(
 /// A placement and capture method on a GPU (by LUID).
 type RouteKey = (Placement, CaptureMethod, i64);
 
-/// Routes that failed while streaming, per display setup.
+/// Routes that failed while streaming (or at cross-GPU capture startup),
+/// per display setup.
 static DEMOTED: Mutex<Option<HashMap<String, Vec<RouteKey>>>> = Mutex::new(None);
 
 /// Try `method` on `gpu_luid` in this process last for this setup from now
@@ -393,8 +406,8 @@ mod tests {
         assert_eq!(
             methods(&candidates(&f, None, true)),
             [
-                (CaptureMethod::Dda, 1),
                 (CaptureMethod::Wgc, 2),
+                (CaptureMethod::Dda, 1),
                 (CaptureMethod::Wgc, 1)
             ]
         );
@@ -408,8 +421,8 @@ mod tests {
         assert_eq!(
             order,
             [
-                (Placement::InProcess, CaptureMethod::Dda),
                 (Placement::InProcess, CaptureMethod::Wgc),
+                (Placement::InProcess, CaptureMethod::Dda),
                 (
                     Placement::Worker(GpuPreference::PowerSaving),
                     CaptureMethod::Dda
@@ -421,6 +434,8 @@ mod tests {
                 (Placement::InProcess, CaptureMethod::Wgc),
             ]
         );
+        assert_eq!(list[0].gpu.luid, 2);
+        assert_eq!(list[1].gpu.luid, 1);
         assert!(list[2..4].iter().all(|c| c.gpu.luid == 2));
         // The other way round (a process on the iGPU, a display driven by
         // the dGPU), the worker asks for high performance first.
@@ -457,6 +472,46 @@ mod tests {
         assert_eq!(
             methods(&candidates(&other, None, true)),
             [(CaptureMethod::Dda, 1), (CaptureMethod::Wgc, 1)]
+        );
+    }
+
+    #[test]
+    fn virtual_display_with_no_driving_gpu_tries_duplication_first() {
+        let vdd = facts("\\\\.\\DISPLAY_I", gpu(1, "dGPU"), None);
+        let list = candidates(&vdd, None, true);
+        assert_eq!(
+            methods(&list),
+            [(CaptureMethod::Dda, 1), (CaptureMethod::Wgc, 1)]
+        );
+        assert!(workers(&list).is_empty());
+    }
+
+    #[test]
+    fn demoting_cross_gpu_wgc_moves_only_driving_gpu_last() {
+        let f = facts("\\\\.\\DISPLAY_J", gpu(1, "dGPU"), Some(gpu(2, "iGPU")));
+        demote(&f.setup_key(), CaptureMethod::Wgc, 2);
+        let list = candidates(&f, None, true);
+        let summary: Vec<_> = list
+            .iter()
+            .map(|c| (c.placement, c.method, c.gpu.luid))
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                (Placement::InProcess, CaptureMethod::Dda, 1),
+                (
+                    Placement::Worker(GpuPreference::PowerSaving),
+                    CaptureMethod::Dda,
+                    2
+                ),
+                (
+                    Placement::Worker(GpuPreference::HighPerformance),
+                    CaptureMethod::Dda,
+                    2
+                ),
+                (Placement::InProcess, CaptureMethod::Wgc, 1),
+                (Placement::InProcess, CaptureMethod::Wgc, 2),
+            ]
         );
     }
 

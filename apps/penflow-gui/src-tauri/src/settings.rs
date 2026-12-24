@@ -59,16 +59,19 @@ pub struct Settings {
     /// flag is sent during the session's `MSG_CLIENT_CONFIG` handshake.
     #[serde(default = "default_hud_enabled")]
     pub hud_enabled: bool,
-    /// `Extend` (default) uses the VDD as a separate desktop. `Duplicate`
-    /// skips the VDD and captures the primary monitor directly.
+    /// Active display topology: `Extend` (virtual desktop), `Duplicate`
+    /// (mirrored physical display), or `PenOnly` (blank input surface).
     #[serde(default)]
     pub topology: TopologyMode,
-    /// Pen-tablet screen-off mode (Duplicate topology only). Panel dark,
-    /// capture+encode skipped; pen + touch still flow.
-    #[serde(default)]
-    pub screen_off: bool,
-    /// Drop incoming touch/hand-gesture events server-side (Duplicate
-    /// topology only). Lets users palm-rest on the tablet without the OS
+    /// Maximum aspect-fit GPU downscale resolution used in `Duplicate` mode.
+    #[serde(default = "default_duplicate_resolution")]
+    pub duplicate_resolution: DisplayResolution,
+    /// Optional physical monitor GDI device name (e.g. `\\.\DISPLAY1`) for
+    /// `Duplicate` and `PenOnly` modes. `None` defaults to the primary monitor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_monitor: Option<String>,
+    /// Drop incoming touch/hand-gesture events server-side.
+    /// Lets users palm-rest on the tablet without the OS
     /// interpreting fingers as taps. Pen samples are unaffected.
     #[serde(default)]
     pub disable_touch: bool,
@@ -90,6 +93,13 @@ fn default_tilt_sensitivity() -> f32 {
     1.0
 }
 
+fn default_duplicate_resolution() -> DisplayResolution {
+    DisplayResolution {
+        width: 1920,
+        height: 1200,
+    }
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -105,7 +115,8 @@ impl Default for Settings {
             run_as_admin: false,
             hud_enabled: default_hud_enabled(),
             topology: TopologyMode::default(),
-            screen_off: false,
+            duplicate_resolution: default_duplicate_resolution(),
+            target_monitor: None,
             disable_touch: false,
             language: Language::default(),
             theme: ThemePreference::default(),
@@ -157,13 +168,14 @@ pub enum ThemePreference {
     Dark,
 }
 
-/// VDD-on (Extend) vs. VDD-off (Duplicate). See `Settings::topology`.
+/// Display topology preference (`extend` / `duplicate` / `pen_only`). See `Settings::topology`.
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum TopologyMode {
     #[default]
     Extend,
     Duplicate,
+    PenOnly,
 }
 
 fn default_bitrate() -> u32 {
@@ -332,6 +344,12 @@ impl From<PressureCurveSettings> for penflow_core::inject::pressure::PressureCur
 
 pub fn validate(s: &Settings) -> Result<(), String> {
     s.vdd_resolution.validate()?;
+    s.duplicate_resolution.validate()?;
+    if let Some(ref dev) = s.target_monitor {
+        if dev.trim().is_empty() {
+            return Err("target_monitor must not be empty".into());
+        }
+    }
     s.pressure_curve.validate()?;
     if !s.tilt_sensitivity.is_finite() || !(0.0..=2.0).contains(&s.tilt_sensitivity) {
         return Err("tilt_sensitivity must be between 0.0 and 2.0".into());
@@ -690,14 +708,8 @@ pub struct Parsed {
 /// Parse settings, keeping every top-level field that deserializes and
 /// falling back to the default for the ones that don't.
 pub fn parse_lenient(bytes: &[u8]) -> Parsed {
-    if let Ok(settings) = serde_json::from_slice::<Settings>(bytes) {
-        return Parsed {
-            settings,
-            clean: true,
-            reset: Vec::new(),
-        };
-    }
-    let Ok(serde_json::Value::Object(stored)) = serde_json::from_slice::<serde_json::Value>(bytes)
+    let Ok(serde_json::Value::Object(mut stored)) =
+        serde_json::from_slice::<serde_json::Value>(bytes)
     else {
         return Parsed {
             settings: Settings::default(),
@@ -705,6 +717,26 @@ pub fn parse_lenient(bytes: &[u8]) -> Parsed {
             reset: Vec::new(),
         };
     };
+    // Migrate legacy `"screen_off": true` -> `"topology": "pen_only"` before
+    // serde drops unknown fields.
+    let legacy_screen_off = stored.remove("screen_off").and_then(|v| v.as_bool());
+    if legacy_screen_off == Some(true)
+        && stored.get("topology").and_then(|v| v.as_str()) == Some("duplicate")
+    {
+        stored.insert(
+            "topology".into(),
+            serde_json::Value::String("pen_only".into()),
+        );
+    }
+    if let Ok(settings) =
+        serde_json::from_value::<Settings>(serde_json::Value::Object(stored.clone()))
+    {
+        return Parsed {
+            settings,
+            clean: true,
+            reset: Vec::new(),
+        };
+    }
     let mut merged = match serde_json::to_value(Settings::default()) {
         Ok(serde_json::Value::Object(m)) => m,
         _ => serde_json::Map::new(),
@@ -943,13 +975,14 @@ mod tests {
             "fps": 90,
             "codec": "h264",
             "screen_off": true,
+            "topology": "duplicate",
             "bindings": { "button_0": { "kind": "something_new" } }
         }"#;
         let p = parse_lenient(json);
         assert!(!p.clean);
         assert_eq!(p.reset, vec!["bindings".to_string()]);
         assert_eq!(p.settings.fps, 90);
-        assert!(p.settings.screen_off);
+        assert_eq!(p.settings.topology, TopologyMode::PenOnly);
         assert!(matches!(p.settings.codec, SettingsCodec::H264));
     }
 
@@ -1119,5 +1152,48 @@ mod tests {
         assert!(validate(&s).is_err());
         s.tilt_sensitivity = f32::NAN;
         assert!(validate(&s).is_err());
+    }
+
+    #[test]
+    fn legacy_screen_off_with_extend_stays_extend() {
+        let legacy = br#"{"topology": "extend", "screen_off": true, "fps": 90}"#;
+        let p = parse_lenient(legacy);
+        assert!(p.clean, "reset fields: {:?}", p.reset);
+        assert_eq!(p.settings.topology, TopologyMode::Extend);
+        let resaved = serde_json::to_string(&p.settings).unwrap();
+        assert!(resaved.contains(r#""topology":"extend""#));
+        assert!(!resaved.contains("screen_off"));
+    }
+
+    #[test]
+    fn legacy_screen_off_migrates_to_pen_only_and_omits_screen_off_on_resave() {
+        let legacy = br#"{"topology": "duplicate", "screen_off": true, "fps": 90}"#;
+        let p = parse_lenient(legacy);
+        assert!(p.clean, "reset fields: {:?}", p.reset);
+        assert_eq!(p.settings.topology, TopologyMode::PenOnly);
+        assert_eq!(p.settings.fps, 90);
+        let resaved = serde_json::to_string(&p.settings).unwrap();
+        assert!(resaved.contains(r#""topology":"pen_only""#));
+        assert!(!resaved.contains("screen_off"));
+    }
+
+    #[test]
+    fn duplicate_resolution_and_target_monitor_validate() {
+        let mut s = Settings {
+            duplicate_resolution: DisplayResolution {
+                width: 1921,
+                height: 1200,
+            },
+            ..Default::default()
+        };
+        assert!(validate(&s).is_err());
+        s.duplicate_resolution = DisplayResolution {
+            width: 1920,
+            height: 1200,
+        };
+        s.target_monitor = Some("   ".into());
+        assert!(validate(&s).is_err());
+        s.target_monitor = Some(r"\\.\DISPLAY1".into());
+        validate(&s).expect("valid duplicate_resolution and target_monitor");
     }
 }

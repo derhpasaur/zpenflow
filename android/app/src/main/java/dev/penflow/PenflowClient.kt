@@ -26,8 +26,10 @@ import java.util.concurrent.atomic.AtomicLong
 /**
  * Owns the local-abstract socket to the PC server and pumps:
  *
- *  Inbound:  HELLO_PC, VIDEO_CONFIG, VIDEO_FRAME → MediaCodec
- *  Outbound: HELLO_ANDROID once, then PEN_EVENT for every pen sample
+ *  Inbound:  HELLO_PC, CLIENT_CONFIG, VIDEO_CONFIG, VIDEO_FRAME → MediaCodec,
+ *            TELEMETRY, TIME_SYNC_RESP, PC_GOODBYE
+ *  Outbound: HELLO_ANDROID once, then PEN_EVENT, TOUCH_EVENT, TIME_SYNC_REQ,
+ *            REQUEST_IDR, ANDROID_GOODBYE
  */
 class PenflowClient(
     private val abstractName: String = "penflow",
@@ -55,9 +57,10 @@ class PenflowClient(
 
     private val decoderLock = Any()
     private val stateLock = Any()
-    /** What a new decoder for the current session needs; null in screen-off
-     *  sessions. Kept so the decoder can be recreated when the surface
-     *  comes back after the tablet's screen was off. */
+    /** What a new decoder for the current session needs; null while in
+     *  screen-off (PenOnly) mode. Kept so the decoder can be recreated when
+     *  the surface comes back after the tablet's screen was off or when
+     *  leaving screen-off mode mid-session. */
     private class VideoParams(
         val width: Int, val height: Int, val fps: Int, val codec: Byte,
         val csd0: ByteArray, val out: DataOutputStream,
@@ -69,8 +72,11 @@ class PenflowClient(
         val sendMutex: Mutex = Mutex(),
         val live: AtomicBoolean = AtomicBoolean(false),
         val keyframePending: AtomicBoolean = AtomicBoolean(false),
+        val fatalSent: AtomicBoolean = AtomicBoolean(false),
         @Volatile var hasKeyframeRequest: Boolean = false,
         @Volatile var lastKeyframeRequestNs: Long = 0L,
+        @Volatile var streamStartMs: Long = 0L,
+        @Volatile var screenOff: Boolean = false,
         @Volatile var videoParams: VideoParams? = null,
         @Volatile var decoder: VideoDecoder? = null,
         @Volatile var readerJob: Job? = null,
@@ -195,8 +201,15 @@ class PenflowClient(
                     // handshakeAndPump returns when the session ends
                     // (clean disconnect or read-loop EOF/error).
                     handshakeAndPump(created, myGen, input, deviceCaps)
-                    // Steady connect → reset backoff on next attempt.
-                    backoffMs = 500L
+                    // Steady stream → reset backoff; rapid <3 s drops (or
+                    // handshake failures before a stream starts) keep
+                    // exponential backoff so fatal decoder loops don't churn.
+                    val startedAt = created.streamStartMs
+                    if (startedAt != 0L &&
+                        android.os.SystemClock.elapsedRealtime() - startedAt >= 3_000L
+                    ) {
+                        backoffMs = 500L
+                    }
                 } catch (e: kotlinx.coroutines.CancellationException) {
                     throw e
                 } catch (t: Throwable) {
@@ -307,7 +320,9 @@ class PenflowClient(
                         // 2 = we also take a new stream mid-session
                         // (HELLO_PC + VIDEO_CONFIG again), so the PC can
                         // restart capture without dropping the connection.
-                        protocolVersion = 2,
+                        // 3 = we support live CLIENT_CONFIG screen_off toggles
+                        // (entering and leaving PenOnly mid-session without reconnect).
+                        protocolVersion = 3,
                         displayWidth = deviceCaps.displayWidth,
                         displayHeight = deviceCaps.displayHeight,
                         penMaxPressure = deviceCaps.penMaxPressure,
@@ -319,18 +334,36 @@ class PenflowClient(
                     )
                 )
 
-                // 2. wait for HELLO_PC
-                val (helloType, helloPayload) = Protocol.recvMsg(input)
-                require(helloType == Protocol.MSG_HELLO_PC) {
-                    "expected HELLO_PC, got 0x${"%02x".format(helloType.toInt() and 0xFF)}"
+                // 2. wait for HELLO_PC. CLIENT_CONFIG may arrive either before
+                //    HELLO_PC (Phase 1 session.rs) or after it (legacy / PenOnly).
+                var screenOff = false
+                var hello: Protocol.HelloPc? = null
+                while (hello == null) {
+                    val (type, payload) = Protocol.recvMsg(input)
+                    when (type) {
+                        Protocol.MSG_HELLO_PC -> {
+                            hello = Protocol.decodeHelloPc(payload)
+                        }
+                        Protocol.MSG_CLIENT_CONFIG -> {
+                            try {
+                                val cfg = Protocol.decodeClientConfig(payload)
+                                Log.i(TAG, "CLIENT_CONFIG (handshake) flags=0x${"%08x".format(cfg.flags)} hud=${cfg.hudEnabled} screen_off=${cfg.screenOff}")
+                                screenOff = cfg.screenOff
+                                onClientConfig?.invoke(cfg)
+                            } catch (e: Exception) {
+                                Log.w(TAG, "CLIENT_CONFIG decode failed: $e (ignoring)")
+                            }
+                        }
+                        else -> throw IllegalArgumentException(
+                            "expected HELLO_PC, got 0x${"%02x".format(type.toInt() and 0xFF)}"
+                        )
+                    }
                 }
-                val hello = Protocol.decodeHelloPc(helloPayload)
                 Log.i(TAG, "HELLO_PC ${hello.width}x${hello.height}@${hello.fps} codec=${hello.codec}")
 
                 // 3. wait for VIDEO_CONFIG (csd-0). CLIENT_CONFIG may
                 //    interleave; SCREEN_OFF means no VIDEO_CONFIG is coming.
                 var csd0: ByteArray? = null
-                var screenOff = false
                 while (csd0 == null && !screenOff) {
                     val (type, payload) = Protocol.recvMsg(input)
                     when (type) {
@@ -341,7 +374,7 @@ class PenflowClient(
                             try {
                                 val cfg = Protocol.decodeClientConfig(payload)
                                 Log.i(TAG, "CLIENT_CONFIG (handshake) flags=0x${"%08x".format(cfg.flags)} hud=${cfg.hudEnabled} screen_off=${cfg.screenOff}")
-                                if (cfg.screenOff) screenOff = true
+                                screenOff = cfg.screenOff
                                 onClientConfig?.invoke(cfg)
                             } catch (e: Exception) {
                                 Log.w(TAG, "CLIENT_CONFIG decode failed: $e (ignoring)")
@@ -357,6 +390,7 @@ class PenflowClient(
                 //    If no surface is ready yet, proceed immediately so we
                 //    don't stall the handshake/idle timer; onSurfaceReady
                 //    (or the post-live recheck below) attaches it.
+                session.screenOff = screenOff
                 if (screenOff) {
                     Log.i(TAG, "screen_off — skipping decoder, panel is input-only")
                 } else {
@@ -366,7 +400,16 @@ class PenflowClient(
                     if (surface == null || !surface.isValid) {
                         Log.i(TAG, "no surface yet; the decoder starts when it appears")
                     } else {
-                        val created = makeDecoder(session, params, surface)
+                        val created = try {
+                            makeDecoder(session, params, surface)
+                        } catch (t: Throwable) {
+                            val reason = t.message?.takeIf { it.isNotBlank() } ?: t.javaClass.simpleName
+                            Log.w(TAG, "starting the decoder failed: $t; reporting fatal goodbye")
+                            // Await the write before returning so connect()'s
+                            // finally block does not close the socket first.
+                            sendFatalGoodbyeAndClose(session, "decoder init failed: $reason")
+                            return
+                        }
                         val installed = synchronized(decoderLock) {
                             if (activeSession === session && session.videoParams === params && session.decoder == null) {
                                 session.decoder = created
@@ -391,6 +434,7 @@ class PenflowClient(
                         attachDecoderIfMissing(session, paramsAfterLive, lateSurface)
                     }
                 }
+                session.streamStartMs = android.os.SystemClock.elapsedRealtime()
                 emitState(gen, State.Connected(hello.width, hello.height, hello.fps))
 
                 // 5. read frames forever (this is the session lifetime —
@@ -427,23 +471,40 @@ class PenflowClient(
                 rJob.join()
     }
 
-    /** The PC restarted capture (the display changed, or capture or the
-     *  encoder failed) and sends a new stream on the same connection:
-     *  replace the decoder. A keyframe follows the config. */
-    private fun startNewStream(session: Session, gen: Long, hello: Protocol.HelloPc?, csd0: ByteArray) {
+    /** The PC restarted capture (the display changed, capture/encoder failed,
+     *  or the session left screen-off/PenOnly mode) and sends a new stream on
+     *  the same connection: install/replace the decoder. A keyframe follows.
+     *  Returns false if decoder init failed fatally and the session was closed. */
+    private suspend fun startNewStream(
+        session: Session,
+        gen: Long,
+        hello: Protocol.HelloPc?,
+        csd0: ByteArray,
+    ): Boolean {
         if (csd0.isEmpty()) {
             Log.w(TAG, "VIDEO_CONFIG had empty csd-0; ignoring")
-            return
+            return true
         }
-        val old = session.videoParams ?: run {
+        if (session.screenOff) {
             Log.w(TAG, "VIDEO_CONFIG in a screen-off session; ignoring")
-            return
+            return true
+        }
+        val old = session.videoParams
+        val width = hello?.width ?: old?.width
+        val height = hello?.height ?: old?.height
+        val fps = hello?.fps ?: old?.fps
+        val codec = hello?.codec ?: old?.codec
+        if (width == null || height == null || fps == null || codec == null) {
+            Log.w(TAG, "VIDEO_CONFIG arrived with incomplete stream params (hello=$hello old=${old != null}); ignoring")
+            return true
         }
         val params = VideoParams(
-            hello?.width ?: old.width, hello?.height ?: old.height,
-            hello?.fps ?: old.fps, hello?.codec ?: old.codec, csd0, old.out,
+            width = width, height = height,
+            fps = fps, codec = codec,
+            csd0 = csd0, out = session.output,
         )
         Log.i(TAG, "new stream ${params.width}x${params.height}@${params.fps} codec=${params.codec}")
+        session.streamStartMs = android.os.SystemClock.elapsedRealtime()
         pendingFrameSamples.clear()
         synchronized(decoderLock) {
             session.videoParams = params
@@ -455,9 +516,10 @@ class PenflowClient(
             val created = try {
                 makeDecoder(session, params, surface)
             } catch (t: Throwable) {
+                val reason = t.message?.takeIf { it.isNotBlank() } ?: t.javaClass.simpleName
                 Log.w(TAG, "starting the decoder for the new stream failed: $t; reconnecting")
-                closeSessionSocket(session)
-                return
+                sendFatalGoodbyeAndClose(session, "decoder init failed: $reason")
+                return false
             }
             val installed = synchronized(decoderLock) {
                 if (activeSession === session && session.videoParams === params && session.decoder == null) {
@@ -470,13 +532,27 @@ class PenflowClient(
             if (!installed) created.stop()
         }
         emitState(gen, State.Connected(params.width, params.height, params.fps))
+        return true
     }
 
     private fun attachDecoderIfMissing(session: Session, p: VideoParams, surface: Surface) {
+        synchronized(decoderLock) {
+            if (activeSession !== session || session.decoder != null || session.videoParams !== p || !session.live.get()) {
+                return
+            }
+        }
         val created = try {
             makeDecoder(session, p, surface)
         } catch (t: Throwable) {
-            Log.w(TAG, "restarting the decoder failed: $t")
+            // If the session ended, switched stream/screenOff, or the surface
+            // became invalid mid-init, ignore the stale error.
+            if (activeSession !== session || session.videoParams !== p || !session.live.get() || !surface.isValid) {
+                Log.w(TAG, "restarting the decoder failed (stale): $t")
+                return
+            }
+            val reason = t.message?.takeIf { it.isNotBlank() } ?: t.javaClass.simpleName
+            Log.w(TAG, "restarting the decoder failed: $t; reporting fatal goodbye")
+            failSessionWithReason(session, "decoder init failed: $reason")
             return
         }
         val started = synchronized(decoderLock) {
@@ -502,13 +578,39 @@ class PenflowClient(
             onDecoded = { presentationTimeUs, decodedNs -> onDecoderFrameDone(presentationTimeUs, decodedNs) },
             onNeedKeyframe = { requestKeyframe(session) },
             onFatal = { reason ->
-                // Ending the session closes the socket; the
-                // reconnect loop then starts over with a new
-                // decoder and a keyframe.
+                // Report the fatal decoder reason to the PC before closing
+                // the socket so the host GUI banner shows the exact error.
                 Log.w(TAG, "ending session after decoder failure: $reason")
-                closeSessionSocket(session)
+                failSessionWithReason(session, reason)
             },
         ).also { it.start() }
+
+    private suspend fun sendFatalGoodbyeAndClose(session: Session, reason: String) {
+        if (!session.fatalSent.compareAndSet(false, true)) return
+        val msg = reason.trim().take(256)
+        try {
+            if (msg.isNotEmpty()) {
+                session.sendMutex.withLock {
+                    Protocol.sendMsg(
+                        session.output,
+                        Protocol.MSG_ANDROID_GOODBYE,
+                        msg.toByteArray(Charsets.UTF_8),
+                    )
+                }
+            }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+        } finally {
+            closeSessionSocket(session)
+        }
+    }
+
+    private fun failSessionWithReason(session: Session, reason: String) {
+        scope.launch {
+            sendFatalGoodbyeAndClose(session, reason)
+        }
+    }
 
     /** The video surface is gone (the tablet's screen turned off). Stop the
      *  decoder but keep the session; video arriving meanwhile is dropped. */
@@ -564,8 +666,12 @@ class PenflowClient(
             when (type) {
                 Protocol.MSG_VIDEO_FRAME -> {
                     if (session.videoParams == null) {
-                        // No decoder in screen_off mode; protocol drift if hit.
-                        Log.w(TAG, "VIDEO_FRAME arrived in screen_off mode; dropping ($len bytes)")
+                        if (session.screenOff) {
+                            // Trailing in-flight frame during a live switch to screen_off.
+                            Log.d(TAG, "VIDEO_FRAME arrived in screen_off mode; dropping ($len bytes)")
+                        } else {
+                            Log.w(TAG, "VIDEO_FRAME arrived without videoParams; dropping ($len bytes)")
+                        }
                         Protocol.skipFully(input, len)
                         continue
                     }
@@ -599,6 +705,7 @@ class PenflowClient(
                     try {
                         val cfg = Protocol.decodeClientConfig(ctrlBuf.data, ctrlBuf.length)
                         Log.i(TAG, "CLIENT_CONFIG flags=0x${"%08x".format(cfg.flags)} hud=${cfg.hudEnabled} screen_off=${cfg.screenOff}")
+                        session.screenOff = cfg.screenOff
                         if (cfg.screenOff) {
                             synchronized(decoderLock) {
                                 session.videoParams = null
@@ -608,6 +715,13 @@ class PenflowClient(
                             pendingFrameSamples.clear()
                         }
                         onClientConfig?.invoke(cfg)
+                        if (cfg.screenOff) {
+                            val pendingHello = nextStream
+                            if (pendingHello != null) {
+                                nextStream = null
+                                emitState(gen, State.Connected(pendingHello.width, pendingHello.height, pendingHello.fps))
+                            }
+                        }
                     } catch (e: Exception) {
                         Log.w(TAG, "CLIENT_CONFIG decode failed: $e (ignoring)")
                     }
@@ -627,7 +741,7 @@ class PenflowClient(
                     if (len > 0) input.readFully(csd0)
                     val hello = nextStream
                     nextStream = null
-                    startNewStream(session, gen, hello, csd0)
+                    if (!startNewStream(session, gen, hello, csd0)) return
                 }
                 Protocol.MSG_PC_GOODBYE -> {
                     if (len > 0) Protocol.skipFully(input, len)
