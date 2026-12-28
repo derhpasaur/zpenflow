@@ -25,8 +25,8 @@ use penflow_core::inject::binding::{
 use penflow_core::inject::pressure::PressureCurve;
 use penflow_core::Engine;
 use penflow_server::{
-    Session, SessionConfig, SessionError, SessionEvent, SessionTopology, VddController,
-    VddSettingsWriter,
+    DuplicateEncodeCap, Session, SessionConfig, SessionError, SessionEvent, SessionTopology,
+    VddController, VddSettingsWriter,
 };
 use penflow_transport::adb::AdbLocalAbstractTransport;
 use penflow_transport::Transport;
@@ -264,19 +264,39 @@ impl Service {
         // event_pump non-blocking so a slow settings::save can never starve
         // ClientDroppedAbruptly past the drain timeout, while preserving FIFO
         // write order across sessions.
-        let (settings_save_tx, mut settings_save_rx) =
-            tokio::sync::mpsc::unbounded_channel::<settings::Settings>();
+        //
+        // The channel carries `()` rather than a cloned `Settings` snapshot so
+        // each write re-reads the latest `me_for_saver.settings` under
+        // `SAVE_FILE_LOCK` (via `settings::save_shared`), preventing a queued
+        // Win+P save from reverting a concurrent GUI edit.
+        let (settings_save_tx, mut settings_save_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
         let me_for_saver = Arc::clone(&self);
         let settings_saver = tokio::spawn(async move {
-            while let Some(to_save) = settings_save_rx.recv().await {
-                let s = to_save.clone();
-                let _ = tokio::task::spawn_blocking(move || {
-                    if let Err(e) = settings::save(&s) {
-                        eprintln!("[service] failed to persist synced topology: {e}");
-                    }
-                })
-                .await;
-                let _ = me_for_saver.settings_events.send(to_save);
+            while settings_save_rx.recv().await.is_some() {
+                while settings_save_rx.try_recv().is_ok() {}
+                let shared = Arc::clone(&me_for_saver.settings);
+                let latest =
+                    match tokio::task::spawn_blocking(move || settings::save_shared(&shared)).await
+                    {
+                        Ok(Ok(snapshot)) => snapshot,
+                        Ok(Err(e)) => {
+                            eprintln!("[service] failed to persist synced topology: {e}");
+                            me_for_saver
+                                .settings
+                                .read()
+                                .expect("settings poisoned")
+                                .clone()
+                        }
+                        Err(e) => {
+                            eprintln!("[service] synced topology save task failed: {e}");
+                            me_for_saver
+                                .settings
+                                .read()
+                                .expect("settings poisoned")
+                                .clone()
+                        }
+                    };
+                let _ = me_for_saver.settings_events.send(latest);
             }
         });
 
@@ -355,16 +375,16 @@ impl Service {
                     match ev {
                         SessionEvent::TopologyChanged(new_topo) => {
                             let new_mode = from_session_topology(new_topo);
-                            let updated = {
+                            let changed = {
                                 let mut guard = me.settings.write().expect("settings poisoned");
                                 if guard.topology == new_mode {
-                                    None
+                                    false
                                 } else {
                                     guard.topology = new_mode;
-                                    Some(guard.clone())
+                                    true
                                 }
                             };
-                            if let Some(updated) = updated {
+                            if changed {
                                 me.topology_tx.send_if_modified(|cur| {
                                     if *cur != new_topo {
                                         *cur = new_topo;
@@ -373,7 +393,7 @@ impl Service {
                                         false
                                     }
                                 });
-                                if let Err(e) = save_tx.send(updated) {
+                                if let Err(e) = save_tx.send(()) {
                                     eprintln!(
                                         "[service] failed to queue synced topology save: {e}"
                                     );
@@ -658,6 +678,17 @@ fn build_session_config(
         .as_ref()
         .map(|_| (s.vdd_resolution.width, s.vdd_resolution.height));
 
+    let max_encode_size = match s.duplicate_resolution {
+        settings::DuplicateResolution::MatchExtend => Some(DuplicateEncodeCap::Fixed(
+            s.vdd_resolution.width,
+            s.vdd_resolution.height,
+        )),
+        settings::DuplicateResolution::Native => Some(DuplicateEncodeCap::Native),
+        settings::DuplicateResolution::Fixed { width, height } => {
+            Some(DuplicateEncodeCap::Fixed(width, height))
+        }
+    };
+
     SessionConfig {
         monitor: attached,
         codec: s.codec.into(),
@@ -671,7 +702,7 @@ fn build_session_config(
         vdd_prepare_settings,
         hud_enabled: s.hud_enabled,
         topology: to_session_topology(s.topology),
-        max_encode_size: Some((s.duplicate_resolution.width, s.duplicate_resolution.height)),
+        max_encode_size,
         target_monitor_device: s.target_monitor.clone(),
         topology_watch: Some(topology_watch),
         disable_touch: s.disable_touch,
@@ -785,7 +816,7 @@ fn convert_macro_step(step: &MacroStepSetting) -> Vec<CoreMacroStep> {
 fn convert_binding(b: &settings::Binding, macros: &[settings::MacroDefinition]) -> CoreBinding {
     match b {
         settings::Binding::None => CoreBinding::None,
-        settings::Binding::EraserToggle => CoreBinding::EraserToggle,
+        settings::Binding::Eraser => CoreBinding::Eraser,
         settings::Binding::Barrel => CoreBinding::Barrel,
         settings::Binding::Mouse { button, mode } => CoreBinding::Mouse {
             button: convert_mouse_button(*button),

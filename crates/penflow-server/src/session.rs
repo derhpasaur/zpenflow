@@ -43,10 +43,10 @@ use penflow_protocol::{
     extract_h264_nals, extract_hevc_nals, read_frame, ClientConfig, HelloAndroid, HelloPc,
     PenEvent, Telemetry, TimeSyncReq, TouchEvent, VideoFrame, CLIENT_CFG_FLAG_HUD,
     CLIENT_CFG_FLAG_SCREEN_OFF, CLIENT_PROTOCOL_REAL_LEAVE, CLIENT_PROTOCOL_STREAM_RESTART,
-    CODEC_CAPS_H264, CODEC_CAPS_HEVC, CODEC_H264, CODEC_HEVC, FRAME_FLAG_EXTENDED,
-    FRAME_FLAG_KEYFRAME, MSG_ANDROID_GOODBYE, MSG_CLIENT_CONFIG, MSG_HELLO_ANDROID, MSG_HELLO_PC,
-    MSG_PEN_EVENT, MSG_REQUEST_IDR, MSG_TELEMETRY, MSG_TIME_SYNC_REQ, MSG_TOUCH_EVENT,
-    MSG_VIDEO_CONFIG, MSG_VIDEO_FRAME,
+    CLIENT_PROTOCOL_VIDEO_CROP, CODEC_CAPS_H264, CODEC_CAPS_HEVC, CODEC_H264, CODEC_HEVC,
+    FRAME_FLAG_EXTENDED, FRAME_FLAG_KEYFRAME, MSG_ANDROID_GOODBYE, MSG_CLIENT_CONFIG,
+    MSG_HELLO_ANDROID, MSG_HELLO_PC, MSG_PEN_EVENT, MSG_REQUEST_IDR, MSG_TELEMETRY,
+    MSG_TIME_SYNC_REQ, MSG_TOUCH_EVENT, MSG_VIDEO_CONFIG, MSG_VIDEO_FRAME,
 };
 use penflow_transport::{Transport, TransportStream};
 
@@ -68,6 +68,15 @@ use crate::vdd::{
 /// Client supports live `MSG_CLIENT_CONFIG` `SCREEN_OFF` transitions mid-session
 /// (entering and leaving `PenOnly` without reconnecting).
 pub const CLIENT_PROTOCOL_LIVE_SCREEN_OFF: u8 = 3;
+
+/// Aspect-fit GPU downscale cap applied in `SessionTopology::Duplicate`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DuplicateEncodeCap {
+    /// Explicit `(max_width, max_height)` cap (preset, custom, or Match Extend).
+    Fixed(u32, u32),
+    /// Track the connected Android tablet's native display resolution from `HELLO_ANDROID`.
+    Native,
+}
 
 /// Active display topology mode for a live session.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -256,9 +265,9 @@ pub struct SessionConfig {
     pub hud_enabled: bool,
     /// Initial display topology for the session (`Extend`, `Duplicate`, or `PenOnly`).
     pub topology: SessionTopology,
-    /// Optional aspect-fit GPU downscale cap `(max_w, max_h)` applied only in
+    /// Optional aspect-fit GPU downscale cap applied only in
     /// `SessionTopology::Duplicate`.
-    pub max_encode_size: Option<(u32, u32)>,
+    pub max_encode_size: Option<DuplicateEncodeCap>,
     /// Optional target physical monitor GDI device name (e.g. `\\.\DISPLAY1`) for
     /// `Duplicate` and `PenOnly` modes. `None` picks the primary display.
     pub target_monitor_device: Option<String>,
@@ -1049,12 +1058,14 @@ impl Session {
             monitor.adapter_name,
             monitor.adapter_vendor_id,
         );
+        let supports_crop = android.protocol_version >= CLIENT_PROTOCOL_VIDEO_CROP;
         let builder = Engine::builder(monitor.clone())
             .codecs(codecs)
             .bitrate_bps(self.cfg.bitrate_bps)
             .fps(self.cfg.fps)
             .pts_epoch(link.session_start)
-            .max_encode_size(max_encode_size);
+            .max_encode_size(max_encode_size)
+            .pad_mod8(supports_crop);
         let joined = finish
             .unless(tokio::task::spawn_blocking(move || builder.start()))
             .await?;
@@ -1090,6 +1101,7 @@ impl Session {
         let client_supports_live_screen_off =
             android.protocol_version >= CLIENT_PROTOCOL_LIVE_SCREEN_OFF;
         let can_restart = android.protocol_version >= CLIENT_PROTOCOL_STREAM_RESTART;
+        let supports_crop = android.protocol_version >= CLIENT_PROTOCOL_VIDEO_CROP;
 
         // Build the injector before VDD/DXGI enumeration and engine startup:
         // it sets PER_MONITOR_AWARE_V2 process-wide (keeping captured and
@@ -1112,6 +1124,7 @@ impl Session {
                 android.display_width,
                 android.display_height,
                 android.top_inset_px,
+                !supports_crop,
             );
             if (adj_w, adj_h) != (req_w, req_h) {
                 eprintln!(
@@ -1243,6 +1256,8 @@ impl Session {
                         },
                         bitrate_bps: self.cfg.bitrate_bps,
                         fps: self.cfg.fps.min(255) as u8,
+                        crop_right: 0,
+                        crop_bottom: 0,
                     };
                     out.send(MSG_HELLO_PC, hello_pc.encode());
                     let mut cfg_flags = CLIENT_CFG_FLAG_SCREEN_OFF;
@@ -1398,7 +1413,7 @@ impl Session {
                     };
 
                     let max_encode_size = if current_topology == SessionTopology::Duplicate {
-                        self.cfg.max_encode_size
+                        resolve_duplicate_cap(self.cfg.max_encode_size, &android)
                     } else {
                         None
                     };
@@ -1484,6 +1499,7 @@ impl Session {
                         out.clear_video();
                     }
                     let (video_w, video_h) = running.frame_size();
+                    let (crop_right, crop_bottom) = running.crop();
                     let hello_pc = HelloPc {
                         protocol_version: 0,
                         width: video_w.min(u16::MAX as u32) as u16,
@@ -1491,6 +1507,8 @@ impl Session {
                         codec: codec_wire_id,
                         bitrate_bps: self.cfg.bitrate_bps,
                         fps: self.cfg.fps.min(255) as u8,
+                        crop_right,
+                        crop_bottom,
                     };
                     let clear_cfg = ClientConfig {
                         flags: if self.cfg.hud_enabled {
@@ -2210,9 +2228,25 @@ impl Finish {
     }
 }
 
+/// Helper for Duplicate resolution `Auto (Native)`.
+fn resolve_duplicate_cap(
+    cap: Option<DuplicateEncodeCap>,
+    android: &HelloAndroid,
+) -> Option<(u32, u32)> {
+    match cap? {
+        DuplicateEncodeCap::Fixed(w, h) => Some((w, h)),
+        DuplicateEncodeCap::Native => {
+            let w = u32::from(android.display_width);
+            let h = u32::from(android.display_height);
+            (w >= 2 && h >= 2).then_some((w, h))
+        }
+    }
+}
+
 /// Trim a requested virtual-display height proportionally to the tablet's
-/// reserved top strip (`top_inset_px`), aligned down to mod-8 for hardware
-/// encoders/decoders.
+/// reserved top strip (`top_inset_px`), aligned down to mod-8 for legacy
+/// clients (`align_mod8 == true`) or mod-2 for crop-aware clients that pad
+/// up to mod-8 in the encoder (`align_mod8 == false`).
 ///
 /// Leaves the resolution unchanged when `top_inset_px == 0`, panel dimensions
 /// are invalid, or the requested aspect ratio is already wide enough to fit
@@ -2223,16 +2257,18 @@ fn adjust_resolution_for_top_inset(
     panel_w: u16,
     panel_h: u16,
     top_inset_px: u16,
+    align_mod8: bool,
 ) -> (u32, u32) {
     if top_inset_px == 0 || panel_w == 0 || panel_h <= top_inset_px {
         return (req_w, req_h);
     }
     let usable_h = (panel_h - top_inset_px) as u64;
-    let max_h = ((req_w as u64 * usable_h) + (panel_w as u64 / 2)) / panel_w as u64;
+    let max_h = (req_w as u64 * usable_h) / panel_w as u64;
     if (req_h as u64) <= max_h {
         return (req_w, req_h);
     }
-    let aligned = ((max_h & !7) as u32).min(req_h);
+    let mask = if align_mod8 { !7u64 } else { !1u64 };
+    let aligned = ((max_h & mask) as u32).min(req_h);
     if aligned < 240 {
         return (req_w, req_h);
     }
@@ -3037,19 +3073,32 @@ mod tests {
     #[test]
     fn trims_native_and_scaled_modes_for_top_inset() {
         assert_eq!(
-            adjust_resolution_for_top_inset(2200, 1440, 2200, 1440, 54),
+            adjust_resolution_for_top_inset(2200, 1440, 2200, 1440, 54, true),
             (2200, 1384)
         );
         assert_eq!(
-            adjust_resolution_for_top_inset(1650, 1080, 2200, 1440, 54),
-            (1650, 1040)
+            adjust_resolution_for_top_inset(2200, 1440, 2200, 1440, 54, false),
+            (2200, 1386)
+        );
+        // 1650 * (1440 - 54) / 2200 = 1039 (integer floor of 1039.5).
+        assert_eq!(
+            adjust_resolution_for_top_inset(1650, 1080, 2200, 1440, 54, true),
+            (1650, 1032)
         );
         assert_eq!(
-            adjust_resolution_for_top_inset(1920, 1080, 2200, 1440, 54),
+            adjust_resolution_for_top_inset(1650, 1080, 2200, 1440, 54, false),
+            (1650, 1038)
+        );
+        assert_eq!(
+            adjust_resolution_for_top_inset(1920, 1080, 2200, 1440, 54, true),
             (1920, 1080)
         );
         assert_eq!(
-            adjust_resolution_for_top_inset(2200, 1440, 2200, 1440, 0),
+            adjust_resolution_for_top_inset(1920, 1080, 2200, 1440, 54, false),
+            (1920, 1080)
+        );
+        assert_eq!(
+            adjust_resolution_for_top_inset(2200, 1440, 2200, 1440, 0, false),
             (2200, 1440)
         );
     }

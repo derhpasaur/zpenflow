@@ -82,7 +82,7 @@ pub enum Binding {
     Macro(Vec<MacroStep>),
     /// Assert Windows Ink eraser mode while held and in range (`Invert`
     /// while hovering; `Invert` + `Eraser` on contact).
-    EraserToggle,
+    Eraser,
     /// Assert the native Windows Ink HID Barrel Switch (`Usage 0x44` /
     /// `POINTER_FLAG_SECONDBUTTON`) while held and in range. Unlike
     /// `Mouse { button: Right, .. }`, Windows Ink preserves this state during

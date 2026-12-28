@@ -19,8 +19,8 @@ pub mod vdd;
 
 #[cfg(windows)]
 pub use session::{
-    InjectorFactory, Session, SessionConfig, SessionError, SessionEvent, SessionTopology,
-    VddSettingsWriter,
+    DuplicateEncodeCap, InjectorFactory, Session, SessionConfig, SessionError, SessionEvent,
+    SessionTopology, VddSettingsWriter,
 };
 #[cfg(windows)]
 pub use vdd::{

@@ -30,6 +30,12 @@ pub const CLIENT_PROTOCOL_REAL_LEAVE: u8 = 1;
 /// their session ends instead and they reconnect.
 pub const CLIENT_PROTOCOL_STREAM_RESTART: u8 = 2;
 
+/// `HELLO_ANDROID.protocol_version` from clients that understand optional
+/// `crop_right` / `crop_bottom` trailing bytes on `HELLO_PC` and hardware-crop
+/// mod-8 padded video streams so non-mod-8 active resolutions render without
+/// black bars.
+pub const CLIENT_PROTOCOL_VIDEO_CROP: u8 = 4;
+
 /// Server → client: handshake reply with negotiated stream parameters.
 pub const MSG_HELLO_PC: u8 = 0x01;
 /// Server → client: codec-specific decoder configuration (csd-0).
@@ -199,39 +205,70 @@ pub struct HelloPc {
     pub bitrate_bps: u32,
     /// Frames per second (0–255).
     pub fps: u8,
+    /// Trailing padded pixel columns to crop on display (`0..=7`).
+    pub crop_right: u8,
+    /// Trailing padded pixel rows to crop on display (`0..=7`).
+    pub crop_bottom: u8,
 }
 
 impl HelloPc {
-    /// Wire size in bytes.
+    /// Base wire size in bytes (when `crop_right == 0 && crop_bottom == 0`).
     pub const SIZE: usize = 1 + 2 + 2 + 1 + 4 + 1; // 11
+    /// Extended wire size in bytes (with trailing `crop_right` and `crop_bottom`).
+    pub const EXTENDED_SIZE: usize = Self::SIZE + 2; // 13
 
     /// Encode to a heap-allocated `Vec` matching `Protocol.kt::decodeHelloPc`.
     pub fn encode(&self) -> Vec<u8> {
-        let mut buf = Vec::with_capacity(Self::SIZE);
+        let has_crop = self.crop_right > 0 || self.crop_bottom > 0;
+        let mut buf = Vec::with_capacity(if has_crop {
+            Self::EXTENDED_SIZE
+        } else {
+            Self::SIZE
+        });
         buf.push(self.protocol_version);
         buf.extend_from_slice(&self.width.to_be_bytes());
         buf.extend_from_slice(&self.height.to_be_bytes());
         buf.push(self.codec);
         buf.extend_from_slice(&self.bitrate_bps.to_be_bytes());
         buf.push(self.fps);
+        if has_crop {
+            buf.push(self.crop_right);
+            buf.push(self.crop_bottom);
+        }
         buf
     }
 
-    /// Decode the payload of a `MSG_HELLO_PC` frame.
+    /// Decode the payload of a `MSG_HELLO_PC` frame. Accepts either 11 bytes
+    /// (defaulting `crop_right = 0, crop_bottom = 0`) or 13 bytes.
     pub fn decode(payload: &[u8]) -> Result<Self, ProtocolError> {
-        if payload.len() != Self::SIZE {
+        if payload.len() != Self::SIZE && payload.len() != Self::EXTENDED_SIZE {
             return Err(ProtocolError::Malformed {
                 msg: MSG_HELLO_PC,
-                detail: "HELLO_PC must be 11 bytes",
+                detail: "HELLO_PC must be 11 or 13 bytes",
+            });
+        }
+        let width = u16::from_be_bytes([payload[1], payload[2]]);
+        let height = u16::from_be_bytes([payload[3], payload[4]]);
+        let (crop_right, crop_bottom) = if payload.len() == Self::EXTENDED_SIZE {
+            (payload[11], payload[12])
+        } else {
+            (0, 0)
+        };
+        if u16::from(crop_right) >= width || u16::from(crop_bottom) >= height {
+            return Err(ProtocolError::Malformed {
+                msg: MSG_HELLO_PC,
+                detail: "HELLO_PC crop exceeds frame dimensions",
             });
         }
         Ok(Self {
             protocol_version: payload[0],
-            width: u16::from_be_bytes([payload[1], payload[2]]),
-            height: u16::from_be_bytes([payload[3], payload[4]]),
+            width,
+            height,
             codec: payload[5],
             bitrate_bps: u32::from_be_bytes([payload[6], payload[7], payload[8], payload[9]]),
             fps: payload[10],
+            crop_right,
+            crop_bottom,
         })
     }
 }
@@ -963,10 +1000,74 @@ mod tests {
             codec: CODEC_HEVC,
             bitrate_bps: 50_000_000,
             fps: 60,
+            crop_right: 0,
+            crop_bottom: 0,
         };
         let bytes = h.encode();
         assert_eq!(bytes.len(), HelloPc::SIZE);
         assert_eq!(HelloPc::decode(&bytes).unwrap(), h);
+    }
+
+    #[test]
+    fn hello_pc_round_trip_with_crop() {
+        let h = HelloPc {
+            protocol_version: 0,
+            width: 2200,
+            height: 1392,
+            codec: CODEC_HEVC,
+            bitrate_bps: 50_000_000,
+            fps: 120,
+            crop_right: 6,
+            crop_bottom: 6,
+        };
+        let bytes = h.encode();
+        assert_eq!(bytes.len(), HelloPc::EXTENDED_SIZE);
+        assert_eq!(HelloPc::decode(&bytes).unwrap(), h);
+
+        // Legacy 11-byte payload defaults crop to (0, 0).
+        let legacy = HelloPc::decode(&bytes[..HelloPc::SIZE]).unwrap();
+        assert_eq!((legacy.crop_right, legacy.crop_bottom), (0, 0));
+    }
+
+    #[test]
+    fn hello_pc_rejects_invalid_length_or_crop() {
+        // Truncated 12-byte payload.
+        assert!(matches!(
+            HelloPc::decode(&[0u8; HelloPc::SIZE + 1]),
+            Err(ProtocolError::Malformed {
+                msg: MSG_HELLO_PC,
+                ..
+            })
+        ));
+
+        // Crop >= width or height.
+        let mut bad = HelloPc {
+            protocol_version: 0,
+            width: 16,
+            height: 16,
+            codec: CODEC_HEVC,
+            bitrate_bps: 1_000_000,
+            fps: 60,
+            crop_right: 16,
+            crop_bottom: 0,
+        }
+        .encode();
+        assert!(matches!(
+            HelloPc::decode(&bad),
+            Err(ProtocolError::Malformed {
+                msg: MSG_HELLO_PC,
+                ..
+            })
+        ));
+        bad[11] = 0;
+        bad[12] = 16;
+        assert!(matches!(
+            HelloPc::decode(&bad),
+            Err(ProtocolError::Malformed {
+                msg: MSG_HELLO_PC,
+                ..
+            })
+        ));
     }
 
     #[test]

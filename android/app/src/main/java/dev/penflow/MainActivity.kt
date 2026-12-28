@@ -79,8 +79,17 @@ class MainActivity : Activity() {
     private var lastClientState: PenflowClient.State = PenflowClient.State.Disconnected
 
     private var statusBarInsetTop = 0
-    private var lastSourceWidth = 0
-    private var lastSourceHeight = 0
+    private var hasWindowInsets = false
+
+    private data class LayoutSpec(
+        val encW: Int,
+        val encH: Int,
+        val cropRight: Int,
+        val cropBottom: Int,
+    )
+
+    private var lastLayoutSpec: LayoutSpec? = null
+    private var lastAppliedLayout: Triple<Rect, Int, Int>? = null
 
     private var previousInterruptionFilter: Int? = null
     private val mutedStreams = mutableListOf<Int>()
@@ -138,8 +147,11 @@ class MainActivity : Activity() {
         window.decorView.addOnLayoutChangeListener { v, l, t, r, b, oldL, oldT, oldR, oldB ->
             if (r - l != oldR - oldL || b - t != oldB - oldT) {
                 applyGestureExclusions(v)
-                if (lastSourceWidth > 0 && lastSourceHeight > 0) {
-                    applyContainLayout(lastSourceWidth, lastSourceHeight)
+                lastLayoutSpec?.let {
+                    applyContainLayout(it.encW, it.encH, it.cropRight, it.cropBottom)
+                }
+                if (r - l > 0 && b - t > 0 && ::client.isInitialized && client.isRunning) {
+                    client.updateDeviceCaps(detectDeviceCaps())
                 }
             }
         }
@@ -216,7 +228,11 @@ class MainActivity : Activity() {
         super.onStart()
         // Back within the grace period: the session never ended.
         client.cancelPendingDisconnect()
-        if (!client.isRunning) client.connect(detectDeviceCaps())
+        if (!client.isRunning) {
+            client.connect(detectDeviceCaps())
+        } else {
+            client.updateDeviceCaps(detectDeviceCaps())
+        }
     }
 
     override fun onResume() {
@@ -352,9 +368,9 @@ class MainActivity : Activity() {
             PenflowClient.State.Disconnected -> "disconnected"
             PenflowClient.State.Connecting -> "connecting…"
             is PenflowClient.State.Connected -> if (screenOff)
-                "pen only (${st.width}x${st.height} target)"
+                "pen only (${st.activeWidth}x${st.activeHeight} target)"
             else
-                "connected ${st.width}x${st.height}@${st.fps}"
+                "connected ${st.activeWidth}x${st.activeHeight}@${st.fps}"
             is PenflowClient.State.Error -> "error: ${st.message}"
         }
         if (st is PenflowClient.State.Connected) {
@@ -364,7 +380,7 @@ class MainActivity : Activity() {
             // aspects differ. SurfaceView resize is a no-op when GONE.
             // TODO: expose a "Mapping" setting in the GUI (aspect-fit /
             // stretch / custom rect) so power users can pick.
-            applyContainLayout(st.width, st.height)
+            applyContainLayout(st.width, st.height, st.cropRight, st.cropBottom)
         }
         syncAutoKioskLock(wasConnected, st)
     }
@@ -435,12 +451,21 @@ class MainActivity : Activity() {
     }
 
     private fun updateStatusBarInset(topInset: Int) {
-        if (topInset < 0 || topInset == statusBarInsetTop) return
-        statusBarInsetTop = topInset
-        rootView.setPadding(0, topInset, 0, 0)
-        applyGestureExclusions(window.decorView)
-        if (lastSourceWidth > 0 && lastSourceHeight > 0) {
-            applyContainLayout(lastSourceWidth, lastSourceHeight)
+        if (topInset < 0) return
+        val firstInsets = !hasWindowInsets
+        hasWindowInsets = true
+        val changed = topInset != statusBarInsetTop
+        if (!changed && !firstInsets) return
+        if (changed) {
+            statusBarInsetTop = topInset
+            rootView.setPadding(0, topInset, 0, 0)
+            applyGestureExclusions(window.decorView)
+            lastLayoutSpec?.let {
+                applyContainLayout(it.encW, it.encH, it.cropRight, it.cropBottom)
+            }
+        }
+        if (::client.isInitialized && client.isRunning) {
+            client.updateDeviceCaps(detectDeviceCaps())
         }
     }
 
@@ -757,10 +782,16 @@ class MainActivity : Activity() {
 
     /** Contain-fit the SurfaceView inside the usable area below the status bar.
      *  Posted to root so layout has finished — `Connected` can fire before `onLayout`. */
-    private fun applyContainLayout(sourceWidth: Int, sourceHeight: Int) {
-        if (sourceWidth <= 0 || sourceHeight <= 0) return
-        lastSourceWidth = sourceWidth
-        lastSourceHeight = sourceHeight
+    private fun applyContainLayout(
+        encodedWidth: Int,
+        encodedHeight: Int,
+        cropRight: Int = 0,
+        cropBottom: Int = 0,
+    ) {
+        val activeW = (encodedWidth - cropRight).coerceAtLeast(1)
+        val activeH = (encodedHeight - cropBottom).coerceAtLeast(1)
+        if (encodedWidth <= 0 || encodedHeight <= 0) return
+        lastLayoutSpec = LayoutSpec(encodedWidth, encodedHeight, cropRight, cropBottom)
         rootView.post {
             val padLeft = rootView.paddingLeft
             val padTop = rootView.paddingTop
@@ -770,25 +801,52 @@ class MainActivity : Activity() {
             val usableH = rootView.height - padTop - padBottom
             if (usableW <= 0 || usableH <= 0) return@post
 
-            // contain: smaller scale fits both axes inside the non-status-bar area.
-            val scale = minOf(usableW.toFloat() / sourceWidth, usableH.toFloat() / sourceHeight)
-            val rectW = (sourceWidth * scale).toInt().coerceAtLeast(1)
-            val rectH = (sourceHeight * scale).toInt().coerceAtLeast(1)
-            val left = rootView.left + padLeft + (usableW - rectW) / 2
-            val top = rootView.top + padTop + (usableH - rectH) / 2
+            // Fit the ACTIVE content inside the usable area below the status bar.
+            val scale = minOf(usableW.toFloat() / activeW, usableH.toFloat() / activeH)
+            val activeRectW = (activeW * scale).toInt().coerceAtLeast(1)
+            val activeRectH = (activeH * scale).toInt().coerceAtLeast(1)
+            val marginLeft = (usableW - activeRectW) / 2
+            val marginTop = (usableH - activeRectH) / 2
 
-            val newRect = Rect(left, top, left + rectW, top + rectH)
-            if (newRect == activeRect) return@post
+            val surfaceW = kotlin.math.round(activeRectW.toDouble() * encodedWidth / activeW)
+                .toInt().coerceAtLeast(activeRectW)
+            val surfaceH = kotlin.math.round(activeRectH.toDouble() * encodedHeight / activeH)
+                .toInt().coerceAtLeast(activeRectH)
+
+            val newRect = Rect(
+                rootView.left + padLeft + marginLeft,
+                rootView.top + padTop + marginTop,
+                rootView.left + padLeft + marginLeft + activeRectW,
+                rootView.top + padTop + marginTop + activeRectH,
+            )
+            val layoutKey = Triple(newRect, surfaceW, surfaceH)
+            if (layoutKey == lastAppliedLayout) return@post
+            lastAppliedLayout = layoutKey
             activeRect = newRect
 
             val lp = surfaceView.layoutParams as? FrameLayout.LayoutParams
-                ?: FrameLayout.LayoutParams(rectW, rectH)
-            lp.width = rectW
-            lp.height = rectH
-            lp.gravity = Gravity.CENTER
+                ?: FrameLayout.LayoutParams(surfaceW, surfaceH)
+            lp.width = surfaceW
+            lp.height = surfaceH
+            // Anchor TOP|START (not CENTER) so all padding stays on the right/bottom.
+            lp.gravity = Gravity.TOP or Gravity.START
+            lp.leftMargin = marginLeft
+            lp.topMargin = marginTop
             surfaceView.layoutParams = lp
 
-            Log.i(TAG, "contain layout: usable=${usableW}x${usableH} topInset=$padTop source=${sourceWidth}x${sourceHeight} active=$activeRect")
+            // Hardware-crop the padded overhang in SurfaceFlinger.
+            surfaceView.clipBounds = if (cropRight > 0 || cropBottom > 0) {
+                Rect(0, 0, activeRectW, activeRectH)
+            } else {
+                null
+            }
+
+            Log.i(
+                TAG,
+                "contain layout: usable=${usableW}x${usableH} active=${activeW}x${activeH} " +
+                    "enc=${encodedWidth}x${encodedHeight} crop=${cropRight}x${cropBottom} " +
+                    "surface=${surfaceW}x${surfaceH} activeRect=$activeRect",
+            )
         }
     }
 
@@ -805,17 +863,30 @@ class MainActivity : Activity() {
             val bounds = windowManager.maximumWindowMetrics.bounds
             displayWidth = bounds.width()
             displayHeight = bounds.height()
-            topInsetPx = windowManager.currentWindowMetrics.windowInsets
-                .getInsetsIgnoringVisibility(WindowInsets.Type.statusBars())
-                .top
+            val liveTop = if (hasWindowInsets) {
+                statusBarInsetTop
+            } else {
+                window.decorView.rootWindowInsets
+                    ?.getInsetsIgnoringVisibility(WindowInsets.Type.statusBars())
+                    ?.top
+                    ?: windowManager.currentWindowMetrics.windowInsets
+                        .getInsetsIgnoringVisibility(WindowInsets.Type.statusBars())
+                        .top
+            }
+            topInsetPx = liveTop.coerceAtLeast(0)
         } else {
             val size = Point()
             @Suppress("DEPRECATION")
             windowManager.defaultDisplay.getRealSize(size)
             displayWidth = size.x
             displayHeight = size.y
-            @Suppress("DEPRECATION")
-            topInsetPx = window.decorView.rootWindowInsets?.stableInsetTop ?: statusBarInsetTop
+            val liveTop = if (hasWindowInsets) {
+                statusBarInsetTop
+            } else {
+                @Suppress("DEPRECATION")
+                window.decorView.rootWindowInsets?.stableInsetTop ?: statusBarInsetTop
+            }
+            topInsetPx = liveTop.coerceAtLeast(0)
         }
 
         // Defaults match Wacom Pro Pen 3 specs. Android InputDevice

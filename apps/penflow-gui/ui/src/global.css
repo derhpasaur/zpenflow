@@ -17,6 +17,8 @@
     --pf-icon-idle-bg: #393939;
     --pf-backdrop-bg: #111111;
     --pf-dialog-bg: #303030;
+    --pf-infobar-bg: #303030;
+    --pf-infobar-border: #484848;
     --pf-pause-bg: #f3f3f3;
     --pf-pause-bg-hover: #e6e6e6;
     --pf-pause-bg-active: #dadada;
@@ -59,6 +61,8 @@
     --pf-icon-idle-bg: #ededed;
     --pf-backdrop-bg: #a5a5a5;
     --pf-dialog-bg: #ffffff;
+    --pf-infobar-bg: #ffffff;
+    --pf-infobar-border: #d4d4d4;
     --pf-pause-bg: #1b1b1b;
     --pf-pause-bg-hover: #2d2d2d;
     --pf-pause-bg-active: #3a3a3a;

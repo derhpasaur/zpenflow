@@ -51,7 +51,7 @@ pub fn parse_binding(spec: &str) -> Result<Binding, String> {
     let keys = || -> Result<Vec<VIRTUAL_KEY>, String> { arg.split('+').map(parse_key).collect() };
     Ok(match kind.to_ascii_lowercase().as_str() {
         "none" => Binding::None,
-        "eraser" => Binding::EraserToggle,
+        "eraser" => Binding::Eraser,
         "barrel" => Binding::Barrel,
         "hold" => Binding::Shortcut {
             keys: keys()?,

@@ -26,6 +26,7 @@ use std::time::{Duration, Instant};
 
 use windows::core::w;
 use windows::Win32::Foundation::HANDLE;
+use windows::Win32::Graphics::Direct3D11::{ID3D11Texture2D, D3D11_BOX};
 use windows::Win32::System::Threading::{
     AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW, GetCurrentThread,
     SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL,
@@ -81,6 +82,10 @@ pub struct PipelineConfig {
     pub width: u32,
     /// Encode / keepalive height (pixels).
     pub height: u32,
+    /// Active (visible desktop) width inside the keepalive (<= `width`).
+    pub active_width: u32,
+    /// Active (visible desktop) height inside the keepalive (<= `height`).
+    pub active_height: u32,
     /// Expected captured frame width (pixels). May exceed `width` when downscaling.
     pub capture_width: u32,
     /// Expected captured frame height (pixels). May exceed `height` when downscaling.
@@ -122,6 +127,8 @@ impl Default for PipelineConfig {
         Self {
             width: 2560,
             height: 1440,
+            active_width: 2560,
+            active_height: 1440,
             capture_width: 2560,
             capture_height: 1440,
             fps: 60,
@@ -188,8 +195,8 @@ impl Pipeline {
             &keepalive,
             cfg.capture_width,
             cfg.capture_height,
-            cfg.width,
-            cfg.height,
+            cfg.active_width,
+            cfg.active_height,
         ) {
             Ok(b) => Some(b),
             Err(e) => {
@@ -208,8 +215,16 @@ impl Pipeline {
         // path and the blitter goes unused. Build it eagerly so we surface
         // shader-compile failures at session start rather than mid-stream when
         // HDR switches on — and fail fast here if downscaling is required.
-        let cfg_needs_scale = (cfg.capture_width, cfg.capture_height) != (cfg.width, cfg.height);
-        let tonemap_blitter = match TonemapBlitter::new(&ctx, &keepalive, cfg.width, cfg.height) {
+        let cfg_needs_scale =
+            (cfg.capture_width, cfg.capture_height) != (cfg.active_width, cfg.active_height);
+        let tonemap_blitter = match TonemapBlitter::new(
+            &ctx,
+            &keepalive,
+            cfg.active_width,
+            cfg.active_height,
+            cfg.width,
+            cfg.height,
+        ) {
             Ok(b) => {
                 // Push the user's "SDR content brightness" slider value
                 // into the shader cbuffer. Without this, scRGB inputs
@@ -510,7 +525,9 @@ impl LoopState {
                 }
                 let dda_format = texture_format(frame.texture());
                 let needs_tonemap = !is_bgra8(dda_format);
-                let needs_scale = (fw, fh) != (self.cfg.width, self.cfg.height);
+                let needs_scale = (fw, fh) != (self.cfg.active_width, self.cfg.active_height);
+                let needs_pad = (self.cfg.active_width, self.cfg.active_height)
+                    != (self.cfg.width, self.cfg.height);
                 if needs_tonemap || needs_scale {
                     if let Some(blitter) = self.tonemap_blitter.as_ref() {
                         log_format_change_once(
@@ -519,7 +536,7 @@ impl LoopState {
                             needs_scale,
                             true,
                             (fw, fh),
-                            (self.cfg.width, self.cfg.height),
+                            (self.cfg.active_width, self.cfg.active_height),
                         );
                         if let Err(e) = blitter.convert(&self.ctx, frame.texture(), dda_format) {
                             if needs_scale {
@@ -534,10 +551,22 @@ impl LoopState {
                                  falling back to CopyResource (will be black)",
                                 dda_format.0
                             );
-                            unsafe {
-                                self.ctx
-                                    .immediate_context
-                                    .CopyResource(&self.keepalive, frame.texture());
+                            if needs_pad {
+                                copy_padded_bgra(
+                                    &self.ctx,
+                                    frame.texture(),
+                                    &self.keepalive,
+                                    self.cfg.active_width,
+                                    self.cfg.active_height,
+                                    self.cfg.width,
+                                    self.cfg.height,
+                                );
+                            } else {
+                                unsafe {
+                                    self.ctx
+                                        .immediate_context
+                                        .CopyResource(&self.keepalive, frame.texture());
+                                }
                             }
                         }
                     } else if needs_scale {
@@ -556,12 +585,24 @@ impl LoopState {
                             false,
                             false,
                             (fw, fh),
-                            (self.cfg.width, self.cfg.height),
+                            (self.cfg.active_width, self.cfg.active_height),
                         );
-                        unsafe {
-                            self.ctx
-                                .immediate_context
-                                .CopyResource(&self.keepalive, frame.texture());
+                        if needs_pad {
+                            copy_padded_bgra(
+                                &self.ctx,
+                                frame.texture(),
+                                &self.keepalive,
+                                self.cfg.active_width,
+                                self.cfg.active_height,
+                                self.cfg.width,
+                                self.cfg.height,
+                            );
+                        } else {
+                            unsafe {
+                                self.ctx
+                                    .immediate_context
+                                    .CopyResource(&self.keepalive, frame.texture());
+                            }
                         }
                     }
                 } else {
@@ -573,12 +614,24 @@ impl LoopState {
                         false,
                         self.tonemap_blitter.is_some(),
                         (fw, fh),
-                        (self.cfg.width, self.cfg.height),
+                        (self.cfg.active_width, self.cfg.active_height),
                     );
-                    unsafe {
-                        self.ctx
-                            .immediate_context
-                            .CopyResource(&self.keepalive, frame.texture());
+                    if needs_pad {
+                        copy_padded_bgra(
+                            &self.ctx,
+                            frame.texture(),
+                            &self.keepalive,
+                            self.cfg.active_width,
+                            self.cfg.active_height,
+                            self.cfg.width,
+                            self.cfg.height,
+                        );
+                    } else {
+                        unsafe {
+                            self.ctx
+                                .immediate_context
+                                .CopyResource(&self.keepalive, frame.texture());
+                        }
                     }
                 }
                 self.has_real_frame = true;
@@ -740,6 +793,66 @@ fn texture_size(tex: &windows::Win32::Graphics::Direct3D11::ID3D11Texture2D) -> 
     (desc.Width, desc.Height)
 }
 
+/// Copy a 1:1 SDR BGRA8 frame (`active_w × active_h`) into the top-left of a
+/// mod-8 padded keepalive (`encode_w × encode_h`) and edge-clamp the right and
+/// bottom strips using disjoint 1 px `CopySubresourceRegion` blits.
+fn copy_padded_bgra(
+    ctx: &D3d11Context,
+    src: &ID3D11Texture2D,
+    dst: &ID3D11Texture2D,
+    active_w: u32,
+    active_h: u32,
+    encode_w: u32,
+    encode_h: u32,
+) {
+    if active_w == 0 || active_h == 0 {
+        return;
+    }
+    unsafe {
+        let ic = &ctx.immediate_context;
+        // 1. Active frame -> (0, 0).
+        let active_box = D3D11_BOX {
+            left: 0,
+            top: 0,
+            front: 0,
+            right: active_w,
+            bottom: active_h,
+            back: 1,
+        };
+        ic.CopySubresourceRegion(dst, 0, 0, 0, 0, src, 0, Some(&active_box));
+        // 2. Right padding: replicate last active column (src -> dst).
+        if encode_w > active_w {
+            let col_box = D3D11_BOX {
+                left: active_w - 1,
+                top: 0,
+                front: 0,
+                right: active_w,
+                bottom: active_h,
+                back: 1,
+            };
+            for x in active_w..encode_w {
+                ic.CopySubresourceRegion(dst, 0, x, 0, 0, src, 0, Some(&col_box));
+            }
+        }
+        // 3. Bottom padding: replicate last active row across full encode_w
+        //    (dst -> dst with strictly disjoint boxes, which also fills the
+        //    bottom-right corner).
+        if encode_h > active_h {
+            let row_box = D3D11_BOX {
+                left: 0,
+                top: active_h - 1,
+                front: 0,
+                right: encode_w,
+                bottom: active_h,
+                back: 1,
+            };
+            for y in active_h..encode_h {
+                ic.CopySubresourceRegion(dst, 0, 0, y, 0, dst, 0, Some(&row_box));
+            }
+        }
+    }
+}
+
 /// Read just the texture's DXGI format. Used by the pipeline tick to
 /// route between the same-size BGRA `CopyResource` fast path and
 /// `TonemapBlitter` (HDR / non-BGRA8 / downscaling).
@@ -839,6 +952,8 @@ mod tests {
         let cfg = PipelineConfig {
             width,
             height,
+            active_width: width,
+            active_height: height,
             capture_width: width,
             capture_height: height,
             fps: 60,

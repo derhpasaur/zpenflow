@@ -131,9 +131,11 @@ impl CursorBlitter {
     /// Build a blitter pointed at `target` (the pipeline's BGRA keepalive).
     /// `source_w`/`source_h` are the capture-space dimensions (the coordinate
     /// system DDA reports cursor positions and shapes in). `target_w`/`target_h`
-    /// MUST match `target`'s actual dimensions (the encode keepalive). When
-    /// `source != target`, NDC projection in capture space scales both cursor
-    /// position and sprite size accurately into the target viewport.
+    /// are the active desktop region dimensions inside `target` (which may be
+    /// smaller than `target` when mod-8 right/bottom padding is enabled), so
+    /// NDC projection lands strictly in `[0, active_w) × [0, active_h)` and
+    /// the hardware viewport clips cursor pixels out of the padded strip. When
+    /// `source != target`, bilinear sampling scales cursor sprites accurately.
     pub fn new(
         ctx: &D3d11Context,
         target: &ID3D11Texture2D,

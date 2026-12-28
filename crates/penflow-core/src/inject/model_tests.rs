@@ -493,7 +493,7 @@ fn sink_failure_does_not_desync_button_state() {
 fn eraser_flush_reintroduces_pointer() {
     let mut m = model_with(
         PenBackendKind::SyntheticPointer,
-        profile(Binding::EraserToggle, Binding::None, Binding::None),
+        profile(Binding::Eraser, Binding::None, Binding::None),
     );
     run(&mut m, &[hover(0, 0, 0), down(0, 0, 0)]);
     let f = pen_frames(&m.pen(&moved(1, 1, 1))); // hold eraser mid-stroke
@@ -672,7 +672,7 @@ fn rejected_touch_batch_is_retried_as_down() {
 fn vmulti_hold_to_erase_only_erases_on_tip_contact() {
     let mut m = model_with(
         PenBackendKind::VMulti,
-        profile(Binding::EraserToggle, Binding::None, Binding::None),
+        profile(Binding::Eraser, Binding::None, Binding::None),
     );
 
     // 1. Hover with barrel_1 held: inverted only, no eraser or tip contact.
@@ -711,7 +711,7 @@ fn vmulti_hold_to_erase_only_erases_on_tip_contact() {
 fn vmulti_mid_stroke_eraser_press_and_release_emit_hover_transition() {
     let mut m = model_with(
         PenBackendKind::VMulti,
-        profile(Binding::EraserToggle, Binding::None, Binding::None),
+        profile(Binding::Eraser, Binding::None, Binding::None),
     );
 
     // Begin a normal drawing stroke.
@@ -763,7 +763,7 @@ fn vmulti_mid_stroke_eraser_press_and_release_emit_hover_transition() {
 fn synthetic_pointer_hold_to_erase_clears_on_release() {
     let mut m = model_with(
         PenBackendKind::SyntheticPointer,
-        profile(Binding::EraserToggle, Binding::None, Binding::None),
+        profile(Binding::Eraser, Binding::None, Binding::None),
     );
 
     let f = pen_frames(&m.pen(&hover(0, 0, 1)));
@@ -791,7 +791,7 @@ fn synthetic_pointer_hold_to_erase_clears_on_release() {
 fn leaving_proximity_clears_held_eraser() {
     let mut m = model_with_real_leave(
         PenBackendKind::VMulti,
-        profile(Binding::EraserToggle, Binding::None, Binding::None),
+        profile(Binding::Eraser, Binding::None, Binding::None),
     );
 
     let r = vmulti_reports(&run(&mut m, &[hover(0, 0, 1), leave(0, 0, 1)]));
@@ -813,7 +813,7 @@ fn leaving_proximity_clears_held_eraser() {
 fn vmulti_barrel_binding_asserts_hid_barrel_on_hover_and_contact() {
     let mut m = model_with_real_leave(
         PenBackendKind::VMulti,
-        profile(Binding::Barrel, Binding::EraserToggle, Binding::None),
+        profile(Binding::Barrel, Binding::Eraser, Binding::None),
     );
 
     // 1. Hover with barrel_1 held: barrel=true, no tip/eraser/invert, no SendInput actions.
@@ -873,14 +873,14 @@ fn synthetic_pointer_barrel_binding_sets_second_button_flag() {
     assert!(!has(f[0].flags, POINTER_FLAG_SECONDBUTTON));
 }
 
-/// Pressing or releasing `EraserToggle` while already hovering on VMulti emits
+/// Pressing or releasing `Eraser` while already hovering on VMulti emits
 /// an out-of-range flush frame before re-entering proximity with the new
 /// `inverted` state so Windows Ink switches the cursor during hover.
 #[test]
-fn vmulti_hover_eraser_toggle_emits_proximity_flush_on_press_and_release() {
+fn vmulti_hover_eraser_emits_proximity_flush_on_press_and_release() {
     let mut m = model_with(
         PenBackendKind::VMulti,
-        profile(Binding::EraserToggle, Binding::None, Binding::None),
+        profile(Binding::Eraser, Binding::None, Binding::None),
     );
 
     // 1. Enter proximity in normal hover.

@@ -98,12 +98,15 @@ pub struct StartRequest {
     /// rounds both axes to even pixels). `None` or a `0` dimension = native
     /// capture size.
     pub max_encode_size: Option<(u32, u32)>,
+    /// Pad active encode dimensions up to multiples of 8 and report crop.
+    pub pad_mod8: bool,
 }
 
 /// What the worker reports once its engine runs.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Started {
     pub frame_size: (u32, u32),
+    pub crop: (u8, u8),
     pub rotation_degrees: u32,
     pub codec: Codec,
     /// The route the worker uses, as `Engine::route` reports it.
@@ -244,6 +247,7 @@ impl StartRequest {
             }
             None => b.push(0),
         }
+        b.push(self.pad_mod8 as u8);
         b
     }
 
@@ -267,6 +271,16 @@ impl StartRequest {
                 ));
             }
         };
+        let pad_mod8 = match c.u8()? {
+            0 => false,
+            1 => true,
+            other => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("invalid pad_mod8 flag {other}"),
+                ));
+            }
+        };
         Ok(Self {
             display,
             codecs,
@@ -274,6 +288,7 @@ impl StartRequest {
             fps,
             since_epoch,
             max_encode_size,
+            pad_mod8,
         })
     }
 }
@@ -286,6 +301,8 @@ impl Started {
         b.extend_from_slice(&self.rotation_degrees.to_le_bytes());
         b.push(codec_byte(self.codec));
         put_str(&mut b, &self.route);
+        b.push(self.crop.0);
+        b.push(self.crop.1);
         b
     }
 
@@ -296,6 +313,7 @@ impl Started {
             rotation_degrees: c.u32()?,
             codec: codec_of(c.u8()?)?,
             route: c.str()?,
+            crop: (c.u8()?, c.u8()?),
         })
     }
 }
@@ -552,6 +570,7 @@ pub fn run_worker() -> i32 {
         .fps(request.fps)
         .pts_epoch(epoch)
         .max_encode_size(request.max_encode_size)
+        .pad_mod8(request.pad_mod8)
         .in_process_only()
         .start()
     {
@@ -560,6 +579,7 @@ pub fn run_worker() -> i32 {
     };
     let started = Started {
         frame_size: engine.frame_size(),
+        crop: engine.crop(),
         rotation_degrees: engine.frame_rotation_degrees(),
         codec: engine.codec(),
         route: engine.route().to_string(),
@@ -626,11 +646,13 @@ mod tests {
             fps: 120,
             since_epoch: Duration::from_millis(1234),
             max_encode_size: Some((1920, 1200)),
+            pad_mod8: true,
         };
         assert_eq!(StartRequest::decode(&req.encode()).unwrap(), req);
 
         let req_native = StartRequest {
             max_encode_size: None,
+            pad_mod8: false,
             ..req
         };
         assert_eq!(
@@ -638,16 +660,22 @@ mod tests {
             req_native
         );
 
-        let mut bad_tag = req_native.encode();
-        *bad_tag.last_mut().unwrap() = 2;
-        assert!(StartRequest::decode(&bad_tag).is_err());
+        let mut bad_max_tag = req_native.encode();
+        let tag_idx = bad_max_tag.len() - 2;
+        bad_max_tag[tag_idx] = 2;
+        assert!(StartRequest::decode(&bad_max_tag).is_err());
+
+        let mut bad_pad_flag = req_native.encode();
+        *bad_pad_flag.last_mut().unwrap() = 2;
+        assert!(StartRequest::decode(&bad_pad_flag).is_err());
 
         let mut truncated = req_native.encode();
-        *truncated.last_mut().unwrap() = 1;
+        truncated[tag_idx] = 1;
         assert!(StartRequest::decode(&truncated).is_err());
 
         let st = Started {
             frame_size: (2880, 1800),
+            crop: (6, 6),
             rotation_degrees: 90,
             codec: Codec::H264,
             route: "desktop duplication on Intel(R) HD Graphics 530, H264".into(),

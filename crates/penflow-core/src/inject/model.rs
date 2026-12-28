@@ -326,7 +326,7 @@ impl InputModel {
         let eraser_held = sample.in_range
             && (0u8..3).any(|slot| {
                 (self.last_pen_buttons & (1 << slot)) != 0
-                    && matches!(self.binding(slot), Binding::EraserToggle)
+                    && matches!(self.binding(slot), Binding::Eraser)
             });
         let effective_eraser = sample.eraser || eraser_held;
 
@@ -606,7 +606,7 @@ impl InputModel {
             let mask = 1u8 << slot;
             if pressed_now & mask != 0 {
                 match self.binding(slot).clone() {
-                    Binding::None | Binding::EraserToggle | Binding::Barrel => {}
+                    Binding::None | Binding::Eraser | Binding::Barrel => {}
                     Binding::Shortcut {
                         keys,
                         mode: TriggerMode::Tap,
@@ -713,7 +713,7 @@ fn profile_binding(profile: &PenButtonProfile, slot: u8) -> &Binding {
 fn same_binding(a: &Binding, b: &Binding) -> bool {
     match (a, b) {
         (Binding::None, Binding::None)
-        | (Binding::EraserToggle, Binding::EraserToggle)
+        | (Binding::Eraser, Binding::Eraser)
         | (Binding::Barrel, Binding::Barrel) => true,
         (Binding::Shortcut { keys: ak, mode: am }, Binding::Shortcut { keys: bk, mode: bm }) => {
             ak == bk

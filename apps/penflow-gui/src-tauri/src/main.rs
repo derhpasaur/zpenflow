@@ -306,6 +306,28 @@ fn plan_os_sync(prev: &Settings, new: &Settings) -> OsSyncPlan {
     }
 }
 
+/// Merge a full settings snapshot from the webview onto the current
+/// authoritative settings, preserving `topology` (which is mutated
+/// exclusively via `set_topology` and external Windows CCD / Win+P sync).
+fn merge_webview_settings(cur: &Settings, incoming: &Settings) -> Settings {
+    let mut merged = incoming.clone();
+    merged.topology = cur.topology;
+    merged
+}
+
+/// Whether changing `cur` to `new` alters a session-scoped field that
+/// requires restarting an idle `Listening` service (mirrors
+/// `sessionParamsSignature` in `App.jsx`).
+fn needs_idle_restart(cur: &Settings, new: &Settings) -> bool {
+    cur.vdd_resolution != new.vdd_resolution
+        || cur.duplicate_resolution != new.duplicate_resolution
+        || cur.target_monitor != new.target_monitor
+        || cur.bitrate_bps != new.bitrate_bps
+        || cur.fps != new.fps
+        || cur.codec != new.codec
+        || cur.hud_enabled != new.hud_enabled
+}
+
 /// Runs off the UI thread: creating or deleting the admin task can wait
 /// on a UAC prompt. The OS side effects go first, so a failure (UAC
 /// declined) leaves the saved settings matching what the OS does.
@@ -317,57 +339,50 @@ async fn save_settings(
 ) -> Result<(), String> {
     settings::validate(&new)?;
     let _save_guard = state.save_lock.lock().await;
-    let os_plan = {
+    let (merged, os_plan) = {
         let cur = state.settings.read().expect("settings poisoned");
-        plan_os_sync(&cur, &new)
+        let merged = merge_webview_settings(&cur, &new);
+        let plan = plan_os_sync(&cur, &merged);
+        (merged, plan)
     };
-    let saved = new.clone();
-    tokio::task::spawn_blocking(move || {
-        apply_os_settings(&saved, os_plan)?;
-        settings::save(&saved).map_err(|e| e.to_string())
-    })
-    .await
-    .map_err(|e| format!("join error: {e}"))??;
+    let settings_cell = Arc::clone(&state.settings);
+    let (committed, old_language, old_theme, live_touch_changed, idle_restart_needed) =
+        tokio::task::spawn_blocking(move || -> Result<_, String> {
+            apply_os_settings(&merged, os_plan)?;
+            settings::save_and_commit(
+                &settings_cell,
+                |cur| merge_webview_settings(cur, &merged),
+                |cur, to_disk| {
+                    let idle_restart = needs_idle_restart(cur, &to_disk);
+                    let touch_changed = cur.disable_touch != to_disk.disable_touch;
+                    let old_lang = cur.language;
+                    let old_theme = cur.theme;
+                    // Re-preserve `cur.topology` in case a Win+P `TopologyChanged`
+                    // arrived while the file write was in flight.
+                    let next = merge_webview_settings(cur, &to_disk);
+                    *cur = next.clone();
+                    (next, old_lang, old_theme, touch_changed, idle_restart)
+                },
+            )
+            .map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| format!("join error: {e}"))??;
 
-    let (old_language, old_theme, live_topology_changed, live_touch_changed, idle_restart_needed) = {
-        let mut cur = state.settings.write().expect("settings poisoned");
-        let idle_restart = cur.vdd_resolution != new.vdd_resolution
-            || cur.duplicate_resolution != new.duplicate_resolution
-            || cur.target_monitor != new.target_monitor
-            || cur.bitrate_bps != new.bitrate_bps
-            || cur.fps != new.fps
-            || cur.codec != new.codec
-            || cur.hud_enabled != new.hud_enabled;
-        let topo_changed = cur.topology != new.topology;
-        let touch_changed = cur.disable_touch != new.disable_touch;
-        let old_lang = cur.language;
-        let old_theme = cur.theme;
-        *cur = new.clone();
-        (
-            old_lang,
-            old_theme,
-            topo_changed,
-            touch_changed,
-            idle_restart,
-        )
-    };
     state
         .service
-        .update_pressure_curve(new.pressure_curve.to_core());
+        .update_pressure_curve(committed.pressure_curve.to_core());
     state
         .service
-        .update_pen_profile(crate::service::build_pen_profile(&new));
-    if live_topology_changed {
-        state.service.update_topology(new.topology);
-    }
+        .update_pen_profile(crate::service::build_pen_profile(&committed));
     if live_touch_changed {
-        state.service.update_disable_touch(new.disable_touch);
+        state.service.update_disable_touch(committed.disable_touch);
     }
     drop(_save_guard);
 
-    if new.language != old_language {
+    if committed.language != old_language {
         let app_for_tray = app.clone();
-        let is_zh = new.language.is_chinese();
+        let is_zh = committed.language.is_chinese();
         let _ = app.run_on_main_thread(move || {
             if let Some(items) = app_for_tray.try_state::<TrayItems>() {
                 let (show, quit) = tray_labels(is_zh);
@@ -376,9 +391,9 @@ async fn save_settings(
             }
         });
     }
-    if new.theme != old_theme {
+    if committed.theme != old_theme {
         let app_for_theme = app.clone();
-        let next_theme = new.theme;
+        let next_theme = committed.theme;
         let _ = app.run_on_main_thread(move || {
             if let Some(window) = app_for_theme.get_webview_window("main") {
                 let st = app_for_theme.state::<AppState>();
@@ -394,6 +409,43 @@ async fn save_settings(
         state.service.stop().await;
         state.service.start().await;
     }
+    Ok(())
+}
+
+/// Persist and live-push a display topology switch without racing
+/// full-settings saves. Neither OS side effects (`OsSyncPlan`) nor an idle
+/// `Listening` restart are needed: `Session::run` resolves the latest
+/// `topology_watch` value on connect, and active sessions switch live.
+#[tauri::command]
+async fn set_topology(
+    mode: settings::TopologyMode,
+    state: tauri::State<'_, AppState>,
+) -> Result<(), String> {
+    let _save_guard = state.save_lock.lock().await;
+    {
+        let cur = state.settings.read().expect("settings poisoned");
+        if cur.topology == mode {
+            return Ok(());
+        }
+    }
+    let settings_cell = Arc::clone(&state.settings);
+    tokio::task::spawn_blocking(move || {
+        settings::save_and_commit(
+            &settings_cell,
+            |cur| {
+                let mut next = cur.clone();
+                next.topology = mode;
+                next
+            },
+            |cur, _| {
+                cur.topology = mode;
+            },
+        )
+        .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("join error: {e}"))??;
+    state.service.update_topology(mode);
     Ok(())
 }
 
@@ -1000,6 +1052,7 @@ fn main() -> std::process::ExitCode {
         .invoke_handler(tauri::generate_handler![
             get_settings,
             save_settings,
+            set_topology,
             preview_pressure_curve,
             preview_tilt_sensitivity,
             get_status,
@@ -1134,6 +1187,101 @@ mod autostart_tests {
                 sync_vdd_xml: true,
             }
         );
+    }
+
+    #[test]
+    fn merge_webview_settings_preserves_authoritative_topology() {
+        let mut cur = Settings::default();
+        cur.topology = crate::settings::TopologyMode::Duplicate;
+        cur.bitrate_bps = 20_000_000;
+
+        // Stale webview snapshot still carrying Extend while editing bitrate + touch.
+        let mut incoming = Settings::default();
+        incoming.topology = crate::settings::TopologyMode::Extend;
+        incoming.bitrate_bps = 35_000_000;
+        incoming.disable_touch = true;
+
+        let merged = merge_webview_settings(&cur, &incoming);
+        assert_eq!(merged.topology, crate::settings::TopologyMode::Duplicate);
+        assert_eq!(merged.bitrate_bps, 35_000_000);
+        assert!(merged.disable_touch);
+    }
+
+    use crate::settings::DuplicateResolution;
+    #[test]
+    fn needs_idle_restart_tracks_session_scoped_fields() {
+        let base = Settings::default();
+        assert!(!needs_idle_restart(&base, &base));
+
+        // Live-updated, OS-only, and UI-only fields must not restart the service.
+        let mut live_or_ui = base.clone();
+        live_or_ui.topology = crate::settings::TopologyMode::Duplicate;
+        live_or_ui.disable_touch = true;
+        live_or_ui.autostart = true;
+        live_or_ui.run_as_admin = true;
+        live_or_ui.language = crate::settings::Language::Zh;
+        live_or_ui.theme = ThemePreference::Dark;
+        live_or_ui.tilt_sensitivity = 1.5;
+        live_or_ui.pressure_curve.x1 = 0.4;
+        live_or_ui.bindings.button_0 = crate::settings::Binding::Barrel;
+        live_or_ui.macros = vec![crate::settings::MacroDefinition {
+            id: "m1".into(),
+            name: "Undo".into(),
+            steps: Vec::new(),
+        }];
+        assert!(!needs_idle_restart(&base, &live_or_ui));
+
+        // Each session-scoped field triggers an idle restart.
+        let cases: [(&str, fn(&mut Settings)); 9] = [
+            ("vdd_resolution.width", |s| s.vdd_resolution.width = 1920),
+            ("vdd_resolution.height", |s| s.vdd_resolution.height = 1080),
+            ("duplicate_resolution -> Native", |s| {
+                s.duplicate_resolution = DuplicateResolution::Native;
+            }),
+            ("duplicate_resolution -> Fixed", |s| {
+                s.duplicate_resolution = DuplicateResolution::Fixed {
+                    width: 1920,
+                    height: 1200,
+                };
+            }),
+            ("target_monitor", |s| {
+                s.target_monitor = Some(r"\\.\DISPLAY2".into())
+            }),
+            ("bitrate_bps", |s| s.bitrate_bps = 25_000_000),
+            ("fps", |s| s.fps = 60),
+            ("codec", |s| s.codec = crate::settings::SettingsCodec::H264),
+            ("hud_enabled", |s| s.hud_enabled = !s.hud_enabled),
+        ];
+        for (name, mutate) in cases {
+            let mut next = base.clone();
+            mutate(&mut next);
+            assert!(
+                needs_idle_restart(&base, &next),
+                "{name} change should require an idle restart"
+            );
+        }
+
+        // Changes to width or height within Fixed also trigger a restart.
+        let fixed_base = Settings {
+            duplicate_resolution: DuplicateResolution::Fixed {
+                width: 1920,
+                height: 1200,
+            },
+            ..base
+        };
+        let mut fixed_w = fixed_base.clone();
+        fixed_w.duplicate_resolution = DuplicateResolution::Fixed {
+            width: 1280,
+            height: 1200,
+        };
+        assert!(needs_idle_restart(&fixed_base, &fixed_w));
+
+        let mut fixed_h = fixed_base.clone();
+        fixed_h.duplicate_resolution = DuplicateResolution::Fixed {
+            width: 1920,
+            height: 800,
+        };
+        assert!(needs_idle_restart(&fixed_base, &fixed_h));
     }
 }
 

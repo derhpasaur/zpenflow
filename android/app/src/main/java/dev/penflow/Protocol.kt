@@ -204,8 +204,13 @@ object Protocol {
         val height: Int,
         val codec: Byte,
         val bitrate: Int,
-        val fps: Int
-    )
+        val fps: Int,
+        val cropRight: Int = 0,
+        val cropBottom: Int = 0,
+    ) {
+        val activeWidth: Int get() = (width - cropRight).coerceAtLeast(1)
+        val activeHeight: Int get() = (height - cropBottom).coerceAtLeast(1)
+    }
 
     /** Lenient on trailing bytes (`>= 11`) for forward compatibility; rejects
      *  truncated payloads, unknown codecs, and zero dimensions/fps. */
@@ -220,7 +225,19 @@ object Protocol {
         val codec = buf.get()
         val bitrate = buf.int
         val fps = buf.get().toInt() and 0xFF
+        val cropRight: Int
+        val cropBottom: Int
+        if (buf.remaining() >= 2) {
+            cropRight = buf.get().toInt() and 0xFF
+            cropBottom = buf.get().toInt() and 0xFF
+        } else {
+            cropRight = 0
+            cropBottom = 0
+        }
         require(width > 0 && height > 0) { "HELLO_PC invalid dimensions: ${width}x${height}" }
+        require(cropRight < width && cropBottom < height) {
+            "HELLO_PC invalid crop: ${cropRight}x${cropBottom} for ${width}x${height}"
+        }
         require(fps > 0) { "HELLO_PC invalid fps: $fps" }
         require(codec == CODEC_H264 || codec == CODEC_HEVC || codec == CODEC_AV1) {
             "HELLO_PC unknown codec: $codec"
@@ -231,7 +248,9 @@ object Protocol {
             height = height,
             codec = codec,
             bitrate = bitrate,
-            fps = fps
+            fps = fps,
+            cropRight = cropRight,
+            cropBottom = cropBottom,
         )
     }
 

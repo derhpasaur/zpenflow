@@ -47,7 +47,7 @@ const useStyles = makeStyles({
         display: "flex",
         flexDirection: "column",
         gap: "2px",
-        ...shorthands.padding("24px", "8px", "12px"),
+        ...shorthands.padding("24px", "8px", "24px"),
     },
     navItem: {
         position: "relative",
@@ -81,14 +81,35 @@ const useStyles = makeStyles({
             backgroundColor: tokens.colorBrandForeground1,
         },
     },
-    railStatus: {
+    railFooter: {
         marginTop: "auto",
+        display: "flex",
+        flexDirection: "column",
+        gap: "6px",
+        ...shorthands.padding("0", "12px"),
+    },
+    railStatusRow: {
         display: "flex",
         alignItems: "center",
         gap: "8px",
-        ...shorthands.padding("8px", "12px"),
+        minHeight: "20px",
         color: tokens.colorNeutralForeground2,
         fontSize: "13px",
+        lineHeight: "18px",
+    },
+    railStatusIcon: {
+        width: "14px",
+        height: "14px",
+        flexShrink: 0,
+        display: "inline-flex",
+        alignItems: "center",
+        justifyContent: "center",
+    },
+    railStatusText: {
+        minWidth: 0,
+        overflow: "hidden",
+        textOverflow: "ellipsis",
+        whiteSpace: "nowrap",
     },
     dot: {
         width: "8px",
@@ -96,17 +117,55 @@ const useStyles = makeStyles({
         ...shorthands.borderRadius("50%"),
         flexShrink: 0,
     },
+    mainWrap: {
+        position: "relative",
+        minWidth: 0,
+        minHeight: 0,
+        height: "100%",
+        overflow: "hidden",
+    },
     main: {
+        height: "100%",
+        boxSizing: "border-box",
         overflowY: "auto",
         ...shorthands.padding("24px", "28px"),
         display: "flex",
         flexDirection: "column",
         gap: "14px",
     },
-    pageTitle: {
-        margin: "0 0 2px",
-        fontSize: "22px",
-        fontWeight: 600,
+    mainWithDirtyBar: {
+        paddingBottom: "88px",
+    },
+    dirtyBar: {
+        position: "absolute",
+        right: "28px",
+        bottom: "24px",
+        zIndex: 20,
+        maxWidth: "calc(100% - 56px)",
+        display: "flex",
+        alignItems: "center",
+        gap: "12px",
+        ...shorthands.padding("10px", "12px", "10px", "16px"),
+        backgroundColor: "var(--pf-infobar-bg)",
+        ...shorthands.border("1px", "solid", "var(--pf-infobar-border)"),
+        ...shorthands.borderRadius("8px"),
+        color: tokens.colorNeutralForeground1,
+    },
+    dirtyBarIcon: {
+        display: "inline-flex",
+        alignItems: "center",
+        justifyContent: "center",
+        width: "16px",
+        height: "16px",
+        flexShrink: 0,
+        ...shorthands.borderRadius("50%"),
+        backgroundColor: tokens.colorBrandBackground,
+        color: tokens.colorNeutralForegroundOnBrand,
+    },
+    dirtyBarText: {
+        fontSize: "13px",
+        lineHeight: "18px",
+        color: tokens.colorNeutralForeground1,
     },
     intro: {
         margin: "-6px 0 0",
@@ -159,7 +218,7 @@ const useStyles = makeStyles({
     },
     tiles: {
         display: "grid",
-        gridTemplateColumns: "repeat(2, minmax(0, 1fr))",
+        gridTemplateColumns: "repeat(3, minmax(0, 1fr))",
         gap: "12px",
     },
     tile: {
@@ -232,6 +291,7 @@ const useStyles = makeStyles({
     },
     dropdown: { minWidth: "160px" },
     dropdownCompact: { minWidth: "136px" },
+    resDropdown: { minWidth: "200px" },
     spin: { width: "96px" },
     times: { color: tokens.colorNeutralForeground3 },
     slider: { width: "200px" },
@@ -262,8 +322,51 @@ const useStyles = makeStyles({
         color: tokens.colorNeutralForeground2,
         fontSize: "13px",
     },
-    footerItem: { display: "flex", alignItems: "center", gap: "6px" },
     footerEnd: { marginLeft: "auto" },
+    pageHeader: {
+        display: "flex",
+        alignItems: "center",
+        justifyContent: "space-between",
+        gap: "12px",
+        height: "30px",
+        margin: "0 0 2px",
+    },
+    pageTitle: {
+        margin: "0",
+        fontSize: "22px",
+        lineHeight: "30px",
+        fontWeight: 600,
+    },
+    saveStatus: {
+        display: "inline-flex",
+        alignItems: "center",
+        gap: "6px",
+        fontSize: "12px",
+        lineHeight: "16px",
+        color: tokens.colorNeutralForeground3,
+        whiteSpace: "nowrap",
+        flexShrink: 0,
+        paddingRight: "6px",
+    },
+    saveAlertBar: {
+        display: "flex",
+        alignItems: "center",
+        gap: "12px",
+        ...shorthands.padding("10px", "12px", "10px", "16px"),
+        ...shorthands.borderRadius("8px"),
+        fontSize: "13px",
+        lineHeight: "18px",
+    },
+    saveAlertError: {
+        backgroundColor: "var(--pf-hero-err-bg)",
+        ...shorthands.border("1px", "solid", "var(--pf-hero-err-fg)"),
+        color: tokens.colorNeutralForeground1,
+    },
+    saveAlertInfo: {
+        backgroundColor: "var(--pf-infobar-bg)",
+        ...shorthands.border("1px", "solid", "var(--pf-infobar-border)"),
+        color: tokens.colorNeutralForeground1,
+    },
     // Pen buttons & macros.
     bindingBlock: {
         ...shorthands.padding("8px", "0"),
@@ -755,6 +858,12 @@ const DismissIcon = ({ size = 12 }) => (
         <path d="M6 6l12 12M18 6L6 18" />
     </Svg>
 );
+const InfoGlyph = () => (
+    <svg width="10" height="10" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+        <circle cx="6" cy="3.1" r="0.95" fill="currentColor" />
+        <rect x="5.2" y="5.2" width="1.6" height="4.2" rx="0.8" fill="currentColor" />
+    </svg>
+);
 const SearchIcon = ({ size = 14 }) => (
     <Svg size={size} strokeWidth="1.8">
         <circle cx="11" cy="11" r="6.5" />
@@ -892,6 +1001,12 @@ const KEY_GROUPS = [
 
 const MAX_MACRO_STEPS = 64;
 const DEFAULT_RESOLUTION = { width: 2880, height: 1800 };
+const MIN_VDD_WIDTH = 640;
+const MIN_VDD_HEIGHT = 480;
+const MAX_VDD_WIDTH = 7680;
+const MAX_VDD_HEIGHT = 4320;
+const DEFAULT_DUPLICATE_RESOLUTION = { mode: "match_extend" };
+const PRIMARY_MONITOR_SENTINEL = "__primary__";
 const RESOLUTION_GROUPS = [
     {
         key: "16:10",
@@ -907,7 +1022,8 @@ const RESOLUTION_GROUPS = [
         labelKey: "resGroupMvp11",
         presets: [
             { key: "2200x1440", width: 2200, height: 1440, native: true },
-            { key: "1650x1080", width: 1650, height: 1080 },
+            { key: "1920x1256", width: 1920, height: 1256 },
+            { key: "1760x1152", width: 1760, height: 1152 },
         ],
     },
     {
@@ -916,24 +1032,171 @@ const RESOLUTION_GROUPS = [
         presets: [
             { key: "2560x1440", width: 2560, height: 1440 },
             { key: "1920x1080", width: 1920, height: 1080 },
+            { key: "1600x900", width: 1600, height: 900 },
         ],
     },
 ];
 const RESOLUTION_PRESETS = RESOLUTION_GROUPS.flatMap((g) => g.presets);
 
-function resolutionKey(r) {
+function normalizeDuplicateResolution(raw) {
+    if (!raw || typeof raw !== "object") return DEFAULT_DUPLICATE_RESOLUTION;
+    if (raw.mode === "match_extend" || raw.mode === "native") return { mode: raw.mode };
+    if (raw.mode === "fixed" || (typeof raw.width === "number" && typeof raw.height === "number")) {
+        return {
+            mode: "fixed",
+            width: raw.width ?? DEFAULT_RESOLUTION.width,
+            height: raw.height ?? DEFAULT_RESOLUTION.height,
+        };
+    }
+    return DEFAULT_DUPLICATE_RESOLUTION;
+}
+
+function duplicateResolutionKey(dup) {
+    if (dup.mode === "match_extend") return "auto_match_extend";
+    if (dup.mode === "native") return "auto_native";
+    return resolutionKey(dup);
+}
+
+function duplicateResolutionSummary(dup, vddRes, status, t) {
+    if (dup.mode === "match_extend") return `${vddRes.width}×${vddRes.height}`;
+    if (dup.mode === "native") {
+        if (status?.state === "connected" && status.device_width && status.device_height) {
+            return `${status.device_width}×${status.device_height}`;
+        }
+        return t("dupResNativeShort");
+    }
+    return `${dup.width}×${dup.height}`;
+}
+
+function resolutionKey(r, presets = RESOLUTION_PRESETS) {
     const key = `${r.width}x${r.height}`;
-    return RESOLUTION_PRESETS.some((p) => p.key === key) ? key : "custom";
+    return presets.some((p) => p.key === key) ? key : "custom";
+}
+
+function parseSpinNumber(data) {
+    const raw = data.value ?? data.displayValue;
+    if (raw === null || raw === undefined) return null;
+    if (typeof raw === "string" && raw.trim() === "") return null;
+    const value = typeof raw === "number" ? raw : Number(raw);
+    return Number.isFinite(value) ? value : null;
+}
+
+function numericSpinValue(data) {
+    const value = parseSpinNumber(data);
+    return value === null ? null : Math.round(value);
+}
+
+function evenSpinValue(data, min, max) {
+    const value = parseSpinNumber(data);
+    if (value === null) return null;
+    const even = Math.ceil(value / 2) * 2;
+    return Math.max(min, Math.min(max, even));
+}
+
+function ResolutionDropdown({
+    ariaLabel,
+    valueLabel,
+    selectedKey,
+    autoOptions = null,
+    onSelect,
+    t,
+    styles,
+}) {
+    return (
+        <Dropdown
+            aria-label={ariaLabel}
+            className={styles.resDropdown}
+            value={valueLabel}
+            selectedOptions={[selectedKey]}
+            onOptionSelect={(_, d) => onSelect(d.optionValue)}
+        >
+            {autoOptions && (
+                <>
+                    <OptionGroup label={t("resGroupAuto")}>
+                        {autoOptions.map((o) => (
+                            <Option key={o.value} value={o.value}>{o.label}</Option>
+                        ))}
+                    </OptionGroup>
+                </>
+            )}
+            {RESOLUTION_GROUPS.map((g, i) => (
+                <React.Fragment key={g.key}>
+                    <OptionGroup label={t(g.labelKey)}>
+                        {g.presets.map((p) => (
+                            <Option key={p.key} value={p.key}>{presetLabel(p, t)}</Option>
+                        ))}
+                    </OptionGroup>
+                </React.Fragment>
+            ))}
+            <Option value="custom">{t("custom")}</Option>
+        </Dropdown>
+    );
 }
 
 function presetLabel(p, t) {
     return `${p.width}×${p.height}${p.native ? ` (${t("native")})` : ""}`;
 }
 
-function numericSpinValue(data) {
-    const raw = data.value ?? data.displayValue;
-    const value = typeof raw === "number" ? raw : Number(raw);
-    return Number.isFinite(value) ? Math.round(value) : null;
+function stripDevicePrefix(deviceName) {
+    return String(deviceName ?? "").replace(/^\\\\\.\\/, "");
+}
+
+function findMonitorByDevice(targetMonitor, monitors) {
+    if (!targetMonitor) return null;
+    const needle = targetMonitor.trim().toLowerCase();
+    return monitors.find((m) => m.device_name.trim().toLowerCase() === needle) ?? null;
+}
+
+function formatMonitorChoice(m, t) {
+    const name = stripDevicePrefix(m.device_name);
+    const primary = m.is_primary ? ` (${t("monitorPrimaryTag")})` : "";
+    return `${name} · ${m.width}×${m.height}${primary}`;
+}
+
+function resolveSelectedMonitorLabel(targetMonitor, monitors, t) {
+    if (!targetMonitor) return t("primaryMonitorAuto");
+    const matched = findMonitorByDevice(targetMonitor, monitors);
+    if (matched) return formatMonitorChoice(matched, t);
+    return t("monitorDisconnected", { name: stripDevicePrefix(targetMonitor) });
+}
+
+function resolveMonitorShortName(targetMonitor, monitors, t) {
+    if (!targetMonitor) return t("primaryMonitor");
+    const matched = findMonitorByDevice(targetMonitor, monitors);
+    return stripDevicePrefix(matched ? matched.device_name : targetMonitor);
+}
+
+function topologyLabel(topology, t) {
+    if (topology === "duplicate") return t("duplicate");
+    if (topology === "pen_only") return t("penOnly");
+    return t("extend");
+}
+
+function topologyDesc(topology, t) {
+    if (topology === "duplicate") return t("duplicateDesc");
+    if (topology === "pen_only") return t("penOnlyDesc");
+    return t("extendDesc");
+}
+
+function sessionParamsSignature(s) {
+    if (!s) return "";
+    const vr = s.vdd_resolution ?? DEFAULT_RESOLUTION;
+    const dr = normalizeDuplicateResolution(s.duplicate_resolution);
+    return JSON.stringify([
+        vr.width, vr.height,
+        dr.mode,
+        dr.mode === "fixed" ? dr.width : null,
+        dr.mode === "fixed" ? dr.height : null,
+        s.target_monitor ?? null,
+        s.fps, s.codec, s.bitrate_bps,
+        s.hud_enabled !== false,
+    ]);
+}
+
+function computeAutoSaveKey(s, slots) {
+    if (!s) return "";
+    const { topology: _ignored, ...rest } = s;
+    return JSON.stringify({ settings: rest, slots });
 }
 
 /** "waiting" covers listening and disconnected: both wait for the tablet. */
@@ -1116,7 +1379,7 @@ function bindingToState(binding) {
             s.macroId = typeof binding.macro_id === "string" ? binding.macro_id : "";
             break;
         case "barrel":
-        case "eraser_toggle":
+        case "eraser":
         case "none":
             s.kind = binding.kind;
             break;
@@ -1130,8 +1393,8 @@ function stateToBinding(s) {
             return { kind: "none" };
         case "barrel":
             return { kind: "barrel" };
-        case "eraser_toggle":
-            return { kind: "eraser_toggle" };
+        case "eraser":
+            return { kind: "eraser" };
         case "shortcut":
             return {
                 kind: "shortcut",
@@ -1745,7 +2008,10 @@ function curvesEqual(a, b) {
 // ---------- pages ----------
 
 function HomePage({ ctx }) {
-    const { t, styles, status, settings, setSettings, lastError, onToggle, onConnect } = ctx;
+    const {
+        t, styles, status, settings, monitors, lastError,
+        onToggle, onConnect, onSelectTopology, onToggleDisableTouch,
+    } = ctx;
     const ph = phase(status);
     const heroTitle = {
         connected: t("heroConnected"),
@@ -1756,8 +2022,11 @@ function HomePage({ ctx }) {
         error: t("heroError"),
     }[ph];
     const heroSub = {
-        connected: [`${status.device_width}×${status.device_height}`, status.peer, status.pen && t("penVia", { pen: status.pen })]
-            .filter(Boolean).join(" · "),
+        connected: [
+            `${status.device_width}×${status.device_height}`,
+            status.peer,
+            status.pen && t("penVia", { pen: status.pen }),
+        ].filter(Boolean).join(" · "),
         waiting: t("subWaiting"),
         preparing: t("subPreparing"),
         connecting: status.peer ?? "",
@@ -1768,16 +2037,30 @@ function HomePage({ ctx }) {
         connected: ["var(--pf-hero-ok-bg)", "var(--pf-hero-ok-fg)"],
         error: ["var(--pf-hero-err-bg)", "var(--pf-hero-err-fg)"],
     }[ph] ?? ["var(--pf-icon-idle-bg)", tokens.colorNeutralForeground2];
-    // Pause while running (including retrying after an error), Resume when
-    // paused, nothing to press while starting up.
     const actionable = ph === "connected" || ph === "error" || ph === "waiting" || ph === "stopped";
-    const isDuplicate = settings.topology === "duplicate";
-    const screenOff = isDuplicate && settings.screen_off === true;
-    const res = settings.vdd_resolution ?? DEFAULT_RESOLUTION;
+
+    const topology = settings.topology ?? "extend";
+    const isPenOnly = topology === "pen_only";
+    const vddRes = settings.vdd_resolution ?? DEFAULT_RESOLUTION;
+    const dupRes = normalizeDuplicateResolution(settings.duplicate_resolution);
+    const dupSummary = duplicateResolutionSummary(dupRes, vddRes, status, t);
+    const monitorShortName = resolveMonitorShortName(settings.target_monitor, monitors, t);
+    const videoSummary = isPenOnly
+        ? t("penOnlyVideo")
+        : topology === "duplicate"
+            ? `${monitorShortName} (${dupSummary}) · ${settings.fps} fps`
+            : `${vddRes.width}×${vddRes.height} · ${settings.fps} fps`;
+    const codecSummary = isPenOnly
+        ? "—"
+        : `${settings.codec === "hevc" ? "HEVC" : "H.264"} · ${Math.round(settings.bitrate_bps / 1_000_000)} Mbps`;
+    const modeOptions = [
+        { value: "extend", label: t("extend") },
+        { value: "duplicate", label: t("duplicate") },
+        { value: "pen_only", label: t("penOnly") },
+    ];
 
     return (
         <>
-            <h1 className={styles.pageTitle}>{t("navHome")}</h1>
             <ctx.Banners />
             <section className={mergeClasses(styles.card, styles.hero)}>
                 <div
@@ -1824,89 +2107,156 @@ function HomePage({ ctx }) {
             )}
             <div className={styles.tiles}>
                 <div className={styles.tile}>
+                    <div className={styles.tileLabel}>{t("tileMode")}</div>
+                    <div className={styles.tileValue}>{topologyLabel(topology, t)}</div>
+                </div>
+                <div className={styles.tile}>
                     <div className={styles.tileLabel}>{t("tileVideo")}</div>
-                    <div className={styles.tileValue}>
-                        {screenOff
-                            ? t("videoOff")
-                            : `${isDuplicate ? t("primaryMonitor") : `${res.width}×${res.height}`} · ${settings.fps} fps`}
-                    </div>
+                    <div className={styles.tileValue} title={videoSummary}>{videoSummary}</div>
                 </div>
                 <div className={styles.tile}>
                     <div className={styles.tileLabel}>{t("tileCodec")}</div>
-                    <div className={styles.tileValue}>
-                        {screenOff
-                            ? "—"
-                            : `${settings.codec === "hevc" ? "HEVC" : "H.264"} · ${Math.round(settings.bitrate_bps / 1_000_000)} Mbps`}
-                    </div>
+                    <div className={styles.tileValue}>{codecSummary}</div>
                 </div>
             </div>
             <section className={styles.card}>
-                <Row title={t("mode")} styles={styles}>
+                <Row title={t("mode")} desc={topologyDesc(topology, t)} styles={styles}>
                     <Segmented
                         label={t("mode")}
-                        value={settings.topology ?? "extend"}
-                        options={[
-                            { value: "extend", label: t("extend") },
-                            { value: "duplicate", label: t("duplicate") },
-                        ]}
-                        onChange={(v) => setSettings({ ...settings, topology: v })}
+                        value={topology}
+                        options={modeOptions}
+                        onChange={onSelectTopology}
                         styles={styles}
                     />
                 </Row>
-                {isDuplicate && (
-                    <SwitchRow
-                        title={t("blockTouch")}
-                        desc={t("blockTouchDesc")}
-                        checked={settings.disable_touch === true}
-                        onChange={(v) => setSettings({ ...settings, disable_touch: v })}
-                        styles={styles}
-                    />
-                )}
+                <SwitchRow
+                    title={t("blockTouch")}
+                    desc={t("blockTouchDesc")}
+                    checked={settings.disable_touch === true}
+                    onChange={onToggleDisableTouch}
+                    styles={styles}
+                />
             </section>
-            <ctx.Footer />
         </>
     );
 }
 
 function DisplayPage({ ctx }) {
-    const { t, styles, settings, setSettings, onConnect } = ctx;
-    const isDuplicate = settings.topology === "duplicate";
-    const screenOff = isDuplicate && settings.screen_off === true;
+    const {
+        t, styles, status, settings, setSettings, monitors,
+        onSelectTopology, onToggleDisableTouch,
+    } = ctx;
+    const topology = settings.topology ?? "extend";
+    const isExtend = topology === "extend";
+    const isDuplicate = topology === "duplicate";
+    const isPenOnly = topology === "pen_only";
+
+    const dupRes = normalizeDuplicateResolution(settings.duplicate_resolution);
+    const matchedDupKey = duplicateResolutionKey(dupRes);
+
     const res = settings.vdd_resolution ?? DEFAULT_RESOLUTION;
     const matchedResKey = resolutionKey(res);
     const [customRes, setCustomRes] = useState(() => matchedResKey === "custom");
     const resKey = customRes ? "custom" : matchedResKey;
     const resPreset = RESOLUTION_PRESETS.find((p) => p.key === resKey);
     const resLabel = resPreset ? presetLabel(resPreset, t) : t("custom");
+    const setRes = (next) =>
+        setSettings((prev) => (prev ? { ...prev, vdd_resolution: next } : prev));
+
+    const [customDupRes, setCustomDupRes] = useState(() => matchedDupKey === "custom");
+    const dupKey = customDupRes && dupRes.mode === "fixed" ? "custom" : matchedDupKey;
+    const dupPreset = RESOLUTION_PRESETS.find((p) => p.key === dupKey);
+    const dupLabel = dupKey === "auto_match_extend"
+        ? t("dupResAutoMatchExtend")
+        : dupKey === "auto_native"
+            ? t("dupResAutoNative")
+            : dupPreset
+                ? presetLabel(dupPreset, t)
+                : t("custom");
+    const setDupRes = (next) =>
+        setSettings((prev) => (prev ? { ...prev, duplicate_resolution: next } : prev));
+
+    const seedCustomDupDims = () => {
+        if (dupRes.mode === "fixed") return { width: dupRes.width, height: dupRes.height };
+        if (dupRes.mode === "native" && status?.state === "connected"
+            && status.device_width >= 640 && status.device_height >= 480) {
+            return {
+                width: status.device_width & ~1,
+                height: status.device_height & ~1,
+            };
+        }
+        return { width: res.width, height: res.height };
+    };
+
+    const matchedMonitor = findMonitorByDevice(settings.target_monitor, monitors);
+    const hasDisconnectedMonitor = !!settings.target_monitor && !matchedMonitor;
+    const selectedMonitorValue = settings.target_monitor
+        ? (matchedMonitor ? matchedMonitor.device_name : settings.target_monitor)
+        : PRIMARY_MONITOR_SENTINEL;
+    const selectedMonitorLabel = resolveSelectedMonitorLabel(settings.target_monitor, monitors, t);
+
     const mbps = Math.round(settings.bitrate_bps / 1_000_000);
-    const setRes = (next) => setSettings({ ...settings, vdd_resolution: next });
+    const modeOptions = [
+        { value: "extend", label: t("extend") },
+        { value: "duplicate", label: t("duplicate") },
+        { value: "pen_only", label: t("penOnly") },
+    ];
 
     return (
         <>
-            <h1 className={styles.pageTitle}>{t("navDisplay")}</h1>
             <ctx.Banners />
             <section className={styles.card}>
-                <Row title={t("mode")} styles={styles}>
+                <Row title={t("mode")} desc={topologyDesc(topology, t)} styles={styles}>
                     <Segmented
                         label={t("mode")}
-                        value={settings.topology ?? "extend"}
-                        options={[
-                            { value: "extend", label: t("extend") },
-                            { value: "duplicate", label: t("duplicate") },
-                        ]}
-                        onChange={(v) => setSettings({ ...settings, topology: v })}
+                        value={topology}
+                        options={modeOptions}
+                        onChange={onSelectTopology}
                         styles={styles}
                     />
                 </Row>
-                {!isDuplicate && (
-                    <Row title={t("resolution")} styles={styles}>
+                {!isExtend && (
+                    <Row title={t("targetMonitor")} desc={t("targetMonitorDesc")} styles={styles}>
                         <Dropdown
-                            aria-label={t("resolution")}
-                            className={styles.dropdown}
-                            value={resLabel}
-                            selectedOptions={[resKey]}
+                            aria-label={t("targetMonitor")}
+                            className={styles.resDropdown}
+                            value={selectedMonitorLabel}
+                            selectedOptions={[selectedMonitorValue]}
                             onOptionSelect={(_, d) => {
-                                const p = RESOLUTION_PRESETS.find((x) => x.key === d.optionValue);
+                                const next = d.optionValue === PRIMARY_MONITOR_SENTINEL
+                                    ? null
+                                    : d.optionValue;
+                                setSettings((prev) =>
+                                    prev ? { ...prev, target_monitor: next } : prev,
+                                );
+                            }}
+                        >
+                            <Option value={PRIMARY_MONITOR_SENTINEL}>
+                                {t("primaryMonitorAuto")}
+                            </Option>
+                            {monitors.map((m) => (
+                                <Option key={m.device_name} value={m.device_name}>
+                                    {formatMonitorChoice(m, t)}
+                                </Option>
+                            ))}
+                            {hasDisconnectedMonitor && (
+                                <Option value={settings.target_monitor}>
+                                    {t("monitorDisconnected", {
+                                        name: stripDevicePrefix(settings.target_monitor),
+                                    })}
+                                </Option>
+                            )}
+                        </Dropdown>
+                    </Row>
+                )}
+                {isExtend && (
+                    <Row title={t("resolution")} styles={styles}>
+                        <ResolutionDropdown
+                            ariaLabel={t("resolution")}
+                            valueLabel={resLabel}
+                            selectedKey={resKey}
+                            onSelect={(val) => {
+                                const p = RESOLUTION_PRESETS.find((x) => x.key === val);
                                 if (p) {
                                     setCustomRes(false);
                                     if (p.width !== res.width || p.height !== res.height) {
@@ -1916,74 +2266,129 @@ function DisplayPage({ ctx }) {
                                     setCustomRes(true);
                                 }
                             }}
-                        >
-                            {RESOLUTION_GROUPS.map((g) => (
-                                <OptionGroup key={g.key} label={t(g.labelKey)}>
-                                    {g.presets.map((p) => (
-                                        <Option key={p.key} value={p.key}>{presetLabel(p, t)}</Option>
-                                    ))}
-                                </OptionGroup>
-                            ))}
-                            <Option value="custom">{t("custom")}</Option>
-                        </Dropdown>
+                            t={t}
+                            styles={styles}
+                        />
                     </Row>
                 )}
-                {!isDuplicate && resKey === "custom" && (
+                {isExtend && resKey === "custom" && (
                     <Row title={t("custom")} styles={styles}>
-                        <SpinButton
-                            aria-label={t("width")}
-                            className={styles.spin}
-                            value={res.width}
-                            min={640}
-                            max={7680}
-                            step={2}
-                            onChange={(_, d) => {
-                                const v = numericSpinValue(d);
-                                if (v !== null) setRes({ ...res, width: v });
-                            }}
-                        />
-                        <span className={styles.times}>×</span>
-                        <SpinButton
-                            aria-label={t("height")}
-                            className={styles.spin}
-                            value={res.height}
-                            min={480}
-                            max={4320}
-                            step={2}
-                            onChange={(_, d) => {
-                                const v = numericSpinValue(d);
-                                if (v !== null) setRes({ ...res, height: v });
-                            }}
-                        />
+                        {isExtend && resKey === "custom" && (
+                            <Row title={t("custom")} styles={styles}>
+                                <SpinButton
+                                    aria-label={t("width")}
+                                    className={styles.spin}
+                                    value={res.width}
+                                    min={MIN_VDD_WIDTH}
+                                    max={MAX_VDD_WIDTH}
+                                    step={2}
+                                    onChange={(_, d) => {
+                                        const v = evenSpinValue(d, MIN_VDD_WIDTH, MAX_VDD_WIDTH);
+                                        if (v !== null) setRes({ ...res, width: v });
+                                    }}
+                                />
+                                <span className={styles.times}>×</span>
+                                <SpinButton
+                                    aria-label={t("height")}
+                                    className={styles.spin}
+                                    value={res.height}
+                                    min={MIN_VDD_HEIGHT}
+                                    max={MAX_VDD_HEIGHT}
+                                    step={2}
+                                    onChange={(_, d) => {
+                                        const v = evenSpinValue(d, MIN_VDD_HEIGHT, MAX_VDD_HEIGHT);
+                                        if (v !== null) setRes({ ...res, height: v });
+                                    }}
+                                />
+                            </Row>
+                        )}
                     </Row>
                 )}
                 {isDuplicate && (
-                    <>
-                        <SwitchRow
-                            title={t("screenOff")}
-                            desc={t("screenOffDesc")}
-                            checked={settings.screen_off === true}
-                            onChange={(v) => setSettings({ ...settings, screen_off: v })}
+                    <Row title={t("duplicateResolution")} desc={t("duplicateResolutionDesc")} styles={styles}>
+                        <ResolutionDropdown
+                            ariaLabel={t("duplicateResolution")}
+                            valueLabel={dupLabel}
+                            selectedKey={dupKey}
+                            autoOptions={[
+                                { value: "auto_match_extend", label: t("dupResAutoMatchExtend") },
+                                { value: "auto_native", label: t("dupResAutoNative") },
+                            ]}
+                            onSelect={(val) => {
+                                if (val === "auto_match_extend") {
+                                    setCustomDupRes(false);
+                                    setDupRes({ mode: "match_extend" });
+                                    return;
+                                }
+                                if (val === "auto_native") {
+                                    setCustomDupRes(false);
+                                    setDupRes({ mode: "native" });
+                                    return;
+                                }
+                                const p = RESOLUTION_PRESETS.find((x) => x.key === val);
+                                if (p) {
+                                    setCustomDupRes(false);
+                                    setDupRes({ mode: "fixed", width: p.width, height: p.height });
+                                } else {
+                                    const seed = seedCustomDupDims();
+                                    setCustomDupRes(true);
+                                    setDupRes({ mode: "fixed", ...seed });
+                                }
+                            }}
+                            t={t}
                             styles={styles}
                         />
-                        <SwitchRow
-                            title={t("blockTouch")}
-                            desc={t("blockTouchDesc")}
-                            checked={settings.disable_touch === true}
-                            onChange={(v) => setSettings({ ...settings, disable_touch: v })}
-                            styles={styles}
-                        />
-                    </>
+                    </Row>
                 )}
+                {isDuplicate && dupKey === "custom" && (
+                    <Row title={t("custom")} styles={styles}>
+                        {isExtend && resKey === "custom" && (
+                            <Row title={t("custom")} styles={styles}>
+                                <SpinButton
+                                    aria-label={t("width")}
+                                    className={styles.spin}
+                                    value={res.width}
+                                    min={MIN_VDD_WIDTH}
+                                    max={MAX_VDD_WIDTH}
+                                    step={2}
+                                    onChange={(_, d) => {
+                                        const v = evenSpinValue(d, MIN_VDD_WIDTH, MAX_VDD_WIDTH);
+                                        if (v !== null) setRes({ ...res, width: v });
+                                    }}
+                                />
+                                <span className={styles.times}>×</span>
+                                <SpinButton
+                                    aria-label={t("height")}
+                                    className={styles.spin}
+                                    value={res.height}
+                                    min={MIN_VDD_HEIGHT}
+                                    max={MAX_VDD_HEIGHT}
+                                    step={2}
+                                    onChange={(_, d) => {
+                                        const v = evenSpinValue(d, MIN_VDD_HEIGHT, MAX_VDD_HEIGHT);
+                                        if (v !== null) setRes({ ...res, height: v });
+                                    }}
+                                />
+                            </Row>
+                        )}
+                    </Row>
+                )}
+                <SwitchRow
+                    title={t("blockTouch")}
+                    desc={t("blockTouchDesc")}
+                    checked={settings.disable_touch === true}
+                    onChange={onToggleDisableTouch}
+                    styles={styles}
+                />
             </section>
-            {!screenOff && (
+            {!isPenOnly && (
                 <section className={styles.card}>
                     <Row title={t("fps")} styles={styles}>
                         <Segmented
                             label={t("fps")}
                             value={String(settings.fps)}
                             options={["60", "90", "120"].map((v) => ({ value: v, label: v }))}
-                            onChange={(v) => setSettings({ ...settings, fps: Number(v) })}
+                            onChange={(v) => setSettings((prev) => (prev ? { ...prev, fps: Number(v) } : prev))}
                             styles={styles}
                         />
                     </Row>
@@ -1995,7 +2400,7 @@ function DisplayPage({ ctx }) {
                                 { value: "hevc", label: "HEVC" },
                                 { value: "h264", label: "H.264" },
                             ]}
-                            onChange={(v) => setSettings({ ...settings, codec: v })}
+                            onChange={(v) => setSettings((prev) => (prev ? { ...prev, codec: v } : prev))}
                             styles={styles}
                         />
                     </Row>
@@ -2007,17 +2412,16 @@ function DisplayPage({ ctx }) {
                             min={1}
                             max={40}
                             value={Math.min(40, Math.max(1, Math.round(mbps / 5)))}
-                            onChange={(_, d) => setSettings({ ...settings, bitrate_bps: d.value * 5 * 1_000_000 })}
+                            onChange={(_, d) =>
+                                setSettings((prev) =>
+                                    prev ? { ...prev, bitrate_bps: d.value * 5 * 1_000_000 } : prev,
+                                )
+                            }
                         />
                         <span className={styles.sliderValue}>{mbps} Mbps</span>
                     </Row>
                 </section>
             )}
-            {isDuplicate && <Text className={styles.note}>{t("duplicateNote")}</Text>}
-            <div className={styles.footer}>
-                <span>{t("applyNext")}</span>
-                <Button className={styles.footerEnd} onClick={onConnect}>{t("reconnectNow")}</Button>
-            </div>
         </>
     );
 }
@@ -2031,7 +2435,7 @@ function BindingRow({ label, slot, onChange, macros, onEditMacros, t, styles }) 
         ["mouse", t("kindMouse")],
         ["macro", t("kindMacro")],
         ["barrel", t("kindBarrel")],
-        ["eraser_toggle", t("kindEraser")],
+        ["eraser", t("kindEraser")],
     ];
     const kindLabel = (kinds.find(([k]) => k === slot.kind) ?? [null, slot.kind])[1];
 
@@ -2268,7 +2672,6 @@ function PenPage({ ctx }) {
 
     return (
         <>
-            <h1 className={styles.pageTitle}>{t("navPen")}</h1>
             <p className={styles.intro}>{t("penIntro")}</p>
             <section className={styles.card}>
                 {labels.map((label, idx) => (
@@ -2568,7 +2971,6 @@ function MacrosPage({ ctx }) {
 
     return (
         <>
-            <h1 className={styles.pageTitle}>{t("navMacros")}</h1>
             <p className={styles.intro}>{t("macrosIntro")}</p>
             <section className={styles.card}>
                 <div className={styles.macroHeaderBar}>
@@ -2819,7 +3221,7 @@ function MacrosPage({ ctx }) {
 }
 
 function SystemPage({ ctx }) {
-    const { t, styles, settings, setSettings, elevated } = ctx;
+    const { t, styles, settings, updateSystemSetting, elevated } = ctx;
     const languages = [
         ["system", t("languageSystem")],
         ["en", "English"],
@@ -2832,28 +3234,28 @@ function SystemPage({ ctx }) {
     ];
     const language = settings.language ?? "system";
     const theme = settings.theme ?? "system";
+
     return (
         <>
-            <h1 className={styles.pageTitle}>{t("navSystem")}</h1>
             <section className={styles.card}>
                 <SwitchRow
                     title={t("autostart")}
                     checked={settings.autostart}
-                    onChange={(v) => setSettings({ ...settings, autostart: v })}
+                    onChange={(v) => updateSystemSetting("autostart", v)}
                     styles={styles}
                 />
                 <SwitchRow
                     title={t("runAsAdmin")}
                     desc={t("runAsAdminDesc", { now: elevated ? t("elevatedNow") : t("unelevatedNow") })}
                     checked={settings.run_as_admin}
-                    onChange={(v) => setSettings({ ...settings, run_as_admin: v })}
+                    onChange={(v) => updateSystemSetting("run_as_admin", v)}
                     styles={styles}
                 />
                 <SwitchRow
                     title={t("hud")}
                     desc={t("hudDesc")}
                     checked={settings.hud_enabled !== false}
-                    onChange={(v) => setSettings({ ...settings, hud_enabled: v })}
+                    onChange={(v) => updateSystemSetting("hud_enabled", v)}
                     styles={styles}
                 />
                 <Row title={t("language")} styles={styles}>
@@ -2862,7 +3264,7 @@ function SystemPage({ ctx }) {
                         className={styles.dropdown}
                         value={(languages.find(([k]) => k === language) ?? languages[0])[1]}
                         selectedOptions={[language]}
-                        onOptionSelect={(_, d) => setSettings({ ...settings, language: d.optionValue })}
+                        onOptionSelect={(_, d) => updateSystemSetting("language", d.optionValue)}
                     >
                         {languages.map(([k, l]) => (
                             <Option key={k} value={k}>{l}</Option>
@@ -2875,7 +3277,7 @@ function SystemPage({ ctx }) {
                         className={styles.dropdown}
                         value={(themes.find(([k]) => k === theme) ?? themes[0])[1]}
                         selectedOptions={[theme]}
-                        onOptionSelect={(_, d) => setSettings({ ...settings, theme: d.optionValue })}
+                        onOptionSelect={(_, d) => updateSystemSetting("theme", d.optionValue)}
                     >
                         {themes.map(([k, l]) => (
                             <Option key={k} value={k}>{l}</Option>
@@ -2917,9 +3319,9 @@ export default function App({ onThemeChange }) {
         () => (navigator.language || "").toLowerCase().startsWith("zh"),
     );
     const [slots, setSlots] = useState([
-        { kind: "shortcut", keys: ["Ctrl"], mode: "hold", mouse: "left", macroId: "" },
-        { kind: "shortcut", keys: ["Shift"], mode: "hold", mouse: "left", macroId: "" },
-        { kind: "shortcut", keys: ["E"], mode: "tap", mouse: "left", macroId: "" },
+        { kind: "eraser", keys: [], mode: "hold", mouse: "left", macroId: "" },
+        { kind: "barrel", keys: [], mode: "hold", mouse: "left", macroId: "" },
+        { kind: "mouse", keys: [], mode: "tap", mouse: "right", macroId: "" },
     ]);
     const [selectedMacroId, setSelectedMacroId] = useState(null);
     const [draftMacros, setDraftMacros] = useState(null);
@@ -2935,15 +3337,21 @@ export default function App({ onThemeChange }) {
     // Hardware ID of another tablet driver's VMulti (Huion / Gaomon) when
     // it sits where Penflow's should be; "" when there is none.
     const [vmultiOther, setVmultiOther] = useState("");
-    // Skip the first auto-save pass so loading settings from disk doesn't
-    // immediately round-trip them back.
-    const skipNextAutoSaveRef = useRef(true);
+    const [monitors, setMonitors] = useState([]);
+    const [appliedSessionSig, setAppliedSessionSig] = useState("");
+    // Tracks the last auto-save key loaded or flushed so topology-only
+    // updates and immediate flushes never re-arm the 400 ms save timer.
+    const lastSavedAutoSaveKeyRef = useRef(null);
+    const autoSaveTimerRef = useRef(null);
+    const latestRef = useRef({ settings: null, slots, draftCurve });
+    latestRef.current = { settings, slots, draftCurve };
     // The last persisted run_as_admin, so the UAC relaunch only happens on
     // the off→on transition.
     const prevRunAsAdminRef = useRef(false);
 
     const lang = resolveLanguage(settings?.language ?? "system", systemChinese);
     const t = useMemo(() => translator(lang), [lang]);
+
     useEffect(() => {
         document.documentElement.lang = lang === "zh" ? "zh-CN" : "en";
     }, [lang]);
@@ -2955,6 +3363,12 @@ export default function App({ onThemeChange }) {
         invoke("set_window_theme", { theme: themePref }).catch(() => {});
     }, [themePref, onThemeChange]);
 
+    const refreshMonitors = useCallback(async () => {
+        try {
+            const list = await invoke("list_monitors");
+            if (Array.isArray(list)) setMonitors(list);
+        } catch {}
+    }, []);
     useEffect(() => {
         (async () => {
             try { setSystemChinese(await invoke("system_language_is_chinese")); } catch {}
@@ -2984,7 +3398,10 @@ export default function App({ onThemeChange }) {
                 }
                 return bindingToState(b);
             });
-            setSettings({ ...s, macros: loadedMacros });
+            const loadedSettings = { ...s, macros: loadedMacros };
+            lastSavedAutoSaveKeyRef.current = computeAutoSaveKey(loadedSettings, loadedSlots);
+            setAppliedSessionSig(sessionParamsSignature(loadedSettings));
+            setSettings(loadedSettings);
             setSlots(loadedSlots);
             setSelectedMacroId(loadedMacros[0]?.id ?? null);
             setDraftMacros(null);
@@ -2994,10 +3411,29 @@ export default function App({ onThemeChange }) {
             try { setVddInstalled(await invoke("is_vdd_installed")); } catch {}
             try { setVmultiInstalled(await invoke("is_vmulti_installed")); } catch {}
             try { setVmultiOther((await invoke("vmulti_other_driver")) ?? ""); } catch {}
+            await refreshMonitors();
         })();
         const unlistenP = listen("service-state", (ev) => setStatus(ev.payload));
-        return () => { unlistenP.then((fn) => fn()).catch(() => {}); };
-    }, []);
+        const unlistenSettingsP = listen("settings-changed", (ev) => {
+            const incoming = ev.payload;
+            if (!incoming) return;
+            setSettings((prev) => {
+                if (!prev) return incoming;
+                if (prev.topology === incoming.topology) return prev;
+                return { ...prev, topology: incoming.topology };
+            });
+        });
+        return () => {
+            unlistenP.then((fn) => fn()).catch(() => {});
+            unlistenSettingsP.then((fn) => fn()).catch(() => {});
+        };
+    }, [refreshMonitors]);
+
+    useEffect(() => {
+        if (page === "display" || page === "home") {
+            refreshMonitors();
+        }
+    }, [page, status.state, refreshMonitors]);
 
     useEffect(() => {
         if (status.state === "error") setLastError(status.message);
@@ -3017,50 +3453,141 @@ export default function App({ onThemeChange }) {
         }
     }, []);
 
-    // Persist the settings and button bindings. Used by the debounced
-    // auto-save and by Reconnect, which flushes pending changes first.
-    const persistSettings = useCallback(async () => {
-        if (!settings) return;
+    const autoSaveKey = useMemo(() => computeAutoSaveKey(settings, slots), [settings, slots]);
+
+    // Persist non-topology settings and button bindings. Used by the debounced
+    // auto-save, instant disable_touch toggles, and Reconnect/Resume flushes.
+    const persistSettings = useCallback(async (settingsOverride = null) => {
+        const curSettings = settingsOverride ?? latestRef.current.settings;
+        const curSlots = latestRef.current.slots;
+        const curDraftCurve = latestRef.current.draftCurve;
+        if (!curSettings) return false;
+        if (autoSaveTimerRef.current) {
+            clearTimeout(autoSaveTimerRef.current);
+            autoSaveTimerRef.current = null;
+        }
+        lastSavedAutoSaveKeyRef.current = computeAutoSaveKey(curSettings, curSlots);
         const next = {
-            ...settings,
-            macros: (settings.macros ?? []).map(serializeMacroDef),
+            ...curSettings,
+            macros: (curSettings.macros ?? []).map(serializeMacroDef),
             bindings: {
-                button_0: stateToBinding(slots[0]),
-                button_1: stateToBinding(slots[1]),
-                button_2: stateToBinding(slots[2]),
+                button_0: stateToBinding(curSlots[0]),
+                button_1: stateToBinding(curSlots[1]),
+                button_2: stateToBinding(curSlots[2]),
             },
         };
         setSaveMsg({ key: "saving" });
         try {
             await invoke("save_settings", { new: next });
-            if (!curvesEqual(draftCurve, normalizeCurve(next.pressure_curve))) {
-                invoke("preview_pressure_curve", { curve: draftCurve }).catch(() => {});
+            if (!curvesEqual(curDraftCurve, normalizeCurve(next.pressure_curve))) {
+                invoke("preview_pressure_curve", { curve: curDraftCurve }).catch(() => {});
             }
             setSaveMsg({ key: "saved" });
             const wasOn = prevRunAsAdminRef.current;
             prevRunAsAdminRef.current = !!next.run_as_admin;
-            if (next.run_as_admin && !wasOn && !(await invoke("is_elevated"))) {
-                setSaveMsg({ key: "relaunching" });
-                await invoke("relaunch_as_admin");
+            if (next.run_as_admin && !wasOn) {
+                try {
+                    if (!(await invoke("is_elevated"))) {
+                        setSaveMsg({ key: "relaunching" });
+                        await invoke("relaunch_as_admin");
+                    }
+                } catch (e) {
+                    setSaveMsg({ key: "saveFailed", error: String(e) });
+                }
             }
+            return true;
         } catch (e) {
             setSaveMsg({ key: "saveFailed", error: String(e) });
+            return false;
         }
-    }, [settings, slots, draftCurve]);
+    }, []);
+
+    // Persist discrete SystemPage changes immediately and roll back the
+    // field if save_settings fails (e.g. a declined UAC prompt).
+    const updateSystemSetting = useCallback(async (key, value) => {
+        const cur = latestRef.current.settings;
+        if (!cur || cur[key] === value) return;
+        const prevValue = cur[key];
+        const next = { ...cur, [key]: value };
+        const attemptedKey = computeAutoSaveKey(next, latestRef.current.slots);
+        setSettings((prev) => (prev ? { ...prev, [key]: value } : prev));
+        const ok = await persistSettings(next);
+        if (!ok) {
+            setSettings((prev) => {
+                if (!prev || prev[key] !== value) return prev;
+                const reverted = { ...prev, [key]: prevValue };
+                // Only advance the ref if nothing else changed mid-flight;
+                // otherwise let the auto-save effect flush those edits.
+                if (computeAutoSaveKey(prev, latestRef.current.slots) === attemptedKey) {
+                    lastSavedAutoSaveKeyRef.current = computeAutoSaveKey(
+                        reverted,
+                        latestRef.current.slots,
+                    );
+                }
+                return reverted;
+            });
+        }
+    }, [persistSettings]);
+
+    // Switch Extend / Duplicate / Pen only live via the dedicated command so
+    // topology changes never collide with debounced settings writes or Win+P sync.
+    const onSelectTopology = useCallback(async (mode) => {
+        const cur = latestRef.current.settings;
+        if (!cur || cur.topology === mode) return;
+        const prevMode = cur.topology;
+        setSettings((prev) => (prev ? { ...prev, topology: mode } : prev));
+        setSaveMsg({ key: "saving" });
+        try {
+            await invoke("set_topology", { mode });
+            setSaveMsg({ key: "saved" });
+        } catch (e) {
+            setSettings((prev) =>
+                prev && prev.topology === mode ? { ...prev, topology: prevMode } : prev,
+            );
+            setSaveMsg({ key: "saveFailed", error: String(e) });
+        }
+    }, []);
+
+    // Flush Disable touch immediately so palm-rejection toggles without the 400 ms delay.
+    const onToggleDisableTouch = useCallback((checked) => {
+        const cur = latestRef.current.settings;
+        if (!cur || cur.disable_touch === checked) return;
+        const next = { ...cur, disable_touch: checked };
+        setSettings(next);
+        persistSettings(next);
+    }, [persistSettings]);
 
     useEffect(() => {
-        if (!settings) return;
-        if (skipNextAutoSaveRef.current) {
-            skipNextAutoSaveRef.current = false;
+        if (!autoSaveKey) return;
+        if (lastSavedAutoSaveKeyRef.current === null) {
+            lastSavedAutoSaveKeyRef.current = autoSaveKey;
             return;
         }
-        const timer = setTimeout(persistSettings, 400);
-        return () => clearTimeout(timer);
-    }, [persistSettings, settings]);
+        if (autoSaveKey === lastSavedAutoSaveKeyRef.current) return;
+        autoSaveTimerRef.current = setTimeout(() => {
+            autoSaveTimerRef.current = null;
+            persistSettings();
+        }, 400);
+        return () => {
+            if (autoSaveTimerRef.current) {
+                clearTimeout(autoSaveTimerRef.current);
+                autoSaveTimerRef.current = null;
+            }
+        };
+    }, [autoSaveKey, persistSettings]);
+
+    // Keep appliedSessionSig synced whenever we are not in an active session
+    // (main.rs auto-restarts idle Listening sessions on save).
+    useEffect(() => {
+        if (!settings) return;
+        if (phase(status) !== "connected") {
+            setAppliedSessionSig(sessionParamsSignature(settings));
+        }
+    }, [settings, status]);
 
     useEffect(() => {
-        if (saveMsg?.key === "saved" || saveMsg?.key === "saveFailed") {
-            const timer = setTimeout(() => setSaveMsg(null), 3000);
+        if (saveMsg?.key === "saved") {
+            const timer = setTimeout(() => setSaveMsg(null), 2500);
             return () => clearTimeout(timer);
         }
     }, [saveMsg]);
@@ -3070,7 +3597,7 @@ export default function App({ onThemeChange }) {
     const onToggle = useCallback(async () => {
         const cur = await invoke("get_status");
         if (cur.state === "stopped") {
-            await persistSettings();
+            if (!(await persistSettings())) return;
             await invoke("start_service");
         } else {
             await invoke("stop_service");
@@ -3079,10 +3606,13 @@ export default function App({ onThemeChange }) {
 
     // Save, then restart the service so the settings apply now.
     const onConnect = useCallback(async () => {
-        await persistSettings();
+        if (!(await persistSettings())) return;
         const cur = await invoke("get_status");
         if (cur.state !== "stopped") await invoke("stop_service");
         await invoke("start_service");
+        if (latestRef.current.settings) {
+            setAppliedSessionSig(sessionParamsSignature(latestRef.current.settings));
+        }
     }, [persistSettings]);
 
     // Live-push pressure curve edits to any running session without waiting
@@ -3106,6 +3636,8 @@ export default function App({ onThemeChange }) {
     }
 
     const ph = phase(status);
+    const sessionDirty = ph === "connected"
+        && sessionParamsSignature(settings) !== appliedSessionSig;
     const shortState = {
         connected: t("stateConnected"),
         waiting: t("stateWaiting"),
@@ -3169,20 +3701,6 @@ export default function App({ onThemeChange }) {
         </>
     );
 
-    const Footer = () => (
-        <div className={styles.footer}>
-            {vddInstalled && (
-                <span className={styles.footerItem}><CheckIcon />{t("vddOk")}</span>
-            )}
-            {vmultiInstalled && (
-                <span className={styles.footerItem}><CheckIcon />{t("penOk")}</span>
-            )}
-            <span className={styles.footerEnd}>
-                {saveMsg ? t(saveMsg.key, { error: saveMsg.error }) : t("autosave")}
-            </span>
-        </div>
-    );
-
     const macros = settings.macros ?? [];
     const setMacros = (updater) => {
         setSettings((prev) => {
@@ -3198,14 +3716,23 @@ export default function App({ onThemeChange }) {
     };
 
     const ctx = {
-        t, styles, status, settings, setSettings, slots, setSlots,
+        t, styles, status, settings, setSettings, monitors, slots, setSlots,
         macros, setMacros, draftMacros, setDraftMacros,
         selectedMacroId, setSelectedMacroId, openMacrosPage,
-        draftCurve, setDraftCurve, lastError,
-        elevated, onToggle, onConnect, previewPressureCurve, previewTiltSensitivity,
-        Banners, Footer,
+        draftCurve, setDraftCurve, lastError, sessionDirty,
+        elevated, onToggle, onConnect, onSelectTopology, onToggleDisableTouch,
+        updateSystemSetting,
+        previewPressureCurve, previewTiltSensitivity,
+        Banners,
     };
     const current = PAGES.find((p) => p.id === page) ?? PAGES[0];
+
+    const showDirtyBar =
+        sessionDirty && (page === "home" || page === "display" || page === "system");
+    const isTransientSave = saveMsg?.key === "saving" || saveMsg?.key === "saved";
+    const livePenFallback = ph === "connected"
+        && !!status.pen
+        && !status.pen.toLowerCase().includes("vmulti");
 
     return (
         <div className={styles.shell}>
@@ -3222,14 +3749,93 @@ export default function App({ onThemeChange }) {
                         {t(label)}
                     </button>
                 ))}
-                <div className={styles.railStatus} title={shortState}>
-                    <span className={styles.dot} style={{ backgroundColor: PHASE_COLOR[ph] }} />
-                    {shortState}
+                <div className={styles.railFooter}>
+                    <div className={styles.railStatusRow} title={shortState}>
+                        <span className={styles.railStatusIcon}>
+                            <span className={styles.dot} style={{ backgroundColor: PHASE_COLOR[ph] }} />
+                        </span>
+                        <span className={styles.railStatusText}>{shortState}</span>
+                    </div>
+                    {vddInstalled && (
+                        <div className={styles.railStatusRow} title={t("vddOk")}>
+                            <span className={styles.railStatusIcon}><CheckIcon /></span>
+                            <span className={styles.railStatusText}>{t("vddOk")}</span>
+                        </div>
+                    )}
+                    {(vmultiInstalled || livePenFallback) && (
+                        <div
+                            className={styles.railStatusRow}
+                            title={livePenFallback ? t("penVia", { pen: status.pen }) : t("penOk")}
+                        >
+                            <span className={styles.railStatusIcon}>
+                                {livePenFallback ? (
+                                    <span
+                                        className={styles.dot}
+                                        style={{ backgroundColor: "var(--pf-phase-waiting)" }}
+                                    />
+                                ) : (
+                                    <CheckIcon />
+                                )}
+                            </span>
+                            <span className={styles.railStatusText}>
+                                {livePenFallback ? status.pen : t("penOk")}
+                            </span>
+                        </div>
+                    )}
                 </div>
             </nav>
-            <main className={styles.main}>
-                <current.Page ctx={ctx} />
-            </main>
+            <div className={styles.mainWrap}>
+                <main className={mergeClasses(styles.main, showDirtyBar && styles.mainWithDirtyBar)}>
+                    <div className={styles.pageHeader}>
+                        <h1 className={styles.pageTitle}>{t(current.label)}</h1>
+                        {isTransientSave && (
+                            <span role="status" aria-live="polite" className={styles.saveStatus}>
+                                {saveMsg.key === "saved" && <CheckIcon size={12} />}
+                                {t(saveMsg.key)}
+                            </span>
+                        )}
+                    </div>
+                    {saveMsg?.key === "saveFailed" && (
+                        <div
+                            role="alert"
+                            className={mergeClasses(styles.saveAlertBar, styles.saveAlertError)}
+                        >
+                            <span className={styles.wrap} style={{ flex: 1 }}>
+                                {t("saveFailed", { error: saveMsg.error })}
+                            </span>
+                            <Button
+                                appearance="subtle"
+                                size="small"
+                                icon={<DismissIcon />}
+                                aria-label={t("shortcutClose")}
+                                onClick={() => setSaveMsg(null)}
+                            />
+                        </div>
+                    )}
+                    {saveMsg?.key === "relaunching" && (
+                        <div
+                            role="status"
+                            aria-live="polite"
+                            className={mergeClasses(styles.saveAlertBar, styles.saveAlertInfo)}
+                        >
+                            <Spinner size="extra-tiny" />
+                            <span>{t("relaunching")}</span>
+                        </div>
+                    )}
+                    <current.Page ctx={ctx} />
+                </main>
+                {showDirtyBar && (
+                    <div role="status" aria-live="polite" className={styles.dirtyBar}>
+                        <span className={styles.dirtyBarIcon} aria-hidden="true">
+                            <InfoGlyph />
+                        </span>
+                        <span className={styles.dirtyBarText}>{t("sessionDirtyBanner")}</span>
+                        <Button appearance="primary" onClick={onConnect}>
+                            {t("applyAndReconnect")}
+                        </Button>
+                    </div>
+                )}
+            </div>
         </div>
     );
 }

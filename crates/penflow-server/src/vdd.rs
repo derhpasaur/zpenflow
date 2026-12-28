@@ -72,8 +72,8 @@ use windows::Win32::Foundation::{
     CloseHandle, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, HANDLE, HWND, LUID,
 };
 use windows::Win32::Graphics::Gdi::{
-    ChangeDisplaySettingsExW, CDS_UPDATEREGISTRY, DEVMODEW, DISP_CHANGE_SUCCESSFUL,
-    DM_DISPLAYFREQUENCY, DM_PELSHEIGHT, DM_PELSWIDTH,
+    ChangeDisplaySettingsExW, CDS_UPDATEREGISTRY, DEVMODEW, DISP_CHANGE_BADMODE,
+    DISP_CHANGE_SUCCESSFUL, DM_DISPLAYFREQUENCY, DM_PELSHEIGHT, DM_PELSWIDTH,
 };
 use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
 use windows::Win32::System::Threading::{
@@ -2202,7 +2202,8 @@ pub fn force_monitor_mode(
         .collect();
     let device_pcwstr = PCWSTR(wide.as_ptr());
 
-    let result = unsafe {
+    // Import DISP_CHANGE_BADMODE alongside DISP_CHANGE_SUCCESSFUL
+    let mut result = unsafe {
         ChangeDisplaySettingsExW(
             device_pcwstr,
             Some(&devmode as *const DEVMODEW),
@@ -2211,6 +2212,20 @@ pub fn force_monitor_mode(
             None,
         )
     };
+
+    if result == DISP_CHANGE_BADMODE && refresh_hz > 0 {
+        devmode.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT;
+        devmode.dmDisplayFrequency = 0;
+        result = unsafe {
+            ChangeDisplaySettingsExW(
+                device_pcwstr,
+                Some(&devmode as *const DEVMODEW),
+                None,
+                CDS_UPDATEREGISTRY,
+                None,
+            )
+        };
+    }
 
     if result == DISP_CHANGE_SUCCESSFUL {
         Ok(())

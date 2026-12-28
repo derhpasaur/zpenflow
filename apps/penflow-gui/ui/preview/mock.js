@@ -22,9 +22,9 @@ let settings = {
     fps: 60,
     codec: "hevc",
     bindings: {
-        button_0: { kind: "shortcut", keys: ["Ctrl"], mode: "hold" },
-        button_1: { kind: "shortcut", keys: ["Shift"], mode: "hold" },
-        button_2: { kind: "shortcut", keys: ["E"], mode: "tap" },
+        button_0: { kind: "eraser" },
+        button_1: { kind: "barrel" },
+        button_2: { kind: "mouse", button: "right", mode: "tap" },
     },
     macros: [],
     pressure_curve: {
@@ -42,9 +42,10 @@ let settings = {
     run_as_admin: false,
     hud_enabled: true,
     topology: q.get("mode") ?? "extend",
-    screen_off: false,
+    duplicate_resolution: { mode: "match_extend" },
+    target_monitor: null,
     disable_touch: false,
-    language: q.get("lang") ?? "zh",
+    language: q.get("lang") ?? "en",
 };
 
 const listeners = new Map();
@@ -56,7 +57,17 @@ function emit(event, payload) {
 
 const handlers = {
     get_settings: () => settings,
-    save_settings: ({ new: next }) => { settings = next; },
+    save_settings: ({ new: next }) => {
+        // Mirror Rust Phase 2 hardening: topology is mutated via set_topology / Win+P only.
+        settings = { ...next, topology: settings.topology };
+    },
+    set_topology: ({ mode }) => {
+        settings = { ...settings, topology: mode };
+    },
+    list_monitors: () => [
+        { device_name: "\\\\.\\DISPLAY1", width: 3840, height: 2400, is_primary: true },
+        { device_name: "\\\\.\\DISPLAY2", width: 2560, height: 1440, is_primary: false },
+    ],
     preview_pressure_curve: ({ curve }) => { settings = { ...settings, pressure_curve: curve }; },
     preview_tilt_sensitivity: ({ tiltSensitivity, tilt_sensitivity }) => { const v = tiltSensitivity ?? tilt_sensitivity; settings = { ...settings, tilt_sensitivity: v }; },
     get_status: () => status,
@@ -66,9 +77,11 @@ const handlers = {
     relaunch_as_admin: () => {},
     is_vdd_installed: () => q.get("vdd") !== "0",
     is_vmulti_installed: () => q.get("pen") !== "0",
+    vmulti_other_driver: () => null,
     install_vdd: () => new Promise((r) => setTimeout(r, 800)),
     install_vmulti: () => new Promise((r) => setTimeout(r, 800)),
     system_language_is_chinese: () => true,
+    set_window_theme: () => {},
     open_log_folder: () => {},
     "plugin:event|listen": ({ event, handler }) => {
         const id = nextId++;
@@ -76,6 +89,12 @@ const handlers = {
         return id;
     },
     "plugin:event|unlisten": ({ eventId }) => { listeners.delete(eventId); },
+};
+
+// DevTools helper to simulate external Win+P / Windows Display Settings sync.
+window.__emitWinP = (mode) => {
+    settings = { ...settings, topology: mode };
+    emit("settings-changed", settings);
 };
 
 window.__TAURI_INTERNALS__ = {
@@ -96,7 +115,7 @@ window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener: () => {} };
 // ?page= opens a page by clicking its nav button once the UI is up.
 const page = q.get("page");
 if (page) {
-    const index = { home: 0, display: 1, pen: 2, system: 3 }[page] ?? 0;
+    const index = { home: 0, display: 1, pen: 2, macros: 3, system: 4 }[page] ?? 0;
     const tryOpen = () => {
         const buttons = document.querySelectorAll("nav button");
         if (buttons.length > index) buttons[index].click();

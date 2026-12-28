@@ -44,7 +44,16 @@ class PenflowClient(
     sealed class State {
         object Disconnected : State()
         object Connecting : State()
-        data class Connected(val width: Int, val height: Int, val fps: Int) : State()
+        data class Connected(
+            val width: Int,
+            val height: Int,
+            val fps: Int,
+            val cropRight: Int = 0,
+            val cropBottom: Int = 0,
+        ) : State() {
+            val activeWidth: Int get() = (width - cropRight).coerceAtLeast(1)
+            val activeHeight: Int get() = (height - cropBottom).coerceAtLeast(1)
+        }
         data class Error(val message: String) : State()
     }
 
@@ -64,15 +73,18 @@ class PenflowClient(
     private class VideoParams(
         val width: Int, val height: Int, val fps: Int, val codec: Byte,
         val csd0: ByteArray, val out: DataOutputStream,
+        val cropRight: Int = 0, val cropBottom: Int = 0,
     )
     private class Session(
         val id: Long,
         val socket: LocalSocket,
         val output: DataOutputStream,
+        val deviceCaps: DeviceCaps,
         val sendMutex: Mutex = Mutex(),
         val live: AtomicBoolean = AtomicBoolean(false),
         val keyframePending: AtomicBoolean = AtomicBoolean(false),
         val fatalSent: AtomicBoolean = AtomicBoolean(false),
+        val capsRefreshRequested: AtomicBoolean = AtomicBoolean(false),
         @Volatile var hasKeyframeRequest: Boolean = false,
         @Volatile var lastKeyframeRequestNs: Long = 0L,
         @Volatile var streamStartMs: Long = 0L,
@@ -88,6 +100,7 @@ class PenflowClient(
     private val sessionSeq = AtomicLong(0L)
     private val connectGen = AtomicLong(0L)
     @Volatile private var activeSession: Session? = null
+    private var desiredDeviceCaps: DeviceCaps? = null
     private var disconnectedEmitted = true
     /** Pending [disconnectAfter]. */
     private var idleDisconnectJob: Job? = null
@@ -157,6 +170,7 @@ class PenflowClient(
         synchronized(stateLock) {
             myGen = connectGen.incrementAndGet()
             stopRequested = false
+            desiredDeviceCaps = deviceCaps
             oldJob = connectJob
             connectJob = null
         }
@@ -183,16 +197,17 @@ class PenflowClient(
                     // BufferedInputStream collapses tiny header reads (1B type, 4B len,
                     // 8B pts, etc.) into bulk kernel reads off the LocalSocket.
                     val input = DataInputStream(BufferedInputStream(s.inputStream, STREAM_READ_BUF_BYTES))
-                    val created = Session(sessionSeq.incrementAndGet(), s, out)
-                    val installed = synchronized(stateLock) {
+                    val created = synchronized(stateLock) {
                         if (stopRequested || connectGen.get() != myGen) {
-                            false
+                            null
                         } else {
-                            activeSession = created
-                            true
+                            val caps = desiredDeviceCaps ?: deviceCaps
+                            Session(sessionSeq.incrementAndGet(), s, out, caps).also {
+                                activeSession = it
+                            }
                         }
                     }
-                    if (!installed) {
+                    if (created == null) {
                         runCatching { s.close() }
                         break
                     }
@@ -200,7 +215,7 @@ class PenflowClient(
                     sock = null
                     // handshakeAndPump returns when the session ends
                     // (clean disconnect or read-loop EOF/error).
-                    handshakeAndPump(created, myGen, input, deviceCaps)
+                    handshakeAndPump(created, myGen, input, created.deviceCaps)
                     // Steady stream → reset backoff; rapid <3 s drops (or
                     // handshake failures before a stream starts) keep
                     // exponential backoff so fatal decoder loops don't churn.
@@ -213,7 +228,11 @@ class PenflowClient(
                 } catch (e: kotlinx.coroutines.CancellationException) {
                     throw e
                 } catch (t: Throwable) {
-                    Log.w(TAG, "session ended (${t.javaClass.simpleName}: ${t.message}); will retry")
+                    if (session?.capsRefreshRequested?.get() == true) {
+                        Log.i(TAG, "session ended for device-caps refresh; reconnecting")
+                    } else {
+                        Log.w(TAG, "session ended (${t.javaClass.simpleName}: ${t.message}); will retry")
+                    }
                 } finally {
                     runCatching { sock?.close() }
                     if (session != null) {
@@ -221,9 +240,15 @@ class PenflowClient(
                     }
                 }
                 if (stopRequested || connectGen.get() != myGen) break
-                emitDisconnectedOnce(myGen)
-                kotlinx.coroutines.delay(backoffMs)
-                backoffMs = (backoffMs * 2).coerceAtMost(5000L)
+                val immediateReconnect = session?.capsRefreshRequested?.get() == true
+                if (immediateReconnect) {
+                    backoffMs = 500L
+                    kotlinx.coroutines.delay(CAPS_REFRESH_DELAY_MS)
+                } else {
+                    emitDisconnectedOnce(myGen)
+                    kotlinx.coroutines.delay(backoffMs)
+                    backoffMs = (backoffMs * 2).coerceAtMost(5000L)
+                }
             }
             emitDisconnectedOnce(myGen)
         }
@@ -232,6 +257,50 @@ class PenflowClient(
                 connectJob = newJob
             } else {
                 newJob.cancel()
+            }
+        }
+    }
+
+    /**
+     * Updates the [DeviceCaps] advertised in HELLO_ANDROID (e.g. when the
+     * real status-bar top inset arrives via WindowInsets after [connect],
+     * or display bounds/orientation change).
+     *
+     * If a session is already active with different caps, sends a clean
+     * empty ANDROID_GOODBYE and closes its socket so the reconnect loop
+     * immediately re-handshakes with the updated caps.
+     */
+    fun updateDeviceCaps(deviceCaps: DeviceCaps) {
+        val sessionToRestart = synchronized(stateLock) {
+            if (desiredDeviceCaps == deviceCaps) return
+            desiredDeviceCaps = deviceCaps
+            val cur = activeSession
+            if (cur != null && cur.deviceCaps != deviceCaps) cur else null
+        }
+        if (sessionToRestart != null && sessionToRestart.capsRefreshRequested.compareAndSet(false, true)) {
+            Log.i(
+                TAG,
+                "device caps changed (${sessionToRestart.deviceCaps.displayWidth}x${sessionToRestart.deviceCaps.displayHeight} " +
+                    "topInset=${sessionToRestart.deviceCaps.topInsetPx} -> " +
+                    "${deviceCaps.displayWidth}x${deviceCaps.displayHeight} topInset=${deviceCaps.topInsetPx}); reconnecting",
+            )
+            scope.launch {
+                try {
+                    sessionToRestart.sendMutex.withLock {
+                        if (activeSession === sessionToRestart && !sessionToRestart.fatalSent.get()) {
+                            Protocol.sendMsg(
+                                sessionToRestart.output,
+                                Protocol.MSG_ANDROID_GOODBYE,
+                                ByteArray(0),
+                            )
+                        }
+                    }
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (_: Throwable) {
+                } finally {
+                    closeSessionSocket(sessionToRestart)
+                }
             }
         }
     }
@@ -310,6 +379,7 @@ class PenflowClient(
         pendingFrameSamples.clear()
 
         // 1. send HELLO_ANDROID
+        session.sendMutex.withLock {
                 Protocol.sendMsg(
                     out,
                     Protocol.MSG_HELLO_ANDROID,
@@ -322,7 +392,9 @@ class PenflowClient(
                         // restart capture without dropping the connection.
                         // 3 = we support live CLIENT_CONFIG screen_off toggles
                         // (entering and leaving PenOnly mid-session without reconnect).
-                        protocolVersion = 3,
+                        // 4 = we understand trailing crop_right / crop_bottom bytes
+                        // in HELLO_PC and hardware-crop mod-8 padded frames.
+                        protocolVersion = 4,
                         displayWidth = deviceCaps.displayWidth,
                         displayHeight = deviceCaps.displayHeight,
                         penMaxPressure = deviceCaps.penMaxPressure,
@@ -333,6 +405,7 @@ class PenflowClient(
                         topInsetPx = deviceCaps.topInsetPx,
                     )
                 )
+        }
 
                 // 2. wait for HELLO_PC. CLIENT_CONFIG may arrive either before
                 //    HELLO_PC (Phase 1 session.rs) or after it (legacy / PenOnly).
@@ -359,7 +432,11 @@ class PenflowClient(
                         )
                     }
                 }
-                Log.i(TAG, "HELLO_PC ${hello.width}x${hello.height}@${hello.fps} codec=${hello.codec}")
+                Log.i(
+                    TAG,
+                    "HELLO_PC ${hello.width}x${hello.height}@${hello.fps} " +
+                        "crop=${hello.cropRight}x${hello.cropBottom} codec=${hello.codec}",
+                )
 
                 // 3. wait for VIDEO_CONFIG (csd-0). CLIENT_CONFIG may
                 //    interleave; SCREEN_OFF means no VIDEO_CONFIG is coming.
@@ -394,7 +471,16 @@ class PenflowClient(
                 if (screenOff) {
                     Log.i(TAG, "screen_off — skipping decoder, panel is input-only")
                 } else {
-                    val params = VideoParams(hello.width, hello.height, hello.fps, hello.codec, csd0!!, out)
+                    val params = VideoParams(
+                        width = hello.width,
+                        height = hello.height,
+                        fps = hello.fps,
+                        codec = hello.codec,
+                        csd0 = csd0!!,
+                        out = out,
+                        cropRight = hello.cropRight,
+                        cropBottom = hello.cropBottom,
+                    )
                     session.videoParams = params
                     val surface = surfaceProvider()
                     if (surface == null || !surface.isValid) {
@@ -435,7 +521,16 @@ class PenflowClient(
                     }
                 }
                 session.streamStartMs = android.os.SystemClock.elapsedRealtime()
-                emitState(gen, State.Connected(hello.width, hello.height, hello.fps))
+                emitState(
+                    gen,
+                    State.Connected(
+                        hello.width,
+                        hello.height,
+                        hello.fps,
+                        cropRight = hello.cropRight,
+                        cropBottom = hello.cropBottom,
+                    ),
+                )
 
                 // 5. read frames forever (this is the session lifetime —
                 //    we await the read loop so handshakeAndPump only
@@ -494,6 +589,8 @@ class PenflowClient(
         val height = hello?.height ?: old?.height
         val fps = hello?.fps ?: old?.fps
         val codec = hello?.codec ?: old?.codec
+        val cropRight = hello?.cropRight ?: old?.cropRight ?: 0
+        val cropBottom = hello?.cropBottom ?: old?.cropBottom ?: 0
         if (width == null || height == null || fps == null || codec == null) {
             Log.w(TAG, "VIDEO_CONFIG arrived with incomplete stream params (hello=$hello old=${old != null}); ignoring")
             return true
@@ -502,8 +599,13 @@ class PenflowClient(
             width = width, height = height,
             fps = fps, codec = codec,
             csd0 = csd0, out = session.output,
+            cropRight = cropRight, cropBottom = cropBottom,
         )
-        Log.i(TAG, "new stream ${params.width}x${params.height}@${params.fps} codec=${params.codec}")
+        Log.i(
+            TAG,
+            "new stream ${params.width}x${params.height}@${params.fps} " +
+                "crop=${params.cropRight}x${params.cropBottom} codec=${params.codec}",
+        )
         session.streamStartMs = android.os.SystemClock.elapsedRealtime()
         pendingFrameSamples.clear()
         synchronized(decoderLock) {
@@ -531,7 +633,16 @@ class PenflowClient(
             }
             if (!installed) created.stop()
         }
-        emitState(gen, State.Connected(params.width, params.height, params.fps))
+        emitState(
+            gen,
+            State.Connected(
+                params.width,
+                params.height,
+                params.fps,
+                cropRight = params.cropRight,
+                cropBottom = params.cropBottom,
+            ),
+        )
         return true
     }
 
@@ -719,7 +830,16 @@ class PenflowClient(
                             val pendingHello = nextStream
                             if (pendingHello != null) {
                                 nextStream = null
-                                emitState(gen, State.Connected(pendingHello.width, pendingHello.height, pendingHello.fps))
+                                emitState(
+                                    gen,
+                                    State.Connected(
+                                        pendingHello.width,
+                                        pendingHello.height,
+                                        pendingHello.fps,
+                                        cropRight = pendingHello.cropRight,
+                                        cropBottom = pendingHello.cropBottom,
+                                    ),
+                                )
                             }
                         }
                     } catch (e: Exception) {
@@ -927,6 +1047,7 @@ class PenflowClient(
             connectJob = null
             oldSession = activeSession
             activeSession = null
+            desiredDeviceCaps = null
         }
         oldJob?.cancel()
         if (oldSession != null) {
@@ -982,5 +1103,7 @@ class PenflowClient(
         private const val SOCKET_SEND_BUF_BYTES = 256 * 1024
         /** User-space read buffer size wrapping the LocalSocket input stream. */
         private const val STREAM_READ_BUF_BYTES = 64 * 1024
+        /** Short pause before re-handshaking after a live DeviceCaps/topInset update. */
+        private const val CAPS_REFRESH_DELAY_MS = 50L
     }
 }

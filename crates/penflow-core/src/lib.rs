@@ -91,6 +91,8 @@ pub struct Engine {
     /// except on a display rotated by 90 / 270 degrees: frames come in the
     /// display mode's unrotated orientation.
     frame_size: (u32, u32),
+    /// Trailing `(crop_right, crop_bottom)` padding pixels when mod-8 padding is active.
+    crop: (u8, u8),
     /// `DXGI_MODE_ROTATION` of the frames relative to the desktop (1 =
     /// upright). Not always the output's rotation: some drivers (e.g.
     /// the IddCx virtual display) deliver rotated desktops upright.
@@ -151,6 +153,7 @@ impl Engine {
             packet_queue_capacity: 2,
             pts_epoch: None,
             max_encode_size: None,
+            pad_mod8: false,
             with_worker: true,
         }
     }
@@ -222,6 +225,11 @@ impl Engine {
         self.frame_size
     }
 
+    /// Trailing `(crop_right, crop_bottom)` padded pixels to crop on display.
+    pub fn crop(&self) -> (u8, u8) {
+        self.crop
+    }
+
     /// How the encoded video is rotated relative to the desktop, in
     /// degrees (0, 90, 180, 270). The tablet shows the video as is, so
     /// pen coordinates must be rotated by this, not by the output's
@@ -266,6 +274,9 @@ pub struct EngineBuilder {
     /// Optional aspect-fit GPU downscale cap `(max_w, max_h)`. `None` encodes
     /// at native capture dimensions.
     max_encode_size: Option<(u32, u32)>,
+    /// Pad encoded dimensions up to multiples of 8 (with edge-clamped
+    /// right/bottom padding) and report the excess via [`Engine::crop`].
+    pad_mod8: bool,
     /// May routes run in the media worker process?
     with_worker: bool,
 }
@@ -324,6 +335,12 @@ impl EngineBuilder {
     /// aspect ratio (never upscales; rounds both axes to even pixels).
     pub fn max_encode_size(mut self, max: Option<(u32, u32)>) -> Self {
         self.max_encode_size = max.filter(|&(w, h)| w >= 2 && h >= 2);
+        self
+    }
+
+    /// Pad active dimensions up to multiples of 8 for encoder/decoder stability.
+    pub fn pad_mod8(mut self, pad: bool) -> Self {
+        self.pad_mod8 = pad;
         self
     }
 
@@ -458,12 +475,24 @@ impl EngineBuilder {
         // not the desktop rectangle's.
         let frame_mode = capturer.frame_mode();
         let (capture_width, capture_height) = (frame_mode.width, frame_mode.height);
-        let (width, height) =
+        let (active_width, active_height) =
             resolve_encode_size((capture_width, capture_height), self.max_encode_size);
-        if (width, height) != (capture_width, capture_height) {
+        let (width, height) = if self.pad_mod8 {
+            (align_up_8(active_width), align_up_8(active_height))
+        } else {
+            (active_width, active_height)
+        };
+        let crop_right = (width - active_width) as u8;
+        let crop_bottom = (height - active_height) as u8;
+        if (active_width, active_height) != (capture_width, capture_height) {
             eprintln!(
-                "[engine] downscaling capture {capture_width}x{capture_height} -> encode {width}x{height} (cap {:?})",
+                "[engine] downscaling capture {capture_width}x{capture_height} -> active {active_width}x{active_height} (cap {:?})",
                 self.max_encode_size
+            );
+        }
+        if (crop_right, crop_bottom) != (0, 0) {
+            eprintln!(
+                "[engine] mod-8 padding active {active_width}x{active_height} -> encode {width}x{height} (crop {crop_right}x{crop_bottom})"
             );
         }
         let converter = ColorConverter::new(&ctx, width, height, self.fps).map_err(encode)?;
@@ -490,6 +519,8 @@ impl EngineBuilder {
             PipelineConfig {
                 width,
                 height,
+                active_width,
+                active_height,
                 capture_width,
                 capture_height,
                 fps: self.fps,
@@ -507,6 +538,7 @@ impl EngineBuilder {
         Ok(Engine {
             monitor: monitor.clone(),
             frame_size: (width, height),
+            crop: (crop_right, crop_bottom),
             frame_rotation: frame_mode.rotation,
             codec,
             route: format!("{candidate}, {codec:?}"),
@@ -527,12 +559,14 @@ impl EngineBuilder {
             fps: self.fps,
             since_epoch: self.pts_epoch.map_or(Duration::ZERO, |e| e.elapsed()),
             max_encode_size: self.max_encode_size,
+            pad_mod8: self.pad_mod8,
         };
         let (worker, started) =
             WorkerEngine::spawn(&exe, pref, &request, self.packet_queue_capacity)?;
         Ok(Engine {
             monitor: monitor.clone(),
             frame_size: started.frame_size,
+            crop: started.crop,
             frame_rotation: match started.rotation_degrees {
                 90 => 2,
                 180 => 3,
@@ -544,6 +578,12 @@ impl EngineBuilder {
             backend: Some(Backend::Worker(worker)),
         })
     }
+}
+
+/// Round `v` up to the next multiple of 8 (for NV12 / MediaCodec mod-8 padding).
+#[cfg(any(windows, test))]
+pub(crate) const fn align_up_8(v: u32) -> u32 {
+    (v + 7) & !7
 }
 
 /// Aspect-fit `(cap_w, cap_h)` inside `cap` without upscaling, rounding
@@ -644,6 +684,15 @@ mod tests {
             super::resolve_encode_size((3840, 2400), Some((1, 1200))),
             (3840, 2400)
         );
+    }
+
+    #[test]
+    fn align_up_8_rounds_up_to_mod8() {
+        assert_eq!(super::align_up_8(0), 0);
+        assert_eq!(super::align_up_8(1384), 1384);
+        assert_eq!(super::align_up_8(1386), 1392);
+        assert_eq!(super::align_up_8(1650), 1656);
+        assert_eq!(super::align_up_8(2200), 2200);
     }
 
     #[cfg(windows)]

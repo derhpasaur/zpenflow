@@ -105,8 +105,9 @@ cbuffer ConvertParams : register(b0) {
     // correctly regardless of the user's slider position.
     // Read from `DisplayConfigGetDeviceInfo(GET_SDR_WHITE_LEVEL)`.
     float scrgb_sdr_scale;
-    float _pad0;
-    float _pad1;
+    // target / active UV multiplier so [0, active) samples exact texel centers
+    // and [active, target) edge-clamps via `D3D11_TEXTURE_ADDRESS_CLAMP`.
+    float2 uv_scale;
 };
 
 // === DirectXTK `Utilities.fxh` (MIT, Microsoft) ===
@@ -147,7 +148,7 @@ struct VS_OUT {
 };
 
 float4 ps_main(VS_OUT i) : SV_TARGET {
-    float4 src = input_tex.Sample(samp, i.uv);
+    float4 src = input_tex.Sample(samp, i.uv * uv_scale);
 
     if (input_color_space == 0) {
         // Source is sRGB-encoded SDR (BGRA8 / RGBA8). Sampler returns
@@ -207,8 +208,7 @@ float4 ps_main(VS_OUT i) : SV_TARGET {
 struct ConvertParams {
     input_color_space: u32,
     scrgb_sdr_scale: f32,
-    _pad0: f32,
-    _pad1: f32,
+    uv_scale: [f32; 2],
 }
 
 /// Logical input color space the shader knows how to consume. Drives
@@ -254,6 +254,8 @@ pub fn input_color_space_for(fmt: DXGI_FORMAT) -> Option<InputColorSpace> {
 /// SDR sources intentionally routed through the shader path whenever
 /// `capture_size != encode_size`.
 pub struct TonemapBlitter {
+    active_w: u32,
+    active_h: u32,
     target_w: u32,
     target_h: u32,
     vs: ID3D11VertexShader,
@@ -275,13 +277,16 @@ pub struct TonemapBlitter {
 impl TonemapBlitter {
     /// Build a tonemap blitter that writes into `target_keepalive`
     /// (a BGRA8 texture; same buffer the rest of the pipeline already
-    /// uses). `target_w` and `target_h` are the encode keepalive
-    /// dimensions (MUST match `target_keepalive`'s actual size), which
-    /// may be smaller than the captured frame when GPU downscaling is
-    /// active.
+    /// uses). `active_w` and `active_h` are the visible desktop region
+    /// dimensions inside the keepalive; `target_w` and `target_h` are the
+    /// full mod-8 encode keepalive dimensions (MUST match
+    /// `target_keepalive`'s actual size). Any excess `[active, target)`
+    /// strip is filled via hardware `D3D11_TEXTURE_ADDRESS_CLAMP`.
     pub fn new(
         ctx: &D3d11Context,
         target_keepalive: &ID3D11Texture2D,
+        active_w: u32,
+        active_h: u32,
         target_w: u32,
         target_h: u32,
     ) -> EngineResult<Self> {
@@ -377,6 +382,8 @@ impl TonemapBlitter {
         let constant_buffer = cb.ok_or(EngineError::NotInitialized)?;
 
         Ok(Self {
+            active_w,
+            active_h,
             target_w,
             target_h,
             vs,
@@ -439,8 +446,10 @@ impl TonemapBlitter {
         let params = ConvertParams {
             input_color_space: cs as u32,
             scrgb_sdr_scale: self.current_scrgb_sdr_scale(),
-            _pad0: 0.0,
-            _pad1: 0.0,
+            uv_scale: [
+                self.target_w as f32 / self.active_w.max(1) as f32,
+                self.target_h as f32 / self.active_h.max(1) as f32,
+            ],
         };
         unsafe {
             let mut mapped =
@@ -582,7 +591,7 @@ mod tests {
 
         let ctx = D3d11Context::create_high_perf().expect("d3d11 ctx");
         let keepalive = create_bgra_keepalive_texture(&ctx.device, 256, 144).expect("keepalive");
-        let blitter = TonemapBlitter::new(&ctx, &keepalive, 256, 144).expect("blitter");
+        let blitter = TonemapBlitter::new(&ctx, &keepalive, 256, 144, 256, 144).expect("blitter");
 
         // Synthetic RGBA16F input texture.
         let desc = D3D11_TEXTURE2D_DESC {
@@ -620,7 +629,7 @@ mod tests {
 
         let ctx = D3d11Context::create_high_perf().expect("d3d11 ctx");
         let keepalive = create_bgra_keepalive_texture(&ctx.device, 256, 144).expect("keepalive");
-        let blitter = TonemapBlitter::new(&ctx, &keepalive, 256, 144).expect("blitter");
+        let blitter = TonemapBlitter::new(&ctx, &keepalive, 256, 144, 256, 144).expect("blitter");
 
         let desc = D3D11_TEXTURE2D_DESC {
             Width: 256,
