@@ -184,7 +184,7 @@ public static class PenflowBlobs2 {
     } finally { $bmp.Dispose() }
 }
 
-function Build-PenflowSimForVM {
+function Invoke-PenflowSimBuildForVM {
     # The guest is a fresh Windows without the VC++ runtime, so link the C
     # runtime statically. Separate target dir keeps the normal build cache.
     param([string]$Repo)

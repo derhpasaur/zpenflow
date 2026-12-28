@@ -31,7 +31,7 @@ $cred = Get-PenflowGuestCredential -Root $Root
 
 if (-not $NoBuild) {
     Write-Host '[test] building penflow-sim (release)'
-    $null = Build-PenflowSimForVM -Repo $repo
+    $null = Invoke-PenflowSimBuildForVM -Repo $repo
 }
 
 # A VM with a GPU partition (Enable-PenflowVMGpu.ps1) can't apply checkpoints.

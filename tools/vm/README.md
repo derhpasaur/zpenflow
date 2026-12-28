@@ -43,7 +43,7 @@ each output.
 | `guest/Set-MonitorLayout.ps1` | Run in the guest (through `Invoke-GuestInteractive`) to move the second display `-Side Left\|Right\|Above` the primary, rotate it (`-Rotation 0\|90\|180\|270`) or change its resolution (`-Width`/`-Height`; the virtual display only offers the modes in its `vdd_settings.xml`). Needs a second display, e.g. the virtual display driver. With the second display left of or above the primary, `Invoke-PenflowVMTest.ps1 -Backend vmulti` checks that the pen lands on the target monitor; before the fix for #64 it landed one monitor to the left and no pen input reached the probe. |
 
 Hardware tests (`cargo test -p penflow-core -- --include-ignored`, and
-`video_session_streams_frames` in `penflow-sim`) can run in the guest too: build them with `+crt-static` (see `Build-PenflowSimForVM` in
+`video_session_streams_frames` in `penflow-sim`) can run in the guest too: build them with `+crt-static` (see `Invoke-PenflowSimBuildForVM` in
 `PenflowVM.Common.ps1`), copy the test binary over, and run it through
 `Invoke-GuestInteractive`.
 
