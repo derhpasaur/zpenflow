@@ -230,10 +230,15 @@ pub enum TopologyMode {
 }
 
 fn default_bitrate() -> u32 {
-    50_000_000
+    25_000_000
 }
+
+pub const DEFAULT_FPS: u32 = 120;
+pub const MIN_FPS: u32 = 24;
+pub const MAX_FPS: u32 = 165;
+
 fn default_fps() -> u32 {
-    120
+    DEFAULT_FPS
 }
 fn default_codec() -> SettingsCodec {
     SettingsCodec::Hevc
@@ -394,6 +399,16 @@ impl From<PressureCurveSettings> for penflow_core::inject::pressure::PressureCur
 }
 
 pub fn validate(s: &Settings) -> Result<(), String> {
+    s.vdd_resolution.validate()?;
+    s.duplicate_resolution.validate()?;
+    if !(MIN_FPS..=MAX_FPS).contains(&s.fps) {
+        return Err(format!("fps must be between {MIN_FPS} and {MAX_FPS}"));
+    }
+    if let Some(ref dev) = s.target_monitor {
+        if dev.trim().is_empty() {
+            return Err("target_monitor must not be empty".into());
+        }
+    }
     s.vdd_resolution.validate()?;
     s.duplicate_resolution.validate()?;
     if let Some(ref dev) = s.target_monitor {
@@ -946,9 +961,10 @@ fn refuse_reparse_points(path: &std::path::Path) -> std::io::Result<()> {
 }
 
 fn render_vdd_settings_xml(resolution: DisplayResolution, fps: u32) -> String {
+    let preferred_hz = if fps > 0 { fps } else { DEFAULT_FPS };
     let mut rates = vec![60u32, 90, 120];
-    if fps > 0 && !rates.contains(&fps) {
-        rates.push(fps);
+    if !rates.contains(&preferred_hz) {
+        rates.push(preferred_hz);
         rates.sort_unstable();
     }
     let global_rates: String = rates
@@ -959,14 +975,6 @@ fn render_vdd_settings_xml(resolution: DisplayResolution, fps: u32) -> String {
 
     format!(
         r#"<?xml version='1.0' encoding='utf-8'?>
-<!--
-  Penflow VDD configuration.
-
-  This installed copy is generated from the GUI's virtual-display
-  resolution setting. The checked-in template defaults to 2880x1800 for
-  the MovinkPad Pro 14, but users can choose another even width/height
-  and the next VDD enable cycle will publish that mode.
--->
 <vdd_settings>
     <monitors>
         <count>1</count>
@@ -981,7 +989,7 @@ fn render_vdd_settings_xml(resolution: DisplayResolution, fps: u32) -> String {
         <resolution>
             <width>{}</width>
             <height>{}</height>
-            <refresh_rate>120</refresh_rate>
+            <refresh_rate>{preferred_hz}</refresh_rate>
         </resolution>
     </resolutions>
     <options>
@@ -1079,6 +1087,49 @@ mod tests {
         .validate()
         .expect_err("odd width should be rejected");
         assert!(err.contains("even"));
+    }
+
+    #[test]
+    fn vdd_xml_publishes_selected_and_custom_refresh_rates() {
+        let xml = render_vdd_settings_xml(
+            DisplayResolution {
+                width: 2880,
+                height: 1800,
+            },
+            75,
+        );
+        assert!(xml.contains("<g_refresh_rate>75</g_refresh_rate>"));
+        assert!(xml.contains("<refresh_rate>75</refresh_rate>"));
+
+        let xml_preset = render_vdd_settings_xml(
+            DisplayResolution {
+                width: 2880,
+                height: 1800,
+            },
+            90,
+        );
+        assert!(xml_preset.contains("<refresh_rate>90</refresh_rate>"));
+        assert_eq!(
+            xml_preset
+                .matches("<g_refresh_rate>90</g_refresh_rate>")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn fps_validation_rejects_out_of_range() {
+        let mut s = Settings {
+            fps: MIN_FPS - 1,
+            ..Default::default()
+        };
+        assert!(validate(&s).is_err());
+
+        s.fps = MAX_FPS + 1;
+        assert!(validate(&s).is_err());
+
+        s.fps = 75;
+        validate(&s).expect("custom fps within bounds should validate");
     }
 
     #[test]

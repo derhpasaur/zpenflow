@@ -4,6 +4,7 @@ import {
     Input,
     Switch,
     Dropdown,
+    Combobox,
     Option,
     OptionGroup,
     SpinButton,
@@ -195,7 +196,7 @@ const useStyles = makeStyles({
     heroText: { flex: 1, minWidth: 0 },
     heroTitle: { fontSize: "18px", fontWeight: 600 },
     heroSub: {
-        marginTop: "2px",
+        marginTop: "3px",
         color: tokens.colorNeutralForeground2,
         overflow: "hidden",
         textOverflow: "ellipsis",
@@ -249,7 +250,6 @@ const useStyles = makeStyles({
     },
     rowText: { minWidth: 0 },
     rowDesc: {
-        marginTop: "2px",
         fontSize: "12px",
         color: tokens.colorNeutralForeground3,
     },
@@ -258,6 +258,11 @@ const useStyles = makeStyles({
         alignItems: "center",
         gap: "8px",
         flexShrink: 0,
+    },
+    inlineDesc: {
+        marginLeft: "4px",
+        fontSize: "12px",
+        color: tokens.colorNeutralForeground3,
     },
     seg: {
         display: "inline-flex",
@@ -312,7 +317,35 @@ const useStyles = makeStyles({
         backgroundColor: tokens.colorNeutralStroke1,
         pointerEvents: "none",
     },
-    sliderValue: { width: "76px", textAlign: "right" },
+    sliderValue: {
+        width: "48px",
+        textAlign: "right",
+        paddingRight: "12px",
+    },
+    sliderCombo: {
+        width: "88px",
+        minWidth: "0",
+    },
+    sliderComboInput: {
+        width: "100%",
+        minWidth: "0",
+        textAlign: "left",
+    },
+    sliderComboListbox: {
+        minWidth: "88px",
+        width: "max-content",
+        boxSizing: "border-box",
+        maxHeight: "200px",
+        overflowY: "auto",
+    },
+    sliderUnit: {
+        width: "36px",
+        flexShrink: 0,
+        fontSize: "12px",
+        textAlign: "right",
+        color: tokens.colorNeutralForeground3,
+        paddingBottom: "2px",
+    },
     footer: {
         marginTop: "auto",
         display: "flex",
@@ -781,7 +814,6 @@ const useStyles = makeStyles({
         textDecorationLine: "line-through",
         color: tokens.colorNeutralForeground3,
     },
-    note: { fontSize: "13px", color: tokens.colorNeutralForeground2 },
     // MessageBar text is one line by default; let long messages wrap.
     wrap: { whiteSpace: "normal", wordBreak: "break-word" },
     about: {
@@ -1001,10 +1033,57 @@ const KEY_GROUPS = [
 
 const MAX_MACRO_STEPS = 64;
 const DEFAULT_RESOLUTION = { width: 2880, height: 1800 };
+
 const MIN_VDD_WIDTH = 640;
 const MIN_VDD_HEIGHT = 480;
 const MAX_VDD_WIDTH = 7680;
 const MAX_VDD_HEIGHT = 4320;
+
+const MIN_FPS = 24;
+const MAX_FPS = 165;
+const FPS_PRESETS = [24, 30, 48, 60, 90, 120, 144, 165];
+
+const MIN_BITRATE_MBPS = 5;
+const MAX_BITRATE_MBPS = 100;
+const BITRATE_PRESETS = Array.from({ length: 10 }, (_, i) => (i + 1) * 10);
+
+const MODIFIER_TOKENS = MODIFIER_ITEMS.map((m) => m.token);
+
+function topologyOptions(t) {
+    return [
+        { value: "extend", label: t("extend") },
+        { value: "duplicate", label: t("duplicate") },
+        { value: "pen_only", label: t("penOnly") },
+    ];
+}
+
+function mouseButtonOptions(t) {
+    return [
+        ["left", t("mouseLeft")],
+        ["middle", t("mouseMiddle")],
+        ["right", t("mouseRight")],
+        ["x1", t("mouseX1")],
+        ["x2", t("mouseX2")],
+    ];
+}
+
+function buttonLabels(t) {
+    return [t("button1"), t("button2"), t("button3")];
+}
+
+function bpsToMbps(bps) {
+    return Math.round(bps / 1_000_000);
+}
+
+function snapToStep(value, min, max, step = 1) {
+    const n = Number(value);
+    if (!Number.isFinite(n)) return min;
+    const clamped = Math.min(max, Math.max(min, n));
+    if (step <= 1) return Math.round(clamped);
+    const snapped = min + Math.round((clamped - min) / step) * step;
+    return Math.min(max, Math.max(min, snapped));
+}
+
 const DEFAULT_DUPLICATE_RESOLUTION = { mode: "match_extend" };
 const PRIMARY_MONITOR_SENTINEL = "__primary__";
 const RESOLUTION_GROUPS = [
@@ -1093,46 +1172,6 @@ function evenSpinValue(data, min, max) {
     return Math.max(min, Math.min(max, even));
 }
 
-function ResolutionDropdown({
-    ariaLabel,
-    valueLabel,
-    selectedKey,
-    autoOptions = null,
-    onSelect,
-    t,
-    styles,
-}) {
-    return (
-        <Dropdown
-            aria-label={ariaLabel}
-            className={styles.resDropdown}
-            value={valueLabel}
-            selectedOptions={[selectedKey]}
-            onOptionSelect={(_, d) => onSelect(d.optionValue)}
-        >
-            {autoOptions && (
-                <>
-                    <OptionGroup label={t("resGroupAuto")}>
-                        {autoOptions.map((o) => (
-                            <Option key={o.value} value={o.value}>{o.label}</Option>
-                        ))}
-                    </OptionGroup>
-                </>
-            )}
-            {RESOLUTION_GROUPS.map((g, i) => (
-                <React.Fragment key={g.key}>
-                    <OptionGroup label={t(g.labelKey)}>
-                        {g.presets.map((p) => (
-                            <Option key={p.key} value={p.key}>{presetLabel(p, t)}</Option>
-                        ))}
-                    </OptionGroup>
-                </React.Fragment>
-            ))}
-            <Option value="custom">{t("custom")}</Option>
-        </Dropdown>
-    );
-}
-
 function presetLabel(p, t) {
     return `${p.width}×${p.height}${p.native ? ` (${t("native")})` : ""}`;
 }
@@ -1170,12 +1209,6 @@ function topologyLabel(topology, t) {
     if (topology === "duplicate") return t("duplicate");
     if (topology === "pen_only") return t("penOnly");
     return t("extend");
-}
-
-function topologyDesc(topology, t) {
-    if (topology === "duplicate") return t("duplicateDesc");
-    if (topology === "pen_only") return t("penOnlyDesc");
-    return t("extendDesc");
 }
 
 function sessionParamsSignature(s) {
@@ -1526,7 +1559,6 @@ function eventToPenflowKey(e) {
 }
 
 function ShortcutRecordButton({
-    mode = "chord",
     onCapture,
     onCapturingChange,
     onLiveKeysChange,
@@ -1566,7 +1598,7 @@ function ShortcutRecordButton({
     };
 
     const orderedHeldMods = (modSet) =>
-        MODIFIER_ITEMS.map((m) => m.token).filter((tok) => modSet.has(tok));
+        MODIFIER_TOKENS.filter((tok) => modSet.has(tok));
 
     const onKeyDown = (e) => {
         e.preventDefault();
@@ -1581,12 +1613,6 @@ function ShortcutRecordButton({
         }
 
         const tok = eventToPenflowKey(e);
-        if (mode === "single") {
-            if (tok) onCapture(tok);
-            reset();
-            return;
-        }
-
         pressedCodesRef.current.add(e.code || e.key);
         const modSet = new Set(heldModsRef.current);
         if (e.ctrlKey && !modSet.has("LCtrl") && !modSet.has("RCtrl")) modSet.add("LCtrl");
@@ -1608,7 +1634,6 @@ function ShortcutRecordButton({
     };
 
     const onKeyUp = (e) => {
-        if (mode !== "chord") return;
         e.preventDefault();
         e.stopPropagation();
         pressedCodesRef.current.delete(e.code || e.key);
@@ -1619,7 +1644,7 @@ function ShortcutRecordButton({
     };
 
     const onBlur = () => {
-        if (mode === "chord" && heldModsRef.current.size > 0) {
+        if (heldModsRef.current.size > 0) {
             onCapture(orderedHeldMods(heldModsRef.current));
         }
         reset();
@@ -1640,9 +1665,7 @@ function ShortcutRecordButton({
 }
 
 function ShortcutPickerButton({
-    mode = "chord",
     keys = [],
-    value = "",
     onChange,
     open,
     onOpenChange,
@@ -1690,34 +1713,28 @@ function ShortcutPickerButton({
         }, 0);
     }, []);
 
-    const currentTokens = mode === "chord" ? keys : value ? [value] : [];
-
     const selectedMods = useMemo(() => {
         const set = new Set();
-        for (const raw of currentTokens) {
+        for (const raw of keys) {
             const mapped = LEGACY_MOD_TO_LEFT[raw] ?? raw;
-            if (MODIFIER_ITEMS.some((m) => m.token === mapped)) {
+            if (MODIFIER_TOKENS.includes(mapped)) {
                 set.add(mapped);
             }
         }
         return set;
-    }, [currentTokens]);
+    }, [keys]);
 
     const selectedKeys = useMemo(
-        () => currentTokens.filter((k) => !MOD_ORDER.includes(k)),
-        [currentTokens],
+        () => keys.filter((k) => !MOD_ORDER.includes(k)),
+        [keys],
     );
 
     const emitCombo = (nextModsSet, nextKeysList) => {
-        const orderedMods = MODIFIER_ITEMS.map((m) => m.token).filter((tok) => nextModsSet.has(tok));
+        const orderedMods = MODIFIER_TOKENS.filter((tok) => nextModsSet.has(tok));
         onChange([...orderedMods, ...nextKeysList]);
     };
 
     const toggleModifier = (token) => {
-        if (mode === "single") {
-            onChange(value === token ? "" : token);
-            return;
-        }
         const nextMods = new Set(selectedMods);
         if (nextMods.has(token)) nextMods.delete(token);
         else nextMods.add(token);
@@ -1725,10 +1742,6 @@ function ShortcutPickerButton({
     };
 
     const toggleKey = (token) => {
-        if (mode === "single") {
-            onChange(value === token ? "" : token);
-            return;
-        }
         const nextKeys = selectedKeys.includes(token)
             ? selectedKeys.filter((k) => k !== token)
             : [...selectedKeys, token];
@@ -1736,7 +1749,7 @@ function ShortcutPickerButton({
     };
 
     const orderedDisplayTokens = [
-        ...MODIFIER_ITEMS.map((m) => m.token).filter((tok) => selectedMods.has(tok)),
+        ...MODIFIER_TOKENS.filter((tok) => selectedMods.has(tok)),
         ...selectedKeys,
     ];
 
@@ -1788,9 +1801,7 @@ function ShortcutPickerButton({
                 <span className={styles.shortcutPlaceholder}>+ …</span>
             </>
         ) : (
-            <span className={styles.shortcutPlaceholder}>
-                {mode === "chord" ? t("macroPressShortcut") : t("macroPressKey")}
-            </span>
+            <span className={styles.shortcutPlaceholder}>{t("macroPressShortcut")}</span>
         )
     ) : orderedDisplayTokens.length === 0 ? (
         <span className={styles.shortcutPlaceholder}>{t("setKey")}</span>
@@ -1855,13 +1866,12 @@ function ShortcutPickerButton({
                                     appearance="subtle"
                                     size="small"
                                     style={{ minWidth: "auto", paddingLeft: "8px", paddingRight: "8px" }}
-                                    onClick={() => onChange(mode === "chord" ? [] : "")}
+                                    onClick={() => onChange([])}
                                 >
                                     {t("clear")}
                                 </Button>
                             )}
                             <ShortcutRecordButton
-                                mode={mode}
                                 onCapture={onChange}
                                 onCapturingChange={handleCapturingChange}
                                 onLiveKeysChange={setLiveKeys}
@@ -1984,10 +1994,190 @@ function ShortcutPickerButton({
                     size="small"
                     icon={<DismissIcon />}
                     aria-label={t("clear")}
-                    onClick={() => onChange(mode === "chord" ? [] : "")}
+                    onClick={() => onChange([])}
                 />
             )}
         </div>
+    );
+}
+
+function SliderCombobox({
+    ariaLabel,
+    value,
+    min,
+    max,
+    step = 1,
+    unit,
+    presets,
+    onChange,
+    styles,
+}) {
+    const [editingText, setEditingText] = useState(null);
+    const [open, setOpen] = useState(false);
+
+    const clamped = snapToStep(value, min, max, step);
+    const displayValue = editingText !== null ? editingText : String(clamped);
+    const selectedOptions = presets.includes(clamped) ? [String(clamped)] : [];
+
+    // Omit `step` on <Slider> and map stepped ranges onto 0..N so Fluent UI
+    // doesn't draw rail tickmarks (at 24..165 step=1 they obscure the track).
+    const sliderMin = step > 1 ? 0 : min;
+    const sliderMax = step > 1 ? Math.floor((max - min) / step) : max;
+    const sliderValue = step > 1 ? Math.round((clamped - min) / step) : clamped;
+
+    const parseValue = (raw) => {
+        const escapedUnit = unit.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        const stripped = raw
+            .trim()
+            .replace(new RegExp(`\\s*${escapedUnit}$`, "i"), "")
+            .trim();
+        if (stripped === "") return null;
+        const n = Number(stripped);
+        if (!Number.isFinite(n)) return null;
+        return snapToStep(n, min, max, step);
+    };
+
+    const commit = (raw) => {
+        const parsed = parseValue(raw);
+        setEditingText(null);
+        if (parsed !== null && parsed !== clamped) {
+            onChange(parsed);
+        }
+    };
+
+    return (
+        <>
+            {unit && (<span className={styles.sliderUnit}>{unit}</span>)}
+            <Slider
+                aria-label={ariaLabel}
+                aria-valuetext={`${clamped} ${unit}`}
+                className={styles.slider}
+                min={sliderMin}
+                max={sliderMax}
+                value={sliderValue}
+                onChange={(_, d) => {
+                    setEditingText(null);
+                    const next = step > 1 ? min + d.value * step : d.value;
+                    if (next !== clamped) onChange(next);
+                }}
+            />
+            <Combobox
+                freeform
+                aria-label={ariaLabel}
+                className={styles.sliderCombo}
+                input={{
+                    className: styles.sliderComboInput,
+                    inputMode: "numeric",
+                    onFocus: (e) => e.currentTarget.select(),
+                }}
+                listbox={{ className: styles.sliderComboListbox }}
+                open={open}
+                onOpenChange={(ev, d) => {
+                    // Keep the preset popup closed while the user is typing a number.
+                    if (d.open && (ev?.type === "change" || ev?.type === "input")) return;
+                    setOpen(d.open);
+                }}
+                value={displayValue}
+                selectedOptions={selectedOptions}
+                onInput={(e) => {
+                    setEditingText(e.currentTarget.value);
+                    if (open) setOpen(false);
+                }}
+                onOptionSelect={(_, d) => {
+                    if (d.optionValue === undefined) return;
+                    const n = snapToStep(d.optionValue, min, max, step);
+                    setEditingText(null);
+                    setOpen(false);
+                    if (n !== clamped) onChange(n);
+                }}
+                onKeyDown={(e) => {
+                    if (e.key === "Enter" && !open && editingText !== null) {
+                        e.preventDefault();
+                        commit(editingText);
+                    } else if (e.key === "Escape") {
+                        setEditingText(null);
+                        setOpen(false);
+                    }
+                }}
+                onBlur={() => {
+                    if (editingText !== null) commit(editingText);
+                }}
+            >
+                {presets.map((p) => (
+                    <Option key={p} value={String(p)} text={String(p)}>
+                        {String(p)}
+                    </Option>
+                ))}
+            </Combobox>
+        </>
+    );
+}
+
+function ResolutionDropdown({
+    ariaLabel,
+    valueLabel,
+    selectedKey,
+    autoOptions = null,
+    onSelect,
+    t,
+    styles,
+}) {
+    return (
+        <Dropdown
+            aria-label={ariaLabel}
+            className={styles.resDropdown}
+            value={valueLabel}
+            selectedOptions={[selectedKey]}
+            onOptionSelect={(_, d) => onSelect(d.optionValue)}
+        >
+            {autoOptions && (
+                <OptionGroup label={t("resGroupAuto")}>
+                    {autoOptions.map((o) => (
+                        <Option key={o.value} value={o.value}>{o.label}</Option>
+                    ))}
+                </OptionGroup>
+            )}
+            {RESOLUTION_GROUPS.map((g) => (
+                <OptionGroup key={g.key} label={t(g.labelKey)}>
+                    {g.presets.map((p) => (
+                        <Option key={p.key} value={p.key}>{presetLabel(p, t)}</Option>
+                    ))}
+                </OptionGroup>
+            ))}
+            <Option value="custom">{t("custom")}</Option>
+        </Dropdown>
+    );
+}
+
+function CustomResolutionRow({ width, height, onChangeWidth, onChangeHeight, t, styles }) {
+    return (
+        <Row title={t("custom")} styles={styles}>
+            <SpinButton
+                aria-label={t("width")}
+                className={styles.spin}
+                value={width}
+                min={MIN_VDD_WIDTH}
+                max={MAX_VDD_WIDTH}
+                step={2}
+                onChange={(_, d) => {
+                    const v = evenSpinValue(d, MIN_VDD_WIDTH, MAX_VDD_WIDTH);
+                    if (v !== null) onChangeWidth(v);
+                }}
+            />
+            <span className={styles.times}>×</span>
+            <SpinButton
+                aria-label={t("height")}
+                className={styles.spin}
+                value={height}
+                min={MIN_VDD_HEIGHT}
+                max={MAX_VDD_HEIGHT}
+                step={2}
+                onChange={(_, d) => {
+                    const v = evenSpinValue(d, MIN_VDD_HEIGHT, MAX_VDD_HEIGHT);
+                    if (v !== null) onChangeHeight(v);
+                }}
+            />
+        </Row>
     );
 }
 
@@ -2052,16 +2242,12 @@ function HomePage({ ctx }) {
             : `${vddRes.width}×${vddRes.height} · ${settings.fps} fps`;
     const codecSummary = isPenOnly
         ? "—"
-        : `${settings.codec === "hevc" ? "HEVC" : "H.264"} · ${Math.round(settings.bitrate_bps / 1_000_000)} Mbps`;
-    const modeOptions = [
-        { value: "extend", label: t("extend") },
-        { value: "duplicate", label: t("duplicate") },
-        { value: "pen_only", label: t("penOnly") },
-    ];
+        : `${settings.codec === "hevc" ? "HEVC" : "H.264"} · ${bpsToMbps(settings.bitrate_bps)} Mbps`;
+    const modeOptions = topologyOptions(t);
 
     return (
         <>
-            <ctx.Banners />
+            {ctx.banners}
             <section className={mergeClasses(styles.card, styles.hero)}>
                 <div
                     className={styles.heroIcon}
@@ -2120,7 +2306,7 @@ function HomePage({ ctx }) {
                 </div>
             </div>
             <section className={styles.card}>
-                <Row title={t("mode")} desc={topologyDesc(topology, t)} styles={styles}>
+                <Row title={t("mode")} styles={styles}>
                     <Segmented
                         label={t("mode")}
                         value={topology}
@@ -2131,7 +2317,6 @@ function HomePage({ ctx }) {
                 </Row>
                 <SwitchRow
                     title={t("blockTouch")}
-                    desc={t("blockTouchDesc")}
                     checked={settings.disable_touch === true}
                     onChange={onToggleDisableTouch}
                     styles={styles}
@@ -2179,7 +2364,7 @@ function DisplayPage({ ctx }) {
     const seedCustomDupDims = () => {
         if (dupRes.mode === "fixed") return { width: dupRes.width, height: dupRes.height };
         if (dupRes.mode === "native" && status?.state === "connected"
-            && status.device_width >= 640 && status.device_height >= 480) {
+            && status.device_width >= MIN_VDD_WIDTH && status.device_height >= MIN_VDD_HEIGHT) {
             return {
                 width: status.device_width & ~1,
                 height: status.device_height & ~1,
@@ -2195,18 +2380,14 @@ function DisplayPage({ ctx }) {
         : PRIMARY_MONITOR_SENTINEL;
     const selectedMonitorLabel = resolveSelectedMonitorLabel(settings.target_monitor, monitors, t);
 
-    const mbps = Math.round(settings.bitrate_bps / 1_000_000);
-    const modeOptions = [
-        { value: "extend", label: t("extend") },
-        { value: "duplicate", label: t("duplicate") },
-        { value: "pen_only", label: t("penOnly") },
-    ];
+    const mbps = bpsToMbps(settings.bitrate_bps);
+    const modeOptions = topologyOptions(t);
 
     return (
         <>
-            <ctx.Banners />
+            {ctx.banners}
             <section className={styles.card}>
-                <Row title={t("mode")} desc={topologyDesc(topology, t)} styles={styles}>
+                <Row title={t("mode")} styles={styles}>
                     <Segmented
                         label={t("mode")}
                         value={topology}
@@ -2216,7 +2397,7 @@ function DisplayPage({ ctx }) {
                     />
                 </Row>
                 {!isExtend && (
-                    <Row title={t("targetMonitor")} desc={t("targetMonitorDesc")} styles={styles}>
+                    <Row title={t("targetMonitor")} styles={styles}>
                         <Dropdown
                             aria-label={t("targetMonitor")}
                             className={styles.resDropdown}
@@ -2272,37 +2453,14 @@ function DisplayPage({ ctx }) {
                     </Row>
                 )}
                 {isExtend && resKey === "custom" && (
-                    <Row title={t("custom")} styles={styles}>
-                        {isExtend && resKey === "custom" && (
-                            <Row title={t("custom")} styles={styles}>
-                                <SpinButton
-                                    aria-label={t("width")}
-                                    className={styles.spin}
-                                    value={res.width}
-                                    min={MIN_VDD_WIDTH}
-                                    max={MAX_VDD_WIDTH}
-                                    step={2}
-                                    onChange={(_, d) => {
-                                        const v = evenSpinValue(d, MIN_VDD_WIDTH, MAX_VDD_WIDTH);
-                                        if (v !== null) setRes({ ...res, width: v });
-                                    }}
-                                />
-                                <span className={styles.times}>×</span>
-                                <SpinButton
-                                    aria-label={t("height")}
-                                    className={styles.spin}
-                                    value={res.height}
-                                    min={MIN_VDD_HEIGHT}
-                                    max={MAX_VDD_HEIGHT}
-                                    step={2}
-                                    onChange={(_, d) => {
-                                        const v = evenSpinValue(d, MIN_VDD_HEIGHT, MAX_VDD_HEIGHT);
-                                        if (v !== null) setRes({ ...res, height: v });
-                                    }}
-                                />
-                            </Row>
-                        )}
-                    </Row>
+                    <CustomResolutionRow
+                        width={res.width}
+                        height={res.height}
+                        onChangeWidth={(width) => setRes({ ...res, width })}
+                        onChangeHeight={(height) => setRes({ ...res, height })}
+                        t={t}
+                        styles={styles}
+                    />
                 )}
                 {isDuplicate && (
                     <Row title={t("duplicateResolution")} desc={t("duplicateResolutionDesc")} styles={styles}>
@@ -2340,42 +2498,18 @@ function DisplayPage({ ctx }) {
                         />
                     </Row>
                 )}
-                {isDuplicate && dupKey === "custom" && (
-                    <Row title={t("custom")} styles={styles}>
-                        {isExtend && resKey === "custom" && (
-                            <Row title={t("custom")} styles={styles}>
-                                <SpinButton
-                                    aria-label={t("width")}
-                                    className={styles.spin}
-                                    value={res.width}
-                                    min={MIN_VDD_WIDTH}
-                                    max={MAX_VDD_WIDTH}
-                                    step={2}
-                                    onChange={(_, d) => {
-                                        const v = evenSpinValue(d, MIN_VDD_WIDTH, MAX_VDD_WIDTH);
-                                        if (v !== null) setRes({ ...res, width: v });
-                                    }}
-                                />
-                                <span className={styles.times}>×</span>
-                                <SpinButton
-                                    aria-label={t("height")}
-                                    className={styles.spin}
-                                    value={res.height}
-                                    min={MIN_VDD_HEIGHT}
-                                    max={MAX_VDD_HEIGHT}
-                                    step={2}
-                                    onChange={(_, d) => {
-                                        const v = evenSpinValue(d, MIN_VDD_HEIGHT, MAX_VDD_HEIGHT);
-                                        if (v !== null) setRes({ ...res, height: v });
-                                    }}
-                                />
-                            </Row>
-                        )}
-                    </Row>
+                {isDuplicate && dupKey === "custom" && dupRes.mode === "fixed" && (
+                    <CustomResolutionRow
+                        width={dupRes.width}
+                        height={dupRes.height}
+                        onChangeWidth={(width) => setDupRes({ mode: "fixed", width, height: dupRes.height })}
+                        onChangeHeight={(height) => setDupRes({ mode: "fixed", width: dupRes.width, height })}
+                        t={t}
+                        styles={styles}
+                    />
                 )}
                 <SwitchRow
                     title={t("blockTouch")}
-                    desc={t("blockTouchDesc")}
                     checked={settings.disable_touch === true}
                     onChange={onToggleDisableTouch}
                     styles={styles}
@@ -2384,11 +2518,17 @@ function DisplayPage({ ctx }) {
             {!isPenOnly && (
                 <section className={styles.card}>
                     <Row title={t("fps")} styles={styles}>
-                        <Segmented
-                            label={t("fps")}
-                            value={String(settings.fps)}
-                            options={["60", "90", "120"].map((v) => ({ value: v, label: v }))}
-                            onChange={(v) => setSettings((prev) => (prev ? { ...prev, fps: Number(v) } : prev))}
+                        <SliderCombobox
+                            ariaLabel={t("fps")}
+                            value={settings.fps}
+                            min={MIN_FPS}
+                            max={MAX_FPS}
+                            step={1}
+                            unit="Hz"
+                            presets={FPS_PRESETS}
+                            onChange={(fps) =>
+                                setSettings((prev) => (prev ? { ...prev, fps } : prev))
+                            }
                             styles={styles}
                         />
                     </Row>
@@ -2405,20 +2545,21 @@ function DisplayPage({ ctx }) {
                         />
                     </Row>
                     <Row title={t("bitrate")} styles={styles}>
-                        <Slider
-                            aria-label={t("bitrate")}
-                            aria-valuetext={`${mbps} Mbps`}
-                            className={styles.slider}
-                            min={1}
-                            max={40}
-                            value={Math.min(40, Math.max(1, Math.round(mbps / 5)))}
-                            onChange={(_, d) =>
+                        <SliderCombobox
+                            ariaLabel={t("bitrate")}
+                            value={mbps}
+                            min={MIN_BITRATE_MBPS}
+                            max={MAX_BITRATE_MBPS}
+                            step={5}
+                            unit="Mbps"
+                            presets={BITRATE_PRESETS}
+                            onChange={(nextMbps) =>
                                 setSettings((prev) =>
-                                    prev ? { ...prev, bitrate_bps: d.value * 5 * 1_000_000 } : prev,
+                                    prev ? { ...prev, bitrate_bps: nextMbps * 1_000_000 } : prev,
                                 )
                             }
+                            styles={styles}
                         />
-                        <span className={styles.sliderValue}>{mbps} Mbps</span>
                     </Row>
                 </section>
             )}
@@ -2439,58 +2580,37 @@ function BindingRow({ label, slot, onChange, macros, onEditMacros, t, styles }) 
     ];
     const kindLabel = (kinds.find(([k]) => k === slot.kind) ?? [null, slot.kind])[1];
 
-    const mouseButtons = [
-        ["left", t("mouseLeft")],
-        ["middle", t("mouseMiddle")],
-        ["right", t("mouseRight")],
-        ["x1", t("mouseX1")],
-        ["x2", t("mouseX2")],
-    ];
+    const mouseButtons = mouseButtonOptions(t);
     const mouseLabel = (mouseButtons.find(([b]) => b === slot.mouse) ?? mouseButtons[0])[1];
 
     let detail = null;
     if (slot.kind === "barrel") {
-        detail = <span className={styles.rowDesc}>{t("barrelDesc")}</span>;
-    } else if (slot.kind === "shortcut") {
+        detail = <span className={styles.inlineDesc}>{t("barrelDesc")}</span>;
+    } else if (slot.kind === "shortcut" || slot.kind === "mouse") {
         detail = (
             <>
-                <ShortcutPickerButton
-                    mode="chord"
-                    keys={slot.keys ?? []}
-                    open={shortcutOpen}
-                    onOpenChange={setShortcutOpen}
-                    onChange={(nextKeys) => onChange({ ...slot, keys: nextKeys })}
-                    t={t}
-                    styles={styles}
-                />
-                <Segmented
-                    label={t("triggerMode")}
-                    value={slot.mode ?? "hold"}
-                    options={[
-                        { value: "tap", label: t("modeTap") },
-                        { value: "hold", label: t("modeHold") },
-                    ]}
-                    onChange={(v) => onChange({ ...slot, mode: v })}
-                    compact
-                    className={styles.alignEnd}
-                    styles={styles}
-                />
-            </>
-        );
-    } else if (slot.kind === "mouse") {
-        detail = (
-            <>
-                <Dropdown
-                    aria-label={t("kindMouse")}
-                    className={styles.dropdownCompact}
-                    value={mouseLabel}
-                    selectedOptions={[slot.mouse]}
-                    onOptionSelect={(_, d) => onChange({ ...slot, mouse: d.optionValue })}
-                >
-                    {mouseButtons.map(([b, l]) => (
-                        <Option key={b} value={b}>{l}</Option>
-                    ))}
-                </Dropdown>
+                {slot.kind === "shortcut" ? (
+                    <ShortcutPickerButton
+                        keys={slot.keys ?? []}
+                        open={shortcutOpen}
+                        onOpenChange={setShortcutOpen}
+                        onChange={(nextKeys) => onChange({ ...slot, keys: nextKeys })}
+                        t={t}
+                        styles={styles}
+                    />
+                ) : (
+                    <Dropdown
+                        aria-label={t("kindMouse")}
+                        className={styles.dropdownCompact}
+                        value={mouseLabel}
+                        selectedOptions={[slot.mouse]}
+                        onOptionSelect={(_, d) => onChange({ ...slot, mouse: d.optionValue })}
+                    >
+                        {mouseButtons.map(([b, l]) => (
+                            <Option key={b} value={b}>{l}</Option>
+                        ))}
+                    </Dropdown>
+                )}
                 <Segmented
                     label={t("triggerMode")}
                     value={slot.mode ?? "hold"}
@@ -2589,7 +2709,7 @@ function PenPage({ ctx }) {
         previewPressureCurve,
         previewTiltSensitivity,
     } = ctx;
-    const labels = [t("button1"), t("button2"), t("button3")];
+    const labels = buttonLabels(t);
     const savedCurve = normalizeCurve(settings.pressure_curve);
     const curve = normalizeCurve(draftCurve);
     const isCurveDirty = !curvesEqual(curve, savedCurve);
@@ -2805,13 +2925,7 @@ function MacrosPage({ ctx }) {
             .map((sl, idx) => (sl.kind === "macro" && sl.macroId === macroId ? buttonLabels[idx] : null))
             .filter(Boolean);
 
-    const mouseButtons = [
-        ["left", t("mouseLeft")],
-        ["middle", t("mouseMiddle")],
-        ["right", t("mouseRight")],
-        ["x1", t("mouseX1")],
-        ["x2", t("mouseX2")],
-    ];
+    const mouseButtons = mouseButtonOptions(t);
 
     const macroOps = [
         ["key_shortcut", t("macroStepKeyTap")],
@@ -3137,7 +3251,6 @@ function MacrosPage({ ctx }) {
                                             </Dropdown>
                                         ) : (
                                             <ShortcutPickerButton
-                                                mode="chord"
                                                 keys={stepKeys}
                                                 open={stepPickerOpen}
                                                 onOpenChange={(nextOpen) =>
@@ -3647,7 +3760,7 @@ export default function App({ onThemeChange }) {
         error: t("stateError"),
     }[ph];
 
-    const Banners = () => (
+    const banners = (
         <>
             {!vddInstalled && (
                 <MessageBar intent={vddInstallError ? "error" : "warning"}>
@@ -3717,13 +3830,11 @@ export default function App({ onThemeChange }) {
 
     const ctx = {
         t, styles, status, settings, setSettings, monitors, slots, setSlots,
-        macros, setMacros, draftMacros, setDraftMacros,
-        selectedMacroId, setSelectedMacroId, openMacrosPage,
-        draftCurve, setDraftCurve, lastError, sessionDirty,
-        elevated, onToggle, onConnect, onSelectTopology, onToggleDisableTouch,
-        updateSystemSetting,
-        previewPressureCurve, previewTiltSensitivity,
-        Banners,
+        macros, setMacros, draftMacros, setDraftMacros, selectedMacroId,
+        setSelectedMacroId, openMacrosPage, draftCurve, setDraftCurve,
+        lastError, elevated, onToggle, onConnect, onSelectTopology,
+        onToggleDisableTouch, updateSystemSetting, previewPressureCurve,
+        previewTiltSensitivity, banners,
     };
     const current = PAGES.find((p) => p.id === page) ?? PAGES[0];
 

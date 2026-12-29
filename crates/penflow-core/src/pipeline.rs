@@ -124,6 +124,7 @@ pub struct PipelineConfig {
 
 impl Default for PipelineConfig {
     fn default() -> Self {
+        let fps = 60;
         Self {
             width: 2560,
             height: 1440,
@@ -131,12 +132,10 @@ impl Default for PipelineConfig {
             active_height: 1440,
             capture_width: 2560,
             capture_height: 1440,
-            fps: 60,
-            // 16 ms = one frame at 60 fps. See `EngineBuilder`'s default
-            // for the full rationale — this is also the **decoder feed
-            // rate** when DDA times out, and it must stay within the
-            // tablet's HEVC decoder spec (Adreno 720: ~4K @ 60 fps).
-            acquire_timeout: Duration::from_millis(16),
+            fps,
+            // One frame at `fps`, floored at 16 ms (~60 fps) so idle
+            // keepalives never saturate the tablet's hardware decoder.
+            acquire_timeout: crate::default_acquire_timeout(fps),
             packet_queue_capacity: 2,
             pts_epoch: Instant::now(),
             scrgb_sdr_scale: 1.0,

@@ -72,8 +72,9 @@ use windows::Win32::Foundation::{
     CloseHandle, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, HANDLE, HWND, LUID,
 };
 use windows::Win32::Graphics::Gdi::{
-    ChangeDisplaySettingsExW, CDS_UPDATEREGISTRY, DEVMODEW, DISP_CHANGE_BADMODE,
-    DISP_CHANGE_SUCCESSFUL, DM_DISPLAYFREQUENCY, DM_PELSHEIGHT, DM_PELSWIDTH,
+    ChangeDisplaySettingsExW, EnumDisplaySettingsW, CDS_UPDATEREGISTRY, DEVMODEW,
+    DISP_CHANGE_BADMODE, DISP_CHANGE_SUCCESSFUL, DM_DISPLAYFREQUENCY, DM_PELSHEIGHT, DM_PELSWIDTH,
+    ENUM_CURRENT_SETTINGS, ENUM_DISPLAY_SETTINGS_MODE,
 };
 use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
 use windows::Win32::System::Threading::{
@@ -2169,54 +2170,107 @@ fn extend_desktop_to_available_displays() -> Result<&'static str, VddError> {
     }
 }
 
-/// Force a specific GDI device (`\\.\DISPLAYn`) to a given mode and write
-/// the change to the saved-topology database via `CDS_UPDATEREGISTRY`.
+/// Query the active Windows GDI display mode `(width, height, refresh_hz)`
+/// for a device such as `\\.\DISPLAY2`.
+pub fn query_monitor_mode(device_name: &str) -> Option<(u32, u32, u32)> {
+    let wide: Vec<u16> = device_name
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut devmode: DEVMODEW = unsafe { std::mem::zeroed() };
+    devmode.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+    let ok = unsafe {
+        EnumDisplaySettingsW(
+            PCWSTR(wide.as_ptr()),
+            ENUM_CURRENT_SETTINGS,
+            &mut devmode as *mut DEVMODEW,
+        )
+    };
+    if !ok.as_bool() || devmode.dmPelsWidth == 0 || devmode.dmPelsHeight == 0 {
+        return None;
+    }
+    Some((
+        devmode.dmPelsWidth,
+        devmode.dmPelsHeight,
+        devmode.dmDisplayFrequency,
+    ))
+}
+
+/// Find a driver-advertised refresh rate for `(width, height)` matching
+/// `target_hz` or within ±1 Hz (e.g. 59 Hz for 60 Hz, 119 Hz for 120 Hz).
+fn find_nearby_refresh_hz(
+    device_pcwstr: PCWSTR,
+    width: u32,
+    height: u32,
+    target_hz: u32,
+) -> Option<u32> {
+    let mut best: Option<u32> = None;
+    let mut idx: u32 = 0;
+    loop {
+        let mut mode: DEVMODEW = unsafe { std::mem::zeroed() };
+        mode.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+        let ok = unsafe {
+            EnumDisplaySettingsW(
+                device_pcwstr,
+                ENUM_DISPLAY_SETTINGS_MODE(idx),
+                &mut mode as *mut DEVMODEW,
+            )
+        };
+        if !ok.as_bool() {
+            break;
+        }
+        idx = idx.saturating_add(1);
+        if mode.dmPelsWidth == width && mode.dmPelsHeight == height && mode.dmDisplayFrequency > 0 {
+            let hz = mode.dmDisplayFrequency;
+            if hz == target_hz {
+                return Some(hz);
+            }
+            if hz.abs_diff(target_hz) == 1 && best.is_none() {
+                best = Some(hz);
+            }
+        }
+    }
+    best
+}
+
+/// Outcome of [`force_monitor_mode_checked`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ForcedMode {
+    /// Refresh rate accepted by `ChangeDisplaySettingsExW`, or `None` when
+    /// `refresh_hz` was `0` or the driver rejected the requested rate and only
+    /// `(width, height)` could be applied.
+    pub applied_refresh_hz: Option<u32>,
+}
+
+/// Force a specific GDI device (`\\.\DISPLAYn`) to `(width, height, refresh_hz)`
+/// and persist it to the saved-topology database via `CDS_UPDATEREGISTRY`.
 ///
-/// Why this exists: `SDC_TOPOLOGY_EXTEND` replays the most recently saved
-/// extend topology. If the user changed the VDD's published resolution in
-/// `vdd_settings.xml`, the saved topology still pins the OLD resolution
-/// — Windows applies it via `SDC_VIRTUAL_MODE_AWARE` (virtual scaling) so
-/// refresh rate updates correctly but resolution sticks. Calling
-/// `ChangeDisplaySettingsExW` with `CDS_UPDATEREGISTRY` after the extend
-/// both applies the new mode dynamically AND replaces the saved entry,
-/// so subsequent enable cycles read the correct mode.
-pub fn force_monitor_mode(
+/// Why this exists: Windows replays the last saved extend mode (both resolution
+/// and refresh rate) when the VDD re-attaches. Calling `ChangeDisplaySettingsExW`
+/// with `CDS_UPDATEREGISTRY` overrides the live mode and updates the saved entry.
+pub(crate) fn force_monitor_mode_checked(
     device_name: &str,
     width: u32,
     height: u32,
     refresh_hz: u32,
-) -> Result<(), VddError> {
-    let mut devmode: DEVMODEW = unsafe { std::mem::zeroed() };
-    devmode.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
-    devmode.dmPelsWidth = width;
-    devmode.dmPelsHeight = height;
-    devmode.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT;
-    if refresh_hz > 0 {
-        devmode.dmDisplayFrequency = refresh_hz;
-        devmode.dmFields |= DM_DISPLAYFREQUENCY;
-    }
-
+) -> Result<ForcedMode, VddError> {
     let wide: Vec<u16> = device_name
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect();
     let device_pcwstr = PCWSTR(wide.as_ptr());
 
-    // Import DISP_CHANGE_BADMODE alongside DISP_CHANGE_SUCCESSFUL
-    let mut result = unsafe {
-        ChangeDisplaySettingsExW(
-            device_pcwstr,
-            Some(&devmode as *const DEVMODEW),
-            None,
-            CDS_UPDATEREGISTRY,
-            None,
-        )
-    };
-
-    if result == DISP_CHANGE_BADMODE && refresh_hz > 0 {
+    let try_apply = |hz: Option<u32>| {
+        let mut devmode: DEVMODEW = unsafe { std::mem::zeroed() };
+        devmode.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+        devmode.dmPelsWidth = width;
+        devmode.dmPelsHeight = height;
         devmode.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT;
-        devmode.dmDisplayFrequency = 0;
-        result = unsafe {
+        if let Some(rate) = hz {
+            devmode.dmDisplayFrequency = rate;
+            devmode.dmFields |= DM_DISPLAYFREQUENCY;
+        }
+        unsafe {
             ChangeDisplaySettingsExW(
                 device_pcwstr,
                 Some(&devmode as *const DEVMODEW),
@@ -2224,17 +2278,53 @@ pub fn force_monitor_mode(
                 CDS_UPDATEREGISTRY,
                 None,
             )
-        };
+        }
+    };
+
+    let mut applied_hz = (refresh_hz > 0).then_some(refresh_hz);
+    let mut result = try_apply(applied_hz);
+
+    if result == DISP_CHANGE_BADMODE && refresh_hz > 0 {
+        if let Some(nearby) = find_nearby_refresh_hz(device_pcwstr, width, height, refresh_hz) {
+            if nearby != refresh_hz {
+                eprintln!(
+                    "[vdd] {device_name} rejected {width}x{height}@{refresh_hz}Hz (DISP_CHANGE_BADMODE); retrying at {nearby}Hz"
+                );
+                applied_hz = Some(nearby);
+                result = try_apply(applied_hz);
+            }
+        }
+    }
+
+    if result == DISP_CHANGE_BADMODE && applied_hz.is_some() {
+        eprintln!(
+            "[vdd] {device_name} rejected {width}x{height}@{refresh_hz}Hz (DISP_CHANGE_BADMODE); retrying resolution-only"
+        );
+        applied_hz = None;
+        result = try_apply(None);
     }
 
     if result == DISP_CHANGE_SUCCESSFUL {
-        Ok(())
+        Ok(ForcedMode {
+            applied_refresh_hz: applied_hz,
+        })
     } else {
         Err(VddError::DisplayConfig(format!(
             "ChangeDisplaySettingsExW({device_name}, {width}x{height}@{refresh_hz}Hz) returned DISP_CHANGE={}",
             result.0
         )))
     }
+}
+
+/// Force a specific GDI device (`\\.\DISPLAYn`) to a given mode and write
+/// the change to the saved-topology database via `CDS_UPDATEREGISTRY`.
+pub fn force_monitor_mode(
+    device_name: &str,
+    width: u32,
+    height: u32,
+    refresh_hz: u32,
+) -> Result<(), VddError> {
+    force_monitor_mode_checked(device_name, width, height, refresh_hz).map(|_| ())
 }
 
 /// Helper sub-mode entry point. Call from `main.rs` / `run_session.rs`

@@ -60,9 +60,9 @@ use crate::outbound::Outbound;
 use crate::trace::{TraceHeader, TraceWriter};
 
 use crate::vdd::{
-    apply_vdd_topology, force_monitor_mode, query_vdd_topology, snapshot_attached_monitor_keys,
-    vdd_topology_matches_desired, wait_for_vdd_target_available, wait_for_virtual_monitor,
-    DesiredVddTopology, VddController, VddError, VddTopology,
+    apply_vdd_topology, force_monitor_mode_checked, query_monitor_mode, query_vdd_topology,
+    snapshot_attached_monitor_keys, vdd_topology_matches_desired, wait_for_vdd_target_available,
+    wait_for_virtual_monitor, DesiredVddTopology, VddController, VddError, VddTopology,
 };
 
 /// Client supports live `MSG_CLIENT_CONFIG` `SCREEN_OFF` transitions mid-session
@@ -899,98 +899,134 @@ impl Session {
                     baseline_attached,
                 )
                 .await?;
+                let dev_for_mode = virt.device_name.clone();
+                let actual_hz = tokio::task::spawn_blocking(move || {
+                    query_monitor_mode(&dev_for_mode).map(|(_, _, hz)| hz)
+                })
+                .await
+                .ok()
+                .flatten();
                 eprintln!(
-                    "[session] virtual monitor up: {} {}x{} on {} (adapter LUID 0x{:016x})",
-                    virt.device_name, virt.width, virt.height, virt.adapter_name, virt.adapter_luid
+                    "[session] virtual monitor up: {} {}x{}@{}Hz on {} (adapter LUID 0x{:016x})",
+                    virt.device_name,
+                    virt.width,
+                    virt.height,
+                    actual_hz.unwrap_or(0),
+                    virt.adapter_name,
+                    virt.adapter_luid
                 );
 
-                if let Some((target_w, target_h)) = vdd_target_res {
-                    if virt.width != target_w || virt.height != target_h {
-                        let confirmed_extended = matches!(
-                            tokio::task::spawn_blocking(query_vdd_topology).await,
-                            Ok(Ok(Some(VddTopology::Extended { gdi_device_name })))
-                                if gdi_device_name.eq_ignore_ascii_case(&virt.device_name)
+                let (target_w, target_h) = vdd_target_res.unwrap_or((virt.width, virt.height));
+                let target_hz = self.cfg.fps;
+                let res_mismatch =
+                    vdd_target_res.is_some_and(|(w, h)| virt.width != w || virt.height != h);
+                let hz_mismatch = target_hz > 0 && actual_hz != Some(target_hz);
+
+                if res_mismatch || hz_mismatch {
+                    let confirmed_extended = matches!(
+                        tokio::task::spawn_blocking(query_vdd_topology).await,
+                        Ok(Ok(Some(VddTopology::Extended { gdi_device_name })))
+                            if gdi_device_name.eq_ignore_ascii_case(&virt.device_name)
+                    );
+                    if !confirmed_extended {
+                        eprintln!(
+                            "[session] skipping force_monitor_mode on {} — CCD does not report it as Extended VDD",
+                            virt.device_name
                         );
-                        if !confirmed_extended {
-                            eprintln!(
-                                "[session] skipping force_monitor_mode on {} — CCD does not report it as Extended VDD",
-                                virt.device_name
-                            );
-                        } else {
-                            eprintln!(
-                                "[session] VDD resolution mismatch — actual {}x{}, target {}x{}; forcing via ChangeDisplaySettingsEx",
-                                virt.width, virt.height, target_w, target_h
-                            );
-                            ccd_epoch.fetch_add(1, Ordering::AcqRel);
-                            *ignore_ccd_until.lock().unwrap_or_else(|e| e.into_inner()) =
-                                Instant::now() + Duration::from_millis(750);
-                            let dev_name = virt.device_name.clone();
-                            let fps = self.cfg.fps;
-                            let forced = tokio::task::spawn_blocking(move || {
-                                force_monitor_mode(&dev_name, target_w, target_h, fps)
-                            })
-                            .await;
-                            ccd_epoch.fetch_add(1, Ordering::AcqRel);
-                            *ignore_ccd_until.lock().unwrap_or_else(|e| e.into_inner()) =
-                                Instant::now() + Duration::from_millis(750);
-                            match forced {
-                                Ok(Err(e)) => {
-                                    eprintln!(
-                                        "[session] force_monitor_mode failed: {e} — continuing at {}x{}",
-                                        virt.width, virt.height
-                                    );
-                                }
-                                Err(e) => {
-                                    eprintln!(
-                                        "[session] force_monitor_mode join failed: {e} — continuing at {}x{}",
-                                        virt.width, virt.height
-                                    );
-                                }
-                                Ok(Ok(())) => {
-                                    let deadline = Instant::now() + Duration::from_secs(3);
-                                    loop {
-                                        match wait_for_virtual_monitor(
-                                            Duration::from_secs(1),
-                                            vdd_instance_id,
-                                            baseline_attached,
-                                        )
-                                        .await
-                                        {
-                                            Ok(refreshed)
-                                                if refreshed.width == target_w
-                                                    && refreshed.height == target_h =>
-                                            {
+                    } else {
+                        eprintln!(
+                            "[session] VDD mode mismatch — actual {}x{}@{}Hz, target {}x{}@{}Hz; forcing via ChangeDisplaySettingsEx",
+                            virt.width,
+                            virt.height,
+                            actual_hz.unwrap_or(0),
+                            target_w,
+                            target_h,
+                            target_hz
+                        );
+                        ccd_epoch.fetch_add(1, Ordering::AcqRel);
+                        *ignore_ccd_until.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Instant::now() + Duration::from_millis(750);
+                        let dev_name = virt.device_name.clone();
+                        let forced = tokio::task::spawn_blocking(move || {
+                            force_monitor_mode_checked(&dev_name, target_w, target_h, target_hz)
+                        })
+                        .await;
+                        ccd_epoch.fetch_add(1, Ordering::AcqRel);
+                        *ignore_ccd_until.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Instant::now() + Duration::from_millis(750);
+                        match forced {
+                            Ok(Err(e)) => {
+                                eprintln!(
+                                    "[session] force_monitor_mode failed: {e} — continuing at {}x{}@{}Hz",
+                                    virt.width,
+                                    virt.height,
+                                    actual_hz.unwrap_or(0)
+                                );
+                            }
+                            Err(e) => {
+                                eprintln!(
+                                    "[session] force_monitor_mode join failed: {e} — continuing at {}x{}@{}Hz",
+                                    virt.width,
+                                    virt.height,
+                                    actual_hz.unwrap_or(0)
+                                );
+                            }
+                            Ok(Ok(outcome)) => {
+                                let want_hz = outcome.applied_refresh_hz;
+                                let deadline = Instant::now() + Duration::from_secs(3);
+                                loop {
+                                    match wait_for_virtual_monitor(
+                                        Duration::from_secs(1),
+                                        vdd_instance_id,
+                                        baseline_attached,
+                                    )
+                                    .await
+                                    {
+                                        Ok(refreshed) => {
+                                            let dev_poll = refreshed.device_name.clone();
+                                            let polled_hz =
+                                                tokio::task::spawn_blocking(move || {
+                                                    query_monitor_mode(&dev_poll)
+                                                        .map(|(_, _, hz)| hz)
+                                                })
+                                                .await
+                                                .ok()
+                                                .flatten();
+                                            let dims_ok = refreshed.width == target_w
+                                                && refreshed.height == target_h;
+                                            let hz_ok = want_hz.is_none() || polled_hz == want_hz;
+                                            if dims_ok && hz_ok {
                                                 eprintln!(
-                                                    "[session] VDD resolution forced: {} {}x{}",
+                                                    "[session] VDD mode forced: {} {}x{}@{}Hz",
                                                     refreshed.device_name,
                                                     refreshed.width,
-                                                    refreshed.height
+                                                    refreshed.height,
+                                                    polled_hz.unwrap_or(0)
                                                 );
                                                 virt = refreshed;
                                                 break;
                                             }
-                                            Ok(refreshed) if Instant::now() >= deadline => {
+                                            if Instant::now() >= deadline {
                                                 eprintln!(
-                                                    "[session] VDD mode after force_monitor_mode still {}x{} (wanted {}x{}) — proceeding",
+                                                    "[session] VDD mode after force_monitor_mode still {}x{}@{}Hz (wanted {}x{}@{}Hz) — proceeding",
                                                     refreshed.width,
                                                     refreshed.height,
+                                                    polled_hz.unwrap_or(0),
                                                     target_w,
-                                                    target_h
+                                                    target_h,
+                                                    want_hz.unwrap_or(0)
                                                 );
                                                 virt = refreshed;
                                                 break;
                                             }
-                                            Ok(_) => {
-                                                tokio::time::sleep(Duration::from_millis(100))
-                                                    .await;
-                                            }
-                                            Err(e) => {
-                                                eprintln!(
-                                                    "[session] re-poll after force_monitor_mode failed: {e} — proceeding with stale dims {}x{}",
-                                                    virt.width, virt.height
-                                                );
-                                                break;
-                                            }
+                                            tokio::time::sleep(Duration::from_millis(100)).await;
+                                        }
+                                        Err(e) => {
+                                            eprintln!(
+                                                "[session] re-poll after force_monitor_mode failed: {e} — proceeding with stale dims {}x{}",
+                                                virt.width, virt.height
+                                            );
+                                            break;
                                         }
                                     }
                                 }

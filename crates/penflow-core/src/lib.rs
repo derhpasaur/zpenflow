@@ -129,27 +129,9 @@ impl Engine {
             codecs: vec![Codec::Hevc],
             bitrate_bps: 50_000_000,
             fps: 60,
-            // One-frame budget at 60 fps. The acquire_timeout doubles as
-            // the pipeline's idle-state tick rate (when DDA times out we
-            // encode the keepalive and loop back), which directly drives
-            // the **decoder feed rate** on the Android side.
-            //
-            // The MovinkPad Pro 14's Adreno 720 is spec'd for 4K @ 60 fps
-            // HEVC decode (~480 MP/s). At 2880×1800 (5 MP/frame) that's
-            // a sustained ceiling around 90 fps. Earlier we ran with an
-            // 8 ms timeout (125 fps tick → ~625 MP/s decode load) and the
-            // decoder visibly fell behind when idle: callbacks queued on
-            // its handler thread and `decodedNs` lagged 10-15 ms past
-            // actual decode-finish, inflating `dec_us` to 24 ms. 16 ms
-            // keeps the steady-state idle feed at 60 fps where the
-            // decoder is comfortable, with the encoder-event drain still
-            // bounded by `submit_frame`'s post-`ProcessInput`
-            // `wait_for_need_input` (one tick-independent ~3-5 ms hop).
-            //
-            // design.md §6.1 / HANDOFF §2.3 #2 specified "re-encode the
-            // last captured frame at the configured fps" — *configured*
-            // fps, not "as fast as the pipeline can spin".
-            acquire_timeout: Duration::from_millis(16),
+            // Derived from `fps` via `default_acquire_timeout` unless
+            // overridden with `.acquire_timeout(...)`.
+            acquire_timeout: None,
             packet_queue_capacity: 2,
             pts_epoch: None,
             max_encode_size: None,
@@ -263,7 +245,7 @@ pub struct EngineBuilder {
     codecs: Vec<Codec>,
     bitrate_bps: u32,
     fps: u32,
-    acquire_timeout: Duration,
+    acquire_timeout: Option<Duration>,
     packet_queue_capacity: usize,
     /// Anchor for per-frame `pts_ns` stamping. If `None`, the pipeline
     /// uses its own `Instant::now()` at startup — fine for tests, wrong
@@ -312,7 +294,7 @@ impl EngineBuilder {
     }
 
     pub fn acquire_timeout(mut self, d: Duration) -> Self {
-        self.acquire_timeout = d;
+        self.acquire_timeout = Some(d);
         self
     }
 
@@ -524,7 +506,9 @@ impl EngineBuilder {
                 capture_width,
                 capture_height,
                 fps: self.fps,
-                acquire_timeout: self.acquire_timeout,
+                acquire_timeout: self
+                    .acquire_timeout
+                    .unwrap_or_else(|| default_acquire_timeout(self.fps)),
                 packet_queue_capacity: self.packet_queue_capacity,
                 pts_epoch: self.pts_epoch.unwrap_or_else(Instant::now),
                 scrgb_sdr_scale,
@@ -584,6 +568,15 @@ impl EngineBuilder {
 #[cfg(any(windows, test))]
 pub(crate) const fn align_up_8(v: u32) -> u32 {
     (v + 7) & !7
+}
+
+/// Default idle keepalive pacing (`acquire_timeout`) derived from target FPS.
+/// Preserves the 16 ms (~60 fps) idle ceiling for 60–240 Hz while letting
+/// 24–48 Hz streams idle at their lower configured rate.
+#[cfg(any(windows, test))]
+pub fn default_acquire_timeout(fps: u32) -> std::time::Duration {
+    let ms = (1000 / u64::from(fps.clamp(24, 120))).max(16);
+    std::time::Duration::from_millis(ms)
 }
 
 /// Aspect-fit `(cap_w, cap_h)` inside `cap` without upscaling, rounding
@@ -683,6 +676,36 @@ mod tests {
         assert_eq!(
             super::resolve_encode_size((3840, 2400), Some((1, 1200))),
             (3840, 2400)
+        );
+    }
+
+    #[test]
+    fn default_acquire_timeout_paces_below_60_and_caps_above() {
+        use std::time::Duration;
+        assert_eq!(super::default_acquire_timeout(0), Duration::from_millis(41));
+        assert_eq!(
+            super::default_acquire_timeout(24),
+            Duration::from_millis(41)
+        );
+        assert_eq!(
+            super::default_acquire_timeout(30),
+            Duration::from_millis(33)
+        );
+        assert_eq!(
+            super::default_acquire_timeout(48),
+            Duration::from_millis(20)
+        );
+        assert_eq!(
+            super::default_acquire_timeout(60),
+            Duration::from_millis(16)
+        );
+        assert_eq!(
+            super::default_acquire_timeout(120),
+            Duration::from_millis(16)
+        );
+        assert_eq!(
+            super::default_acquire_timeout(240),
+            Duration::from_millis(16)
         );
     }
 

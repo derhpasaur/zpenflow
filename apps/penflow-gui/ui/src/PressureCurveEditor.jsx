@@ -1,4 +1,4 @@
-import React, { useCallback, useMemo, useRef, useState } from "react";
+import React, { useCallback, useId, useMemo, useRef, useState } from "react";
 import { tokens } from "@fluentui/react-components";
 
 export const DEFAULT_PRESSURE_CURVE = {
@@ -87,13 +87,37 @@ export default function PressureCurveEditor({ curve, onChange, onPreview, t }) {
     const activePointerRef = useRef(null);
     const [dragging, setDragging] = useState(null); // "h1" | "h2" | "p0" | "p3" | null
 
+    const clipBaseId = useId();
+    const innerClipId = `${clipBaseId}-inner`;
+    const outerClipId = `${clipBaseId}-outer`;
+
     const pad = 16;
     const size = 228;
+    const plotRadius = 6;
+    const borderWidth = 2.2;
+    const halfBorder = borderWidth / 2;
     const toSvgX = (nx) => pad + nx * size;
     const toSvgY = (ny) => pad + (1 - ny) * size;
 
     const spanX = Math.max(0.01, curve.input_max - curve.input_min);
     const spanY = Math.max(0, curve.output_max - curve.output_min);
+
+    const hasDeadzone =
+        curve.input_min > 0 ||
+        curve.input_max < 1 ||
+        curve.output_min > 0 ||
+        curve.output_max < 1;
+
+    const deadzonePath = useMemo(() => {
+        if (!hasDeadzone) return "";
+        const outer = `M${pad},${pad} H${pad + size} V${pad + size} H${pad} Z`;
+        if (spanY <= 0) return outer;
+        const ax1 = toSvgX(curve.input_min);
+        const ay1 = toSvgY(curve.output_max);
+        const ax2 = toSvgX(curve.input_max);
+        const ay2 = toSvgY(curve.output_min);
+        return `${outer} M${ax1},${ay1} H${ax2} V${ay2} H${ax1} Z`;
+    }, [hasDeadzone, curve.input_min, curve.input_max, curve.output_min, curve.output_max, spanY]);
 
     // Map normalized Bézier handle coords [0, 1] into the active deadzone frame.
     const h1 = {
@@ -254,74 +278,143 @@ export default function PressureCurveEditor({ curve, onChange, onPreview, t }) {
                     onPointerUp={endDrag}
                     onPointerCancel={endDrag}
                 >
-                    {/* Plot frame */}
+                    <defs>
+                        <clipPath id={innerClipId}>
+                            <rect x={pad} y={pad} width={size} height={size} rx={plotRadius} />
+                        </clipPath>
+                        <clipPath id={outerClipId}>
+                            <rect
+                                x={pad - halfBorder}
+                                y={pad - halfBorder}
+                                width={size + borderWidth}
+                                height={size + borderWidth}
+                                rx={plotRadius + halfBorder}
+                            />
+                        </clipPath>
+                    </defs>
+
+                    {/* Plot background */}
                     <rect
                         x={pad}
                         y={pad}
                         width={size}
                         height={size}
-                        rx="6"
+                        rx={plotRadius}
                         fill="var(--pf-curve-plot-bg)"
-                        stroke="var(--pf-curve-plot-stroke)"
                     />
-                    {/* 4x4 grid */}
-                    {[0.25, 0.5, 0.75].map((g) => (
-                        <g key={g} stroke="var(--pf-curve-grid)" strokeWidth="1">
-                            <line x1={toSvgX(g)} y1={pad} x2={toSvgX(g)} y2={pad + size} />
-                            <line x1={pad} y1={toSvgY(g)} x2={pad + size} y2={toSvgY(g)} />
-                        </g>
-                    ))}
-                    {/* Deadzone shaded regions */}
-                    {curve.input_min > 0 && (
-                        <rect x={pad} y={pad} width={curve.input_min * size} height={size} fill="var(--pf-curve-deadzone)" />
-                    )}
-                    {curve.input_max < 1 && (
-                        <rect
-                            x={toSvgX(curve.input_max)}
-                            y={pad}
-                            width={(1 - curve.input_max) * size}
-                            height={size}
-                            fill="var(--pf-curve-deadzone)"
-                        />
-                    )}
-                    {curve.output_min > 0 && (
-                        <rect
-                            x={pad}
-                            y={toSvgY(curve.output_min)}
-                            width={size}
-                            height={curve.output_min * size}
-                            fill="var(--pf-curve-deadzone)"
-                        />
-                    )}
-                    {curve.output_max < 1 && (
-                        <rect
-                            x={pad}
-                            y={pad}
-                            width={size}
-                            height={(1 - curve.output_max) * size}
-                            fill="var(--pf-curve-deadzone)"
-                        />
-                    )}
-                    {/* Linear diagonal reference */}
-                    <line
-                        x1={toSvgX(0)}
-                        y1={toSvgY(0)}
-                        x2={toSvgX(1)}
-                        y2={toSvgY(1)}
-                        stroke="var(--pf-curve-diag)"
-                        strokeDasharray="4 4"
-                    />
-                    {/* Input deadzone zero-floor segment & activation step */}
-                    {curve.input_min > 0 && (
+
+                    {/* Interior layers clipped to the rounded plot frame */}
+                    <g clipPath={`url(#${innerClipId})`}>
+                        {/* Deadzone shaded region (single evenodd path prevents corner double-shading) */}
+                        {hasDeadzone && (
+                            <path
+                                d={deadzonePath}
+                                fill="var(--pf-curve-deadzone)"
+                                fillRule="evenodd"
+                            />
+                        )}
+                        {/* 4x4 grid */}
+                        {[0.25, 0.5, 0.75].map((g) => (
+                            <g key={g} stroke="var(--pf-curve-grid)" strokeWidth="1">
+                                <line x1={toSvgX(g)} y1={pad} x2={toSvgX(g)} y2={pad + size} />
+                                <line x1={pad} y1={toSvgY(g)} x2={pad + size} y2={toSvgY(g)} />
+                            </g>
+                        ))}
+                        {/* Linear diagonal reference */}
                         <line
                             x1={toSvgX(0)}
                             y1={toSvgY(0)}
-                            x2={toSvgX(curve.input_min)}
-                            y2={toSvgY(0)}
-                            stroke={tokens.colorBrandStroke1}
-                            strokeWidth="2.2"
+                            x2={toSvgX(1)}
+                            y2={toSvgY(1)}
+                            stroke="var(--pf-curve-diag)"
+                            strokeDasharray="4 4"
                         />
-                    )}
+                        {/* Threshold guide lines when endpoints are inset */}
+                        {curve.output_min > 0 && curve.input_min > 0 && (
+                            <line
+                                x1={toSvgX(0)}
+                                y1={p0.y}
+                                x2={toSvgX(1)}
+                                y2={p0.y}
+                                stroke="var(--pf-curve-guide)"
+                                strokeWidth="1"
+                                strokeDasharray="3 3"
+                            />
+                        )}
+                        {curve.input_max < 1 && curve.output_max > 0 && (
+                            <line
+                                x1={p3.x}
+                                y1={toSvgY(0)}
+                                x2={p3.x}
+                                y2={toSvgY(1)}
+                                stroke="var(--pf-curve-guide)"
+                                strokeWidth="1"
+                                strokeDasharray="3 3"
+                            />
+                        )}
+                        {curve.input_min > 0 && (
+                            <line
+                                x1={p0.x}
+                                y1={p0.y}
+                                x2={p0.x}
+                                y2={toSvgY(1)}
+                                stroke="var(--pf-curve-guide)"
+                                strokeWidth="1.5"
+                                strokeDasharray="3 3"
+                            />
+                        )}
+                        {curve.output_max < 1 && (
+                            <line
+                                x1={toSvgX(0)}
+                                y1={p3.y}
+                                x2={p3.x}
+                                y2={p3.y}
+                                stroke="var(--pf-curve-guide)"
+                                strokeWidth="1.5"
+                                strokeDasharray="3 3"
+                            />
+                        )}
+                    </g>
+
+                    {/* Plot border drawn over clipped interior so edges stay uniform */}
+                    <rect
+                        x={pad}
+                        y={pad}
+                        width={size}
+                        height={size}
+                        rx={plotRadius}
+                        fill="none"
+                        stroke="var(--pf-curve-plot-stroke)"
+                        strokeWidth={borderWidth}
+                        pointerEvents="none"
+                    />
+
+                    {/* Zero-floor & saturation-ceiling segments clipped to outer border contour */}
+                    <g clipPath={`url(#${outerClipId})`}>
+                        {curve.input_min > 0 && (
+                            <line
+                                x1={toSvgX(0)}
+                                y1={toSvgY(0)}
+                                x2={toSvgX(curve.input_min)}
+                                y2={toSvgY(0)}
+                                stroke={tokens.colorBrandStroke1}
+                                strokeWidth="2.2"
+                                strokeDasharray="3 3"
+                            />
+                        )}
+                        {curve.input_max < 1 && (
+                            <line
+                                x1={p3.x}
+                                y1={p3.y}
+                                x2={toSvgX(1)}
+                                y2={p3.y}
+                                stroke={tokens.colorBrandStroke1}
+                                strokeWidth="2.2"
+                            />
+                        )}
+                    </g>
+
+                    {/* Activation step */}
                     {curve.output_min > 0 && (
                         <line
                             x1={p0.x}
@@ -330,40 +423,6 @@ export default function PressureCurveEditor({ curve, onChange, onPreview, t }) {
                             y2={p0.y}
                             stroke={tokens.colorBrandStroke1}
                             strokeWidth="1.5"
-                            strokeDasharray="3 3"
-                        />
-                    )}
-                    {/* Input saturation ceiling segment */}
-                    {curve.input_max < 1 && (
-                        <line
-                            x1={p3.x}
-                            y1={p3.y}
-                            x2={toSvgX(1)}
-                            y2={p3.y}
-                            stroke={tokens.colorBrandStroke1}
-                            strokeWidth="2.2"
-                        />
-                    )}
-                    {/* Threshold guide lines when endpoints are inset */}
-                    {curve.output_min > 0 && curve.input_min > 0 && (
-                        <line
-                            x1={toSvgX(0)}
-                            y1={p0.y}
-                            x2={p0.x}
-                            y2={p0.y}
-                            stroke="var(--pf-curve-guide)"
-                            strokeWidth="1"
-                            strokeDasharray="3 3"
-                        />
-                    )}
-                    {curve.input_max < 1 && curve.output_max > 0 && (
-                        <line
-                            x1={p3.x}
-                            y1={p3.y}
-                            x2={p3.x}
-                            y2={toSvgY(0)}
-                            stroke="var(--pf-curve-guide)"
-                            strokeWidth="1"
                             strokeDasharray="3 3"
                         />
                     )}

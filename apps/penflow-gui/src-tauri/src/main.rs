@@ -1191,15 +1191,18 @@ mod autostart_tests {
 
     #[test]
     fn merge_webview_settings_preserves_authoritative_topology() {
-        let mut cur = Settings::default();
-        cur.topology = crate::settings::TopologyMode::Duplicate;
-        cur.bitrate_bps = 20_000_000;
+        let cur = Settings {
+            topology: crate::settings::TopologyMode::Duplicate,
+            bitrate_bps: 20_000_000,
+            ..Settings::default()
+        };
 
-        // Stale webview snapshot still carrying Extend while editing bitrate + touch.
-        let mut incoming = Settings::default();
-        incoming.topology = crate::settings::TopologyMode::Extend;
-        incoming.bitrate_bps = 35_000_000;
-        incoming.disable_touch = true;
+        let incoming = Settings {
+            topology: crate::settings::TopologyMode::Extend,
+            bitrate_bps: 35_000_000,
+            disable_touch: true,
+            ..Settings::default()
+        };
 
         let merged = merge_webview_settings(&cur, &incoming);
         assert_eq!(merged.topology, crate::settings::TopologyMode::Duplicate);
@@ -1232,7 +1235,8 @@ mod autostart_tests {
         assert!(!needs_idle_restart(&base, &live_or_ui));
 
         // Each session-scoped field triggers an idle restart.
-        let cases: [(&str, fn(&mut Settings)); 9] = [
+        type Mutator = fn(&mut Settings);
+        let cases: [(&str, Mutator); 9] = [
             ("vdd_resolution.width", |s| s.vdd_resolution.width = 1920),
             ("vdd_resolution.height", |s| s.vdd_resolution.height = 1080),
             ("duplicate_resolution -> Native", |s| {
@@ -1247,7 +1251,7 @@ mod autostart_tests {
             ("target_monitor", |s| {
                 s.target_monitor = Some(r"\\.\DISPLAY2".into())
             }),
-            ("bitrate_bps", |s| s.bitrate_bps = 25_000_000),
+            ("bitrate_bps", |s| s.bitrate_bps = 50_000_000),
             ("fps", |s| s.fps = 60),
             ("codec", |s| s.codec = crate::settings::SettingsCodec::H264),
             ("hud_enabled", |s| s.hud_enabled = !s.hud_enabled),

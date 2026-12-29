@@ -10,9 +10,11 @@ use std::mem::size_of;
 
 use windows::Win32::Devices::Display::{
     DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QueryDisplayConfig,
+    DISPLAYCONFIG_ADAPTER_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME,
     DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_HEADER,
-    DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SOURCE_DEVICE_NAME,
-    QDC_ONLY_ACTIVE_PATHS,
+    DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL,
+    DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_WIRED, DISPLAYCONFIG_PATH_INFO,
+    DISPLAYCONFIG_SOURCE_DEVICE_NAME, QDC_ONLY_ACTIVE_PATHS,
 };
 use windows::Win32::Foundation::LUID;
 
@@ -60,6 +62,45 @@ pub fn active_path(device_name: &str) -> Option<DISPLAYCONFIG_PATH_INFO> {
 /// display driver's own adapter, which DXGI doesn't list.
 pub fn driving_adapter_luid(device_name: &str) -> Option<i64> {
     active_path(device_name).map(|p| luid_to_i64(p.targetInfo.adapterId))
+}
+
+/// Device interface path for a CCD adapter LUID (e.g. `\\?\PCI#VEN_10DE...`
+/// for a physical GPU, `\\?\ROOT#DISPLAY#0000#...` for a root-enumerated VDD).
+pub fn adapter_device_path(adapter_id: LUID) -> Option<String> {
+    let mut info = DISPLAYCONFIG_ADAPTER_NAME {
+        header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+            r#type: DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME,
+            size: size_of::<DISPLAYCONFIG_ADAPTER_NAME>() as u32,
+            adapterId: adapter_id,
+            id: 0,
+        },
+        ..Default::default()
+    };
+    let rc = unsafe { DisplayConfigGetDeviceInfo(&mut info.header) };
+    (rc == 0).then(|| wide_to_string(&info.adapterDevicePath))
+}
+
+/// True when the display is driven by an indirect display driver (IddCx,
+/// e.g. MttVDD / DisplayLink) rather than a physical GPU output.
+pub fn is_indirect_display(device_name: &str) -> bool {
+    let Some(p) = active_path(device_name) else {
+        return false;
+    };
+    if matches!(
+        p.targetInfo.outputTechnology,
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_WIRED
+            | DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL
+    ) {
+        return true;
+    }
+    adapter_device_path(p.targetInfo.adapterId).is_some_and(|path| {
+        let upper = path.to_ascii_uppercase();
+        let trimmed = upper
+            .strip_prefix(r"\\?\")
+            .or_else(|| upper.strip_prefix(r"\??\"))
+            .unwrap_or(&upper);
+        trimmed.starts_with("ROOT#") || trimmed.starts_with("SWD#")
+    })
 }
 
 pub fn luid_to_i64(l: LUID) -> i64 {

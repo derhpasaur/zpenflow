@@ -1,6 +1,3 @@
-/* Flat opaque surfaces matching Windows 11's unfocused Mica fallback
- * (#202020 dark / #f3f3f3 light). No window or element transparency. */
-
 :root,
 :root[data-theme="dark"] {
     color-scheme: dark;

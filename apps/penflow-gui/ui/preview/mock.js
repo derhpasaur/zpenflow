@@ -18,7 +18,7 @@ const STATES = {
 let status = STATES[q.get("state") ?? "connected"] ?? STATES.connected;
 let settings = {
     vdd_resolution: { width: 2880, height: 1800 },
-    bitrate_bps: 50_000_000,
+    bitrate_bps: 25_000_000,
     fps: 60,
     codec: "hevc",
     bindings: {

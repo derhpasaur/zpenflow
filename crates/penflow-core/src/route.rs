@@ -12,10 +12,11 @@
 //! - the adapter that really drives the display, from the display
 //!   configuration. On a laptop with two GPUs, a process on the dedicated
 //!   GPU sees the laptop panel listed under the dedicated GPU, but the
-//!   panel is driven by the integrated one. Duplication is then refused, so
-//!   Windows.Graphics.Capture on the driving GPU is tried first (no copy
-//!   between GPUs), with duplication on the listed adapter kept as
-//!   fallback;
+//!   panel is driven by the integrated one. Duplication is then refused in
+//!   this process, so desktop duplication in the media worker on the driving
+//!   GPU is tried first (preserving DDA's lower latency and DWM touch
+//!   indicators), with Windows.Graphics.Capture on the driving GPU and
+//!   duplication on the listed adapter kept as fallbacks;
 //! - the GPU this process renders on, for the log.
 //!
 //! A route that fails while streaming (desktop duplication that keeps
@@ -155,8 +156,12 @@ impl Facts {
                 device_id: monitor.adapter_device_id,
                 dedicated_memory: 0,
             });
-        let driving = crate::display_config::driving_adapter_luid(&monitor.device_name)
-            .and_then(|luid| gpus.iter().find(|g| g.luid == luid).cloned());
+        let driving = if crate::display_config::is_indirect_display(&monitor.device_name) {
+            None
+        } else {
+            crate::display_config::driving_adapter_luid(&monitor.device_name)
+                .and_then(|luid| gpus.iter().find(|g| g.luid == luid).cloned())
+        };
         Self {
             display: monitor.device_name.clone(),
             listed,
@@ -181,13 +186,14 @@ impl Facts {
     pub fn describe(&self) -> String {
         let driving = match &self.driving {
             Some(g) if g.luid == self.listed.luid => "the same GPU".to_string(),
-            Some(g) => g.name.clone(),
-            None => "a GPU DXGI doesn't list (a virtual display)".to_string(),
+            Some(g) => format!("{} ({:#x})", g.name, g.luid),
+            None => "a virtual display".to_string(),
         };
         format!(
-            "{}: listed under {}, driven by {}; this process renders on {}",
+            "{}: listed under {} ({:#x}), driven by {}; this process renders on {}",
             self.display,
             self.listed.name,
+            self.listed.luid,
             driving,
             self.process.as_ref().map_or("?", |g| g.name.as_str())
         )
@@ -232,15 +238,15 @@ impl fmt::Display for Candidate {
 /// 1. when no other GPU drives the display (single-GPU, MUX-wired, or a
 ///    virtual display): desktop duplication on the listed adapter;
 /// 2. when another GPU drives the display (hybrid laptop):
-///    Windows.Graphics.Capture on the driving GPU first (skipping the
-///    doomed cross-GPU duplication probe), with desktop duplication on the
-///    listed adapter as fallback;
-/// 3. if another GPU drives the display (or `PENFLOW_PLACEMENT=worker` is
-///    set), desktop duplication in the media worker, started on the driving
+///    a. desktop duplication in the media worker, started on the driving
 ///    GPU (and, in case Windows placed it elsewhere, with the other
-///    preference). Needed where Windows 10 refuses
-///    Windows.Graphics.Capture across GPUs (#47); skipped with
-///    `with_worker` false (in the worker itself);
+///    preference). Gives native DDA (and DWM touch indicators) on the
+///    driving GPU and avoids Windows 10 refusing WGC across GPUs (#47);
+///    skipped with `with_worker` false (in the worker itself);
+///    b. Windows.Graphics.Capture on the driving GPU (no copy between GPUs),
+///    with desktop duplication on the listed adapter as fallback;
+/// 3. if `PENFLOW_PLACEMENT=worker` is set on a single-GPU / VDD setup,
+///    desktop duplication in the media worker on the listed adapter;
 /// 4. Windows.Graphics.Capture on the listed adapter (DWM copies each
 ///    frame across GPUs if it doesn't drive the display).
 ///
@@ -261,19 +267,8 @@ pub fn candidates(
         .driving
         .as_ref()
         .filter(|d| d.luid != facts.listed.luid);
-    let mut list = Vec::new();
-    if let Some(d) = other_driving {
-        // Hybrid laptop (e.g. Intel UHD driving the panel, process on RTX):
-        // WGC on the driving GPU avoids the guaranteed cross-GPU DDA failure.
-        list.push(here(CaptureMethod::Wgc, d));
-        list.push(here(CaptureMethod::Dda, &facts.listed));
-    } else {
-        // Single-GPU, MUX-wired output, or VDD on our own GPU: DDA is fastest.
-        list.push(here(CaptureMethod::Dda, &facts.listed));
-    }
     let worker_only = with_worker && worker_forced();
-    if with_worker && (other_driving.is_some() || worker_only) {
-        let target = other_driving.unwrap_or(&facts.listed);
+    let push_workers = |list: &mut Vec<Candidate>, target: &Gpu| {
         // Asking Windows which GPU "power saving" means doesn't work from
         // a process that was itself placed on the dedicated GPU: it
         // answers with that GPU. Dedicated video memory tells them apart.
@@ -289,6 +284,24 @@ pub fn candidates(
                 method: CaptureMethod::Dda,
                 gpu: target.clone(),
             });
+        }
+    };
+    let mut list = Vec::new();
+    if let Some(d) = other_driving {
+        // Hybrid laptop (e.g. Intel UHD driving the panel, process on RTX):
+        // run DDA in the media worker on the driving GPU first so we keep
+        // native DDA latency and DWM touch indicators, falling back to
+        // in-process WGC on the driving GPU and then listed-adapter DDA.
+        if with_worker {
+            push_workers(&mut list, d);
+        }
+        list.push(here(CaptureMethod::Wgc, d));
+        list.push(here(CaptureMethod::Dda, &facts.listed));
+    } else {
+        // Single-GPU, MUX-wired output, or VDD on our own GPU: DDA is fastest.
+        list.push(here(CaptureMethod::Dda, &facts.listed));
+        if worker_only {
+            push_workers(&mut list, &facts.listed);
         }
     }
     list.push(here(CaptureMethod::Wgc, &facts.listed));
@@ -414,15 +427,13 @@ mod tests {
     }
 
     #[test]
-    fn a_panel_driven_by_the_other_gpu_gets_worker_routes_after_wgc_there() {
+    fn a_panel_driven_by_the_other_gpu_tries_worker_dda_before_wgc() {
         let f = facts("\\\\.\\DISPLAY_F", gpu(1, "dGPU"), Some(gpu(2, "iGPU")));
         let list = candidates(&f, None, true);
         let order: Vec<_> = list.iter().map(|c| (c.placement, c.method)).collect();
         assert_eq!(
             order,
             [
-                (Placement::InProcess, CaptureMethod::Wgc),
-                (Placement::InProcess, CaptureMethod::Dda),
                 (
                     Placement::Worker(GpuPreference::PowerSaving),
                     CaptureMethod::Dda
@@ -432,11 +443,14 @@ mod tests {
                     CaptureMethod::Dda
                 ),
                 (Placement::InProcess, CaptureMethod::Wgc),
+                (Placement::InProcess, CaptureMethod::Dda),
+                (Placement::InProcess, CaptureMethod::Wgc),
             ]
         );
-        assert_eq!(list[0].gpu.luid, 2);
-        assert_eq!(list[1].gpu.luid, 1);
-        assert!(list[2..4].iter().all(|c| c.gpu.luid == 2));
+        assert!(list[0..2].iter().all(|c| c.gpu.luid == 2));
+        assert_eq!(list[2].gpu.luid, 2);
+        assert_eq!(list[3].gpu.luid, 1);
+        assert_eq!(list[4].gpu.luid, 1);
         // The other way round (a process on the iGPU, a display driven by
         // the dGPU), the worker asks for high performance first.
         let g = facts("DISPLAY_H", gpu(2, "iGPU"), Some(gpu(1, "dGPU")));
@@ -498,7 +512,6 @@ mod tests {
         assert_eq!(
             summary,
             [
-                (Placement::InProcess, CaptureMethod::Dda, 1),
                 (
                     Placement::Worker(GpuPreference::PowerSaving),
                     CaptureMethod::Dda,
@@ -509,6 +522,7 @@ mod tests {
                     CaptureMethod::Dda,
                     2
                 ),
+                (Placement::InProcess, CaptureMethod::Dda, 1),
                 (Placement::InProcess, CaptureMethod::Wgc, 1),
                 (Placement::InProcess, CaptureMethod::Wgc, 2),
             ]
