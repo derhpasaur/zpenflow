@@ -47,7 +47,7 @@ const en = {
     duplicate: "Duplicate",
     penOnly: "Pen only",
     targetMonitor: "Target monitor",
-    targetMonitorDesc: "Physical display to mirror or map pen input onto",
+    duplicateNote: "Duplicating a high-resolution monitor may introduce a downscaling pass (e.g. 4K → FHD) that increases latency",
     blockTouch: "Disable touch",
 
     vddOk: "Virtual display OK",
@@ -263,7 +263,7 @@ const zh = {
     duplicate: "复制屏",
     penOnly: "纯数位板",
     targetMonitor: "目标显示器",
-    targetMonitorDesc: "选择要复制或映射手写笔输入的物理显示器",
+    duplicateNote: "复制高分辨率显示器可能会引入降分辨率缩放（如 4K → FHD），从而增加延迟",
     blockTouch: "禁用触控",
 
     vddOk: "虚拟显示器正常",

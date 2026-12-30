@@ -110,7 +110,7 @@ export function DisplayPage({ ctx }) {
                     />
                 </Row>
                 {!isExtend && (
-                    <Row title={t("targetMonitor")} styles={styles}>
+                    <Row title={t("targetMonitor")} desc={isDuplicate ? t("duplicateNote") : undefined} styles={styles}>
                         <Dropdown
                             aria-label={t("targetMonitor")}
                             className={styles.resDropdown}
