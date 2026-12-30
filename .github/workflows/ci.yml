@@ -50,11 +50,31 @@ jobs:
         shell: pwsh
         run: ./tools/release/Set-Version.ps1 -Check
 
+      - name: Install frontend dependencies
+        working-directory: apps/penflow-gui/ui
+        run: npm ci
+
+      - name: Check frontend formatting
+        working-directory: apps/penflow-gui/ui
+        run: npm run format:check
+
+      - name: Lint frontend
+        working-directory: apps/penflow-gui/ui
+        run: npm run lint
+
+      - name: Run frontend unit tests
+        working-directory: apps/penflow-gui/ui
+        run: npm test
+
+      - name: Build frontend
+        # tauri::generate_context!() expands at compile time and reads
+        # tauri.conf.json, which declares `frontendDist: "../ui/dist"`.
+        # `cargo build` doesn't run Tauri's `beforeBuildCommand`, so
+        # dist/ must exist before invoking cargo.
+        working-directory: apps/penflow-gui/ui
+        run: npm run build
+
       - name: Stage Virtual Display Driver + devcon
-        # penflow-gui's tauri.conf.json declares vdd/* as bundle resources;
-        # Tauri's build.rs validates each resource path exists, even for a
-        # plain `cargo build` (not just `cargo tauri build`). Without this
-        # step, build.rs errors with: resource path doesn't exist.
         shell: pwsh
         run: ./installer/fetch-vdd.ps1
 
@@ -68,23 +88,6 @@ jobs:
         # Same validation rule for vmulti/* resources (issue #23 fix).
         shell: pwsh
         run: ./installer/fetch-vmulti.ps1
-
-      - name: Install + build frontend
-        # tauri::generate_context!() expands at compile time and reads
-        # tauri.conf.json, which declares `frontendDist: "../ui/dist"`.
-        # The proc macro then verifies that path exists; if it doesn't,
-        # it panics with: "The `frontendDist` configuration is set to
-        # ... but this path doesn't exist".
-        #
-        # `cargo build` (and even `cargo check`) don't run Tauri's
-        # `beforeBuildCommand` — only `cargo tauri build|dev` does. So
-        # for plain workspace builds we have to materialise dist/
-        # ourselves before invoking cargo. Same fix applies if you ever
-        # run a bare `cargo build -p penflow-gui` locally.
-        working-directory: apps/penflow-gui/ui
-        run: |
-          npm ci
-          npm run build
 
       - name: cargo build --workspace
         run: cargo build --workspace

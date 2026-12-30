@@ -188,12 +188,27 @@ impl Service {
     }
 
     /// Start the accept-loop if not already running.
-    pub async fn start(self: &Arc<Self>) {
+    pub async fn start(self: &Arc<Self>) -> Result<(), String> {
         let _lifecycle = self.lifecycle.lock().await;
+        self.start_locked().await
+    }
+
+    async fn start_locked(self: &Arc<Self>) -> Result<(), String> {
         let mut inner = self.inner.lock().await;
         // A loop that ended on its own (a panic) doesn't block a restart.
         if inner.task.as_ref().is_some_and(|t| !t.is_finished()) {
-            return;
+            if inner.cancel.is_none() {
+                // A previous `stop()` cancelled/aborted the task, but it has not
+                // finished unwinding yet; refuse to spawn a duplicate loop.
+                drop(inner);
+                let msg =
+                    "previous session is still stopping; please wait a moment and try again"
+                        .to_string();
+                eprintln!("[service] start refused: {msg}");
+                self.emit(ServiceState::Error { message: msg.clone() }).await;
+                return Err(msg);
+            }
+            return Ok(());
         }
         let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
         let me = Arc::clone(self);
@@ -202,6 +217,7 @@ impl Service {
         });
         inner.task = Some(task);
         inner.cancel = Some(cancel_tx);
+        Ok(())
     }
 
     /// Stop the accept-loop. Cancels any in-flight session as well.
@@ -210,8 +226,12 @@ impl Service {
     /// takes it to publish every state change, so waiting under it made
     /// the loop block in `emit` and every stop wait the full timeout, with
     /// the GUI's status queries stuck behind it.
-    pub async fn stop(&self) {
+    pub async fn stop(&self) -> Result<(), String> {
         let _lifecycle = self.lifecycle.lock().await;
+        self.stop_locked().await
+    }
+
+    async fn stop_locked(&self) -> Result<(), String> {
         let (cancel, task) = {
             let mut inner = self.inner.lock().await;
             (inner.cancel.take(), inner.task.take())
@@ -219,7 +239,7 @@ impl Service {
         if let Some(c) = cancel {
             let _ = c.send(());
         }
-        if let Some(t) = task {
+        if let Some(mut t) = task {
             // Give the loop time to finish naturally — `VddController`'s
             // Drop spawns the helper-shutdown sequence (5 s wait for the
             // helper to acknowledge stop + actually run devcon disable),
@@ -227,14 +247,40 @@ impl Service {
             // some slack so the persistent `devcon disable` writes
             // before the process exits (issue #22 — short timeout would
             // race the cleanup and leak VDD enabled).
-            if tokio::time::timeout(Duration::from_secs(10), t)
+            if tokio::time::timeout(Duration::from_secs(10), &mut t)
                 .await
                 .is_err()
             {
-                eprintln!("[service] accept loop did not stop within 10 s");
+                eprintln!("[service] accept loop did not stop within 10 s; aborting");
+                t.abort();
+                if tokio::time::timeout(Duration::from_secs(2), &mut t)
+                    .await
+                    .is_err()
+                {
+                    // Retain the still-running JoinHandle (with `cancel = None`)
+                    // so `start()` refuses to spawn a second concurrent loop.
+                    self.inner.lock().await.task = Some(t);
+                    let msg = "service stop timed out while previous session is still tearing down"
+                        .to_string();
+                    eprintln!("[service] {msg}");
+                    self.emit(ServiceState::Error { message: msg.clone() }).await;
+                    return Err(msg);
+                }
             }
         }
         self.emit(ServiceState::Stopped).await;
+        Ok(())
+    }
+
+    /// Atomically restart an idle `Listening` service while holding `lifecycle`
+    /// across both stop and start so overlapping saves/reconnects cannot interleave.
+    pub async fn restart_if_listening(self: &Arc<Self>) -> Result<(), String> {
+        let _lifecycle = self.lifecycle.lock().await;
+        if !matches!(self.inner.lock().await.last_state, ServiceState::Listening) {
+            return Ok(());
+        }
+        self.stop_locked().await?;
+        self.start_locked().await
     }
 
     async fn emit(&self, s: ServiceState) {
@@ -271,7 +317,7 @@ impl Service {
         // Win+P save from reverting a concurrent GUI edit.
         let (settings_save_tx, mut settings_save_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
         let me_for_saver = Arc::clone(&self);
-        let settings_saver = tokio::spawn(async move {
+        let mut settings_saver = tokio::spawn(async move {
             while settings_save_rx.recv().await.is_some() {
                 while settings_save_rx.try_recv().is_ok() {}
                 let shared = Arc::clone(&me_for_saver.settings);
@@ -347,13 +393,37 @@ impl Service {
             self.emit(ServiceState::Listening).await;
 
             eprintln!("[service] building session config (VDD detect…)");
-            let cfg = build_session_config(
-                &self.settings,
-                self.pressure_curve_tx.subscribe(),
-                self.pen_profile_tx.subscribe(),
-                self.topology_tx.subscribe(),
-                self.disable_touch_tx.subscribe(),
-            );
+            let settings_for_cfg = Arc::clone(&self.settings);
+            let pressure_curve_rx = self.pressure_curve_tx.subscribe();
+            let pen_profile_rx = self.pen_profile_tx.subscribe();
+            let topology_rx = self.topology_tx.subscribe();
+            let disable_touch_rx = self.disable_touch_tx.subscribe();
+            let cfg = match tokio::task::spawn_blocking(move || {
+                build_session_config(
+                    &settings_for_cfg,
+                    pressure_curve_rx,
+                    pen_profile_rx,
+                    topology_rx,
+                    disable_touch_rx,
+                )
+            })
+            .await
+            {
+                Ok(cfg) => cfg,
+                Err(e) => {
+                    let msg = format!("session config task failed: {e}");
+                    eprintln!("[service] {msg}");
+                    self.emit(ServiceState::Error { message: msg }).await;
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_secs(5)) => continue,
+                        _ = &mut cancel => break,
+                    }
+                }
+            };
+            if cancel.try_recv().is_ok() {
+                eprintln!("[service] cancel received after config build, exiting");
+                break;
+            }
             eprintln!(
                 "[service] session config: fallback={}x{}@{} codec={:?} vdd={}",
                 cfg.monitor.width,
@@ -423,24 +493,26 @@ impl Service {
             // Set when the session ends with an error; reported after the
             // retry pause is known.
             let mut failure: Option<String> = None;
-            let session = Session::new(cfg);
-            let session_run = session.run(current, Some(tx), Some(session_finish_rx));
-            tokio::pin!(session_run);
+            let mut session_task = tokio::spawn(async move {
+                let session = Session::new(cfg);
+                session.run(current, Some(tx), Some(session_finish_rx)).await
+            });
             let session_result = tokio::select! {
-                r = &mut session_run => Some(r),
+                r = &mut session_task => Some(r),
                 _ = &mut cancel => {
                     eprintln!("[service] cancel requested — signaling session to finish");
                     let _ = session_finish_tx.send(());
                     None
                 }
             };
-            let Some(session_result) = session_result else {
+            let Some(session_join_result) = session_result else {
                 // Bounded: the goodbye write and the engine / virtual
                 // display teardown.
-                match tokio::time::timeout(Duration::from_secs(7), &mut session_run).await {
+                match tokio::time::timeout(Duration::from_secs(7), &mut session_task).await {
                     Ok(_) => eprintln!("[service] session honored finish signal"),
                     Err(_) => {
-                        eprintln!("[service] session finish timed out — proceeding to teardown")
+                        eprintln!("[service] session finish timed out — aborting session task");
+                        session_task.abort();
                     }
                 }
                 event_pump.abort();
@@ -456,8 +528,8 @@ impl Service {
                 event_pump.abort();
                 let _ = event_pump.await;
             }
-            match session_result {
-                Ok(()) => {
+            match session_join_result {
+                Ok(Ok(())) => {
                     let drop_info = abrupt_drop.lock().unwrap().take();
                     match drop_info {
                         Some((age, summary)) if age < RAPID_DROP_THRESHOLD => {
@@ -484,13 +556,19 @@ impl Service {
                         }
                     }
                 }
-                Err(e) => {
+                Ok(Err(e)) => {
                     rapid_video_drops = 0;
                     if matches!(e, SessionError::Accept(_)) {
                         // Open the transport again next time.
                         shut(transport.take()).await;
                     }
                     let msg = format!("session: {e}");
+                    eprintln!("[service] {msg}");
+                    failure = Some(msg);
+                }
+                Err(e) => {
+                    rapid_video_drops = 0;
+                    let msg = format!("session task failed: {e}");
                     eprintln!("[service] {msg}");
                     failure = Some(msg);
                 }
@@ -524,11 +602,12 @@ impl Service {
         // (7 s session finish + max(1 s flush, 2 s transport shutdown) = 9 s).
         drop(settings_save_tx);
         let flush_settings = async {
-            if tokio::time::timeout(Duration::from_secs(1), settings_saver)
+            if tokio::time::timeout(Duration::from_secs(1), &mut settings_saver)
                 .await
                 .is_err()
             {
-                eprintln!("[service] timed out flushing synced topology save");
+                eprintln!("[service] timed out flushing synced topology save; aborting");
+                settings_saver.abort();
             }
         };
         tokio::join!(flush_settings, shut(transport));
@@ -919,13 +998,37 @@ mod tests {
             inner.cancel = Some(cancel_tx);
         }
         let started = std::time::Instant::now();
-        svc.stop().await;
+        svc.stop().await.expect("stop should succeed");
         assert!(
             started.elapsed() < Duration::from_secs(2),
             "stop took {:?}",
             started.elapsed()
         );
         assert!(matches!(svc.current_state().await, ServiceState::Stopped));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn start_refuses_duplicate_loop_while_previous_task_is_tearing_down() {
+        let svc = Arc::new(Service::new(Arc::new(std::sync::RwLock::new(
+            settings::Settings::default(),
+        ))));
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let wedged = tokio::spawn(async move {
+            let _ = release_rx.await;
+        });
+        {
+            let mut inner = svc.inner.lock().await;
+            inner.task = Some(wedged);
+            inner.cancel = None;
+        }
+        let err = svc
+            .start()
+            .await
+            .expect_err("start must refuse while previous task is still tearing down");
+        assert!(err.contains("still stopping"));
+        assert!(matches!(svc.current_state().await, ServiceState::Error { .. }));
+        let _ = release_tx.send(());
+        svc.stop().await.expect("stop should finish after release");
     }
 
     #[test]

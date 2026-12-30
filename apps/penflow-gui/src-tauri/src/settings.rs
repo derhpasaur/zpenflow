@@ -409,13 +409,6 @@ pub fn validate(s: &Settings) -> Result<(), String> {
             return Err("target_monitor must not be empty".into());
         }
     }
-    s.vdd_resolution.validate()?;
-    s.duplicate_resolution.validate()?;
-    if let Some(ref dev) = s.target_monitor {
-        if dev.trim().is_empty() {
-            return Err("target_monitor must not be empty".into());
-        }
-    }
     s.pressure_curve.validate()?;
     if !s.tilt_sensitivity.is_finite() || !(0.0..=2.0).contains(&s.tilt_sensitivity) {
         return Err("tilt_sensitivity must be between 0.0 and 2.0".into());

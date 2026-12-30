@@ -51,7 +51,11 @@ struct AppState {
     service: Arc<Service>,
     system_is_dark: AtomicBool,
     active_theme: AtomicU8,
+    /// Serializes fast `settings.json` commits (`save_settings` and `set_topology`).
     save_lock: tokio::sync::Mutex<()>,
+    /// Serializes slow OS side effects (`apply_os_settings`: Task Scheduler / UAC / VDD XML)
+    /// independently of `save_lock` so `set_topology` is never starved.
+    os_sync_lock: tokio::sync::Mutex<()>,
 }
 
 fn resolve_os_is_dark(window: &tauri::WebviewWindow) -> bool {
@@ -295,14 +299,14 @@ fn open_log_folder() -> Result<(), String> {
 struct OsSyncPlan {
     /// Touch HKCU Run / Task Scheduler only when `autostart` or `run_as_admin` changed.
     sync_startup: bool,
-    /// Probe VDD and rewrite `vdd_settings.xml` only when `vdd_resolution` changed.
+    /// Probe VDD and rewrite `vdd_settings.xml` only when `vdd_resolution` or `fps` changed.
     sync_vdd_xml: bool,
 }
 
 fn plan_os_sync(prev: &Settings, new: &Settings) -> OsSyncPlan {
     OsSyncPlan {
         sync_startup: prev.autostart != new.autostart || prev.run_as_admin != new.run_as_admin,
-        sync_vdd_xml: prev.vdd_resolution != new.vdd_resolution,
+        sync_vdd_xml: prev.vdd_resolution != new.vdd_resolution || prev.fps != new.fps,
     }
 }
 
@@ -338,17 +342,42 @@ async fn save_settings(
     new: Settings,
 ) -> Result<(), String> {
     settings::validate(&new)?;
-    let _save_guard = state.save_lock.lock().await;
-    let (merged, os_plan) = {
+
+    // Run slow OS side effects (UAC / Task Scheduler / VDD XML) under
+    // `os_sync_lock` rather than `save_lock` so `set_topology` is never
+    // starved behind `apply_os_settings`.
+    // Lock order: `os_sync_lock` -> `save_lock` -> `SAVE_FILE_LOCK` -> `SharedSettings`.
+    let may_need_os_sync = {
         let cur = state.settings.read().expect("settings poisoned");
-        let merged = merge_webview_settings(&cur, &new);
-        let plan = plan_os_sync(&cur, &merged);
-        (merged, plan)
+        let plan = plan_os_sync(&cur, &new);
+        plan.sync_startup || plan.sync_vdd_xml
+    };
+    let _os_guard = if may_need_os_sync {
+        let guard = state.os_sync_lock.lock().await;
+        let (merged_for_os, os_plan) = {
+            let cur = state.settings.read().expect("settings poisoned");
+            let merged = merge_webview_settings(&cur, &new);
+            let plan = plan_os_sync(&cur, &merged);
+            (merged, plan)
+        };
+        if os_plan.sync_startup || os_plan.sync_vdd_xml {
+            tokio::task::spawn_blocking(move || apply_os_settings(&merged_for_os, os_plan))
+                .await
+                .map_err(|e| format!("join error: {e}"))??;
+        }
+        Some(guard)
+    } else {
+        None
+    };
+
+    let _save_guard = state.save_lock.lock().await;
+    let merged = {
+        let cur = state.settings.read().expect("settings poisoned");
+        merge_webview_settings(&cur, &new)
     };
     let settings_cell = Arc::clone(&state.settings);
     let (committed, old_language, old_theme, live_touch_changed, idle_restart_needed) =
         tokio::task::spawn_blocking(move || -> Result<_, String> {
-            apply_os_settings(&merged, os_plan)?;
             settings::save_and_commit(
                 &settings_cell,
                 |cur| merge_webview_settings(cur, &merged),
@@ -379,6 +408,7 @@ async fn save_settings(
         state.service.update_disable_touch(committed.disable_touch);
     }
     drop(_save_guard);
+    drop(_os_guard);
 
     if committed.language != old_language {
         let app_for_tray = app.clone();
@@ -404,10 +434,10 @@ async fn save_settings(
             }
         });
     }
-    if idle_restart_needed && matches!(state.service.current_state().await, ServiceState::Listening)
-    {
-        state.service.stop().await;
-        state.service.start().await;
+    if idle_restart_needed {
+        if let Err(e) = state.service.restart_if_listening().await {
+            eprintln!("[gui] idle service restart failed: {e}");
+        }
     }
     Ok(())
 }
@@ -425,6 +455,7 @@ async fn set_topology(
     {
         let cur = state.settings.read().expect("settings poisoned");
         if cur.topology == mode {
+            state.service.update_topology(mode);
             return Ok(());
         }
     }
@@ -538,14 +569,12 @@ async fn get_status(state: tauri::State<'_, AppState>) -> Result<ServiceState, S
 
 #[tauri::command]
 async fn start_service(state: tauri::State<'_, AppState>) -> Result<(), String> {
-    state.service.start().await;
-    Ok(())
+    state.service.start().await
 }
 
 #[tauri::command]
 async fn stop_service(state: tauri::State<'_, AppState>) -> Result<(), String> {
-    state.service.stop().await;
-    Ok(())
+    state.service.stop().await
 }
 
 #[tauri::command]
@@ -922,6 +951,7 @@ fn main() -> std::process::ExitCode {
             system_is_dark: AtomicBool::new(true),
             active_theme: AtomicU8::new(theme_to_u8(initial_theme)),
             save_lock: tokio::sync::Mutex::new(()),
+            os_sync_lock: tokio::sync::Mutex::new(()),
         })
         .setup({
             let service = Arc::clone(&service);
@@ -1024,7 +1054,7 @@ fn main() -> std::process::ExitCode {
                 // Auto-start the service on launch.
                 let svc = Arc::clone(&service);
                 tauri::async_runtime::spawn(async move {
-                    svc.start().await;
+                    let _ = svc.start().await;
                 });
 
                 // Forward every state transition as a window event.
@@ -1032,18 +1062,40 @@ fn main() -> std::process::ExitCode {
                 let app_handle = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
                     let mut rx = svc_for_pump.subscribe();
-                    while let Ok(state) = rx.recv().await {
-                        let _ = app_handle.emit("service-state", state);
+                    loop {
+                        match rx.recv().await {
+                            Ok(state) => {
+                                let _ = app_handle.emit("service-state", state);
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                                eprintln!("[gui] service-state receiver lagged by {n}; resyncing");
+                                let _ = app_handle
+                                    .emit("service-state", svc_for_pump.current_state().await);
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                        }
                     }
                 });
 
                 // Forward settings changes (e.g. Windows CCD / Win+P topology sync) to the UI.
                 let svc_for_settings = Arc::clone(&service);
+                let settings_for_pump = Arc::clone(&settings);
                 let app_for_settings = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
                     let mut rx = svc_for_settings.subscribe_settings();
-                    while let Ok(updated) = rx.recv().await {
-                        let _ = app_for_settings.emit("settings-changed", updated);
+                    loop {
+                        match rx.recv().await {
+                            Ok(updated) => {
+                                let _ = app_for_settings.emit("settings-changed", updated);
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                                eprintln!("[gui] settings-changed receiver lagged by {n}; resyncing");
+                                let snapshot =
+                                    settings_for_pump.read().expect("settings poisoned").clone();
+                                let _ = app_for_settings.emit("settings-changed", snapshot);
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                        }
                     }
                 });
                 Ok(())
@@ -1088,7 +1140,7 @@ fn main() -> std::process::ExitCode {
             if !cleanup_done.swap(true, Ordering::AcqRel) {
                 let svc = Arc::clone(&cleanup_service);
                 tauri::async_runtime::block_on(async move {
-                    svc.stop().await;
+                    let _ = svc.stop().await;
                 });
             }
         }
@@ -1133,7 +1185,7 @@ mod autostart_tests {
         let mut unrelated = base.clone();
         unrelated.topology = crate::settings::TopologyMode::Duplicate;
         unrelated.disable_touch = true;
-        unrelated.fps = 60;
+        unrelated.codec = crate::settings::SettingsCodec::H264;
         unrelated.bitrate_bps = 25_000_000;
         unrelated.theme = ThemePreference::Dark;
         assert_eq!(
@@ -1165,12 +1217,22 @@ mod autostart_tests {
             }
         );
 
-        // VDD resolution only.
+        // VDD resolution or FPS changes sync vdd_settings.xml.
         let mut vdd_only = base.clone();
         vdd_only.vdd_resolution.width = 1920;
         vdd_only.vdd_resolution.height = 1080;
         assert_eq!(
             plan_os_sync(&base, &vdd_only),
+            OsSyncPlan {
+                sync_startup: false,
+                sync_vdd_xml: true,
+            }
+        );
+
+        let mut fps_only = base.clone();
+        fps_only.fps = if base.fps == 60 { 90 } else { 60 };
+        assert_eq!(
+            plan_os_sync(&base, &fps_only),
             OsSyncPlan {
                 sync_startup: false,
                 sync_vdd_xml: true,
