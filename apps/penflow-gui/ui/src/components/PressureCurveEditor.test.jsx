@@ -15,10 +15,22 @@ describe("PressureCurveEditor", () => {
             />,
         );
 
-        expect(screen.getByRole("slider", { name: tEn("curveStartPoint") })).toHaveAttribute("aria-valuenow", "0");
-        expect(screen.getByRole("slider", { name: tEn("curveEndPoint") })).toHaveAttribute("aria-valuenow", "100");
-        expect(screen.getByRole("slider", { name: tEn("curveControlPoint1") })).toHaveAttribute("aria-valuenow", "25");
-        expect(screen.getByRole("slider", { name: tEn("curveControlPoint2") })).toHaveAttribute("aria-valuenow", "75");
+        expect(screen.getByRole("slider", { name: tEn("curveStartPoint") })).toHaveAttribute(
+            "aria-valuenow",
+            "0",
+        );
+        expect(screen.getByRole("slider", { name: tEn("curveEndPoint") })).toHaveAttribute(
+            "aria-valuenow",
+            "100",
+        );
+        expect(screen.getByRole("slider", { name: tEn("curveControlPoint1") })).toHaveAttribute(
+            "aria-valuenow",
+            "25",
+        );
+        expect(screen.getByRole("slider", { name: tEn("curveControlPoint2") })).toHaveAttribute(
+            "aria-valuenow",
+            "75",
+        );
     });
 
     it("nudges control points with Arrow and Shift+Arrow keys", () => {
@@ -47,9 +59,7 @@ describe("PressureCurveEditor", () => {
         const onChange = vi.fn();
         const tightCurve = { ...DEFAULT_PRESSURE_CURVE, input_min: 0.49, input_max: 0.5 };
 
-        renderWithFluent(
-            <PressureCurveEditor curve={tightCurve} onChange={onChange} t={tEn} />,
-        );
+        renderWithFluent(<PressureCurveEditor curve={tightCurve} onChange={onChange} t={tEn} />);
 
         const p0 = screen.getByRole("slider", { name: tEn("curveStartPoint") });
         fireEvent.keyDown(p0, { key: "ArrowRight", shiftKey: true });

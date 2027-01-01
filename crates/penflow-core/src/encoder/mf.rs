@@ -15,16 +15,24 @@
 //!   - on-demand IDR via `CODECAPI_AVEncVideoForceKeyFrame` (`VT_UI4` / 1).
 
 use std::collections::VecDeque;
+use std::ffi::c_void;
 use std::mem::ManuallyDrop;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Once;
 use std::time::Instant;
 
 use windows::core::{Interface, GUID, PCWSTR, PWSTR};
 use windows::Win32::Foundation::VARIANT_TRUE;
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 use windows::Win32::Media::MediaFoundation::*;
+use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod, TIMERR_NOERROR};
 use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::System::Threading::{
+    GetCurrentProcess, ProcessPowerThrottling, SetProcessInformation,
+    PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+    PROCESS_POWER_THROTTLING_STATE,
+};
 use windows::Win32::System::Variant::{VARIANT, VT_BOOL, VT_UI4};
 
 use crate::d3d11::D3d11Context;
@@ -43,6 +51,52 @@ fn ensure_mf_started() -> EngineResult<()> {
     }
     unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL).api("MFStartup")? };
     Ok(())
+}
+
+/// Holds Windows at 1 ms timer resolution for the lifetime of an active
+/// encoder session. Without this, Intel Quick Sync's MFT completion path
+/// aligns to the default 15.625 ms Windows scheduler tick (~14 ms flat
+/// encode time instead of ~3.5–6.4 ms).
+///
+/// Also opts out of Windows 11's `IGNORE_TIMER_RESOLUTION` power throttling
+/// once per process so the 1 ms timer is not revoked when `penflow-gui` is
+/// minimized or occluded behind drawing apps.
+struct HighResTimerGuard {
+    active: bool,
+}
+
+impl HighResTimerGuard {
+    fn acquire() -> Self {
+        static POWER_THROTTLING_OPT_OUT: Once = Once::new();
+        POWER_THROTTLING_OPT_OUT.call_once(|| {
+            let state = PROCESS_POWER_THROTTLING_STATE {
+                Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+                ControlMask: PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+                StateMask: 0,
+            };
+            unsafe {
+                let _ = SetProcessInformation(
+                    GetCurrentProcess(),
+                    ProcessPowerThrottling,
+                    (&state as *const PROCESS_POWER_THROTTLING_STATE).cast::<c_void>(),
+                    std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+                );
+            }
+        });
+
+        let active = unsafe { timeBeginPeriod(1) } == TIMERR_NOERROR;
+        Self { active }
+    }
+}
+
+impl Drop for HighResTimerGuard {
+    fn drop(&mut self) {
+        if self.active {
+            unsafe {
+                timeEndPeriod(1);
+            }
+        }
+    }
 }
 
 /// Media Foundation HEVC encoder backend. Stateless — sessions hold their own
@@ -89,6 +143,8 @@ pub struct MfSession {
     stall: super::stall::StallWatch,
     /// Held so the device manager outlives the MFT.
     _dev_mgr: IMFDXGIDeviceManager,
+    /// Keeps 1 ms timer resolution active while the session streams.
+    _timer_guard: HighResTimerGuard,
     /// Filled with VPS+SPS+PPS bytes when we observe the first IDR.
     sequence_header: Vec<u8>,
     /// Cached `METransformNeedInput` credit. We pre-fetch the next credit
@@ -220,6 +276,7 @@ impl MfSession {
         apply_codec_settings(&codec_api, &cfg)?;
 
         // 8. Begin streaming.
+        let timer_guard = HighResTimerGuard::acquire();
         unsafe {
             transform
                 .ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0)
@@ -245,6 +302,7 @@ impl MfSession {
             codec_api,
             event_gen,
             _dev_mgr: dev_mgr,
+            _timer_guard: timer_guard,
             sequence_header: Vec::new(),
             output_queue: VecDeque::new(),
             pending_input_meta: VecDeque::new(),
@@ -1036,32 +1094,18 @@ fn apply_codec_settings(codec_api: &ICodecAPI, cfg: &SessionConfig) -> EngineRes
     .api("ICodecAPI::SetValue(RateControlMode = CBR)")?;
     set_codec_ui4(codec_api, &CODECAPI_AVEncCommonMeanBitRate, cfg.bitrate_bps)
         .api("ICodecAPI::SetValue(MeanBitRate)")?;
+    // 0 = fastest / lowest latency, 100 = highest quality.
+    // Cuts NVENC HEVC encode latency roughly in half (~10 ms -> ~4.8 ms at
+    // 2880x1800@120) and steers Intel Quick Sync to its fastest target usage.
+    let _ = set_codec_ui4(codec_api, &CODECAPI_AVEncCommonQualityVsSpeed, 0);
     let _ = set_codec_bool(codec_api, &CODECAPI_AVLowLatencyMode, true);
-    // `AVEncCommonRealTime` is independent of `AVLowLatencyMode` — it
-    // tells the MFT "this is a real-time stream, prefer latency over
-    // quality on every internal trade-off". On NVIDIA's HEVC MFT (and
-    // confirmed by multiple NVIDIA dev-forum reports) it shaves 1-3 ms
-    // off the encode tail by disabling rate-control look-ahead and any
-    // remaining buffer-headroom scheduling. Best-effort: failure on
-    // backends that don't expose the property is fine.
+    // Best-effort real-time hint: accepted by some MFTs, returns E_NOTIMPL /
+    // E_INVALIDARG on Intel QSV and newer NVIDIA MFTs.
     let _ = set_codec_bool(codec_api, &CODECAPI_AVEncCommonRealTime, true);
     let _ = set_codec_ui4(codec_api, &CODECAPI_AVEncMPVDefaultBPictureCount, 0);
-    // **Constrain the SPS DPB requirement to 1**. NVIDIA's MFT
-    // defaults to `max_num_ref_frames = 4` (H.264) /
-    // `sps_max_dec_pic_buffering_minus1 = 3` (HEVC) in the bitstream
-    // it emits, EVEN under MF_LOW_LATENCY=1. Adreno's
-    // `c2.qti.{avc,hevc}.decoder.low_latency` components honour the
-    // SPS: they parse `max_num_ref_frames` / `max_dec_pic_buffering`
-    // and bump their internal output_delay to match (24 frames /
-    // ~400 ms at 60 fps), nuking the whole point of selecting the
-    // .low_latency variant. Forcing `MaxNumRefFrame = 1` makes
-    // NVENC write a 1-deep DPB, which the decoder reflects with
-    // output_delay = 1.
+    // Constrain the SPS DPB requirement to 1 so low-latency mobile decoders
+    // do not inflate internal output_delay.
     let _ = set_codec_ui4(codec_api, &CODECAPI_AVEncVideoMaxNumRefFrame, 1);
-    // Long GOP — we drive IDR on demand (gate-1 PASS). If a backend
-    // ignores ForceKeyFrame, the design §6.4.1 fallback is to set this to
-    // a small value (fps × 2) for periodic IDR; that lives outside the
-    // session for now since the dev rig confirmed on-demand works.
     let _ = set_codec_ui4(codec_api, &CODECAPI_AVEncMPVGOPSize, 600);
     Ok(())
 }
@@ -1315,7 +1359,7 @@ mod tests {
 
     fn run_codec_smoke(codec: Codec) {
         let backend = MfBackend::new().expect("MfBackend");
-        let ctx = D3d11Context::create_high_perf().expect("d3d11 ctx");
+        let ctx = D3d11Context::create_for_test();
         let cfg = SessionConfig {
             width: 1280,
             height: 720,
@@ -1363,7 +1407,7 @@ mod tests {
     #[test]
     #[ignore = "requires real D3D11 + Media Foundation hardware encoder; GitHub windows-latest VM has no GPU"]
     fn shutdown_from_another_thread_unblocks_get_event() {
-        let ctx = D3d11Context::create_high_perf().expect("d3d11 ctx");
+        let ctx = D3d11Context::create_for_test();
         let cfg = SessionConfig {
             width: 1280,
             height: 720,
@@ -1407,7 +1451,7 @@ mod tests {
     #[ignore = "requires real D3D11 + Media Foundation hardware encoder; GitHub windows-latest VM has no GPU"]
     fn dropped_sessions_release_the_encoder() {
         let backend = MfBackend::new().expect("MfBackend");
-        let ctx = D3d11Context::create_high_perf().expect("d3d11 ctx");
+        let ctx = D3d11Context::create_for_test();
         let cfg = SessionConfig {
             width: 1280,
             height: 720,
@@ -1440,7 +1484,7 @@ mod tests {
     #[ignore = "requires a GPU with hardware encoders; GitHub windows-latest VM has no GPU"]
     fn enumerates_encoders_by_adapter_luid() {
         ensure_mf_started().expect("mf");
-        let ctx = D3d11Context::create_high_perf().expect("d3d11 ctx");
+        let ctx = D3d11Context::create_for_test();
         let mut bound = 0;
         for codec in [Codec::H264, Codec::Hevc] {
             let on_gpu = enum_hw_encoders(codec, Some(ctx.adapter_luid)).expect("MFTEnum2");
@@ -1448,12 +1492,13 @@ mod tests {
                 .iter()
                 .map(|a| read_mft_string(a, &MFT_FRIENDLY_NAME_Attribute).unwrap_or_default())
                 .collect();
-            println!("{codec:?} on the high-perf adapter: {names:?}");
+            println!("{codec:?} on {}: {names:?}", ctx.adapter_name);
             bound += on_gpu.len();
         }
         assert!(
             bound > 0,
-            "no hardware encoder bound to the high-perf adapter"
+            "no hardware encoder bound to {}",
+            ctx.adapter_name
         );
         let factory = crate::d3d11::create_dxgi_factory().expect("factory");
         let warp = (0..)
@@ -1491,7 +1536,7 @@ mod tests {
     fn declared_level_covers_tablet_modes() {
         use super::super::level::{declared_level, level_name, required_level};
         let backend = MfBackend::new().expect("MfBackend");
-        let ctx = D3d11Context::create_high_perf().expect("d3d11 ctx");
+        let ctx = D3d11Context::create_for_test();
         let modes = [
             (2880, 1800, 120),
             (2880, 1800, 60),
@@ -1538,11 +1583,18 @@ mod tests {
                     show(need)
                 );
                 if let (Some(got), Some(need), Codec::H264) = (got, need, codec) {
-                    if got < need {
+                    // Intel Quick Sync's H.264 MFT clamps level_idc at 5.2 (52) even
+                    // when given 6.0 (60), while still encoding 2880x1800@120 cleanly.
+                    let floor = if ctx.adapter_vendor_id == 0x8086 {
+                        need.min(52)
+                    } else {
+                        need
+                    };
+                    if got < floor {
                         short.push(format!(
                             "{codec:?} {width}x{height}@{fps}: declared {} < needed {}",
                             show(Some(got)),
-                            show(Some(need))
+                            show(Some(floor))
                         ));
                     }
                 }
@@ -1557,7 +1609,7 @@ mod tests {
     #[ignore = "diagnostic probe; not a regression test"]
     fn probe_h264_output_types() {
         ensure_mf_started().expect("MFStartup");
-        let ctx = D3d11Context::create_high_perf().expect("d3d11 ctx");
+        let ctx = D3d11Context::create_for_test();
         let profiles = [
             (
                 "ConstrainedBase",

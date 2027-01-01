@@ -21,23 +21,6 @@ use tauri::{
 use crate::service::{Service, ServiceState};
 use crate::settings::{PressureCurveSettings, Settings, SharedSettings, ThemePreference};
 
-/// Ask NVIDIA's Optimus driver to run Penflow on the dedicated GPU of a
-/// two-GPU laptop. There the virtual display is on the NVIDIA adapter, so
-/// that's where we capture and encode, but NVIDIA's encoder MFT can't be
-/// created (0x8000FFFF, or it isn't even listed) from a process Windows put
-/// on the integrated GPU, its default for an ordinary app: the tablet got
-/// no picture. Measured on an Iris Xe + RTX 2050 laptop. Mirroring the
-/// laptop panel still works: duplication is refused for a process on the
-/// dedicated GPU, and capture falls back to Windows.Graphics.Capture on the
-/// integrated GPU (penflow-core's `Capturer`). Exported by build.rs.
-#[no_mangle]
-#[used]
-pub static NvOptimusEnablement: u32 = 1;
-/// The same request for AMD switchable graphics.
-#[no_mangle]
-#[used]
-pub static AmdPowerXpressRequestHighPerformance: u32 = 1;
-
 fn theme_to_u8(theme: ThemePreference) -> u8 {
     match theme {
         ThemePreference::System => 0,
@@ -306,7 +289,9 @@ struct OsSyncPlan {
 fn plan_os_sync(prev: &Settings, new: &Settings) -> OsSyncPlan {
     OsSyncPlan {
         sync_startup: prev.autostart != new.autostart || prev.run_as_admin != new.run_as_admin,
-        sync_vdd_xml: prev.vdd_resolution != new.vdd_resolution || prev.fps != new.fps,
+        sync_vdd_xml: prev.vdd_resolution != new.vdd_resolution
+            || prev.fps != new.fps
+            || prev.vdd_gpu != new.vdd_gpu,
     }
 }
 
@@ -326,6 +311,7 @@ fn needs_idle_restart(cur: &Settings, new: &Settings) -> bool {
     cur.vdd_resolution != new.vdd_resolution
         || cur.duplicate_resolution != new.duplicate_resolution
         || cur.target_monitor != new.target_monitor
+        || cur.vdd_gpu != new.vdd_gpu
         || cur.bitrate_bps != new.bitrate_bps
         || cur.fps != new.fps
         || cur.codec != new.codec
@@ -554,7 +540,8 @@ fn apply_os_settings(new: &Settings, plan: OsSyncPlan) -> Result<(), String> {
         // The bundled VDD reads its settings file on its next enable, so a
         // saved resolution takes effect on the next tablet connection.
         if matches!(penflow_server::VddController::detect(), Ok(Some(_))) {
-            settings::write_installed_vdd_settings(new)
+            let resolved_gpu = settings::resolve_installed_vdd_gpu(new.vdd_gpu.as_deref());
+            settings::write_installed_vdd_settings(new, resolved_gpu.as_deref())
                 .map_err(|e| format!("VDD settings write failed: {e}"))?;
         }
     }
@@ -631,6 +618,54 @@ async fn list_monitors() -> Result<Vec<MonitorChoice>, String> {
                         width: m.width,
                         height: m.height,
                         is_primary: m.desktop_coords.0 == 0 && m.desktop_coords.1 == 0,
+                    })
+                    .collect()
+            })
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("join error: {e}"))?
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum GpuKindChoice {
+    Integrated,
+    Discrete,
+    Unknown,
+}
+
+impl From<penflow_core::GpuKind> for GpuKindChoice {
+    fn from(kind: penflow_core::GpuKind) -> Self {
+        match kind {
+            penflow_core::GpuKind::Integrated => Self::Integrated,
+            penflow_core::GpuKind::Discrete => Self::Discrete,
+            penflow_core::GpuKind::Unknown => Self::Unknown,
+        }
+    }
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+struct GpuAdapterChoice {
+    name: String,
+    vendor_id: u32,
+    device_id: u32,
+    dedicated_vram_bytes: u64,
+    kind: GpuKindChoice,
+}
+
+#[tauri::command]
+async fn list_gpu_adapters() -> Result<Vec<GpuAdapterChoice>, String> {
+    tokio::task::spawn_blocking(|| {
+        penflow_core::Engine::list_gpu_adapters()
+            .map(|gpus| {
+                gpus.into_iter()
+                    .map(|g| GpuAdapterChoice {
+                        name: g.name,
+                        vendor_id: g.vendor_id,
+                        device_id: g.device_id,
+                        dedicated_vram_bytes: g.dedicated_vram_bytes,
+                        kind: g.kind.into(),
                     })
                     .collect()
             })
@@ -737,7 +772,8 @@ async fn install_vdd(
         // After install, write the GUI-selected VDD settings over the driver's
         // default install location so the next enable publishes the requested
         // resolution.
-        settings::write_installed_vdd_settings(&s)
+        let resolved_gpu = settings::resolve_installed_vdd_gpu(s.vdd_gpu.as_deref());
+        settings::write_installed_vdd_settings(&s, resolved_gpu.as_deref())
             .map_err(|e| format!("VDD settings write failed: {e}"))
     })
     .await
@@ -1089,7 +1125,9 @@ fn main() -> std::process::ExitCode {
                                 let _ = app_for_settings.emit("settings-changed", updated);
                             }
                             Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                                eprintln!("[gui] settings-changed receiver lagged by {n}; resyncing");
+                                eprintln!(
+                                    "[gui] settings-changed receiver lagged by {n}; resyncing"
+                                );
                                 let snapshot =
                                     settings_for_pump.read().expect("settings poisoned").clone();
                                 let _ = app_for_settings.emit("settings-changed", snapshot);
@@ -1115,6 +1153,7 @@ fn main() -> std::process::ExitCode {
             is_vdd_installed,
             install_vdd,
             list_monitors,
+            list_gpu_adapters,
             is_vmulti_installed,
             vmulti_other_driver,
             install_vmulti,
@@ -1217,6 +1256,17 @@ mod autostart_tests {
             }
         );
 
+        // GPU selection changes sync vdd_settings.xml.
+        let mut gpu_only = base.clone();
+        gpu_only.vdd_gpu = Some("Intel(R) UHD Graphics".into());
+        assert_eq!(
+            plan_os_sync(&base, &gpu_only),
+            OsSyncPlan {
+                sync_startup: false,
+                sync_vdd_xml: true,
+            }
+        );
+
         // VDD resolution or FPS changes sync vdd_settings.xml.
         let mut vdd_only = base.clone();
         vdd_only.vdd_resolution.width = 1920;
@@ -1298,7 +1348,7 @@ mod autostart_tests {
 
         // Each session-scoped field triggers an idle restart.
         type Mutator = fn(&mut Settings);
-        let cases: [(&str, Mutator); 9] = [
+        let cases: [(&str, Mutator); 10] = [
             ("vdd_resolution.width", |s| s.vdd_resolution.width = 1920),
             ("vdd_resolution.height", |s| s.vdd_resolution.height = 1080),
             ("duplicate_resolution -> Native", |s| {
@@ -1309,6 +1359,9 @@ mod autostart_tests {
                     width: 1920,
                     height: 1200,
                 };
+            }),
+            ("vdd_gpu", |s| {
+                s.vdd_gpu = Some("Intel(R) UHD Graphics".into())
             }),
             ("target_monitor", |s| {
                 s.target_monitor = Some(r"\\.\DISPLAY2".into())

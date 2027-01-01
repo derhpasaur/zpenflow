@@ -47,7 +47,8 @@ const en = {
     duplicate: "Duplicate",
     penOnly: "Pen only",
     targetMonitor: "Target monitor",
-    duplicateNote: "Duplicating a high-resolution monitor may introduce a downscaling pass (e.g. 4K → FHD) that increases latency",
+    duplicateNote:
+        "Duplicating a high-resolution monitor may introduce a downscaling pass (e.g. 4K → FHD) that increases latency",
     blockTouch: "Disable touch",
 
     vddOk: "Virtual display OK",
@@ -208,6 +209,15 @@ const en = {
     unelevatedNow: "Now: standard user",
     hud: "Show latency HUD on the tablet",
     hudDesc: "Frame rate and latency in a corner of the tablet; applies at the next connection",
+
+    vddGpu: "Extend display GPU",
+    vddGpuDesc:
+        "GPU that hosts the virtual display in Extend mode. Duplicate mode always uses the GPU driving the target monitor.",
+    vddGpuAuto: "Automatic (System default)",
+    gpuIntegratedTag: "Integrated",
+    gpuDiscreteTag: "Discrete",
+    gpuDisconnected: "{name} (disconnected)",
+
     language: "Language",
     languageSystem: "System default",
     theme: "Appearance",
@@ -279,7 +289,8 @@ const zh = {
     vddMissingBody: "扩展屏模式需要它给平板创建一块独立的屏幕。安装时 Windows 会请求一次管理员权限。",
     vddFailed: "虚拟显示器驱动安装失败",
     penMissing: "笔驱动未安装",
-    penMissingBody: "没有它，Krita 等绘图软件会漏掉一些笔画，位置也不够精确。安装时 Windows 会请求一次管理员权限。",
+    penMissingBody:
+        "没有它，Krita 等绘图软件会漏掉一些笔画，位置也不够精确。安装时 Windows 会请求一次管理员权限。",
     penFailed: "笔驱动安装失败",
     penOther: "其他数位板驱动占用了笔驱动的位置",
     penOtherBody:
@@ -421,6 +432,14 @@ const zh = {
     unelevatedNow: "当前：普通权限",
     hud: "平板上显示延迟浮层",
     hudDesc: "在平板角落显示帧率和延迟，下次连接时生效",
+
+    vddGpu: "扩展屏渲染 GPU",
+    vddGpuDesc: "扩展屏模式下用于承载虚拟显示器的 GPU；复制屏模式始终跟随目标显示器所连接的 GPU。",
+    vddGpuAuto: "自动（系统默认）",
+    gpuIntegratedTag: "核显",
+    gpuDiscreteTag: "独显",
+    gpuDisconnected: "{name}（未连接）",
+
     language: "语言",
     languageSystem: "跟随系统",
     theme: "外观主题",
@@ -445,8 +464,6 @@ export function translator(lang) {
     return (key, vars) => {
         const s = table[key] ?? en[key] ?? key;
         if (!vars) return s;
-        return s.replace(/\{(\w+)\}/g, (match, k) =>
-            Object.hasOwn(vars, k) ? String(vars[k]) : match
-        );
+        return s.replace(/\{(\w+)\}/g, (match, k) => (Object.hasOwn(vars, k) ? String(vars[k]) : match));
     };
 }

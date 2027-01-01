@@ -100,36 +100,32 @@ jobs:
         working-directory: apps/penflow-gui
         run: cargo tauri build --bundles msi --config src-tauri/tauri.release.json
 
-      - name: Check the GUI needs no VC++ runtime
+      - name: Check binaries have no VC++ runtime or GPU exports
         # A fresh Windows has no VC++ redistributable. v0.2.0's first build
         # imported VCRUNTIME140(_1).dll and failed to start there. The C
         # runtime is linked statically (.cargo/config.toml); fail the
         # release if anything brings the DLLs back.
+        #
+        # Neither binary should export Optimus / PowerXpress symbols:
+        # penflow-gui.exe stays on Windows' default GPU instead of waking
+        # the dGPU, and penflow-media.exe is placed on the target GPU via
+        # Windows' per-app graphics preference before it starts.
         shell: pwsh
         run: |
           $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
           $dumpbin = Get-ChildItem "$vs\VC\Tools\MSVC" -Recurse -Filter dumpbin.exe |
             Where-Object FullName -match 'Hostx64\\x64' | Select-Object -First 1
-          $deps = & $dumpbin.FullName /nologo /dependents target/release/penflow-gui.exe
-          $bad = $deps | Select-String -Pattern 'VCRUNTIME|MSVCP' | ForEach-Object { $_.Line.Trim() }
-          if ($bad) { throw "penflow-gui.exe needs the VC++ runtime: $($bad -join ', ')" }
-          Write-Host "penflow-gui.exe has no VC++ runtime imports"
-          # Two-GPU laptops: without these exports the virtual display's
-          # NVIDIA encoder can't be created (see src-tauri/build.rs).
-          $exports = & $dumpbin.FullName /nologo /exports target/release/penflow-gui.exe | Out-String
-          foreach ($sym in 'NvOptimusEnablement', 'AmdPowerXpressRequestHighPerformance') {
-            if ($exports -notmatch $sym) { throw "penflow-gui.exe doesn't export $sym" }
+          foreach ($exe in 'penflow-gui.exe', 'penflow-media.exe') {
+            $path = "target/release/$exe"
+            $deps = & $dumpbin.FullName /nologo /dependents $path
+            $bad = $deps | Select-String -Pattern 'VCRUNTIME|MSVCP' | ForEach-Object { $_.Line.Trim() }
+            if ($bad) { throw "$exe needs the VC++ runtime: $($bad -join ', ')" }
+            $exports = & $dumpbin.FullName /nologo /exports $path | Out-String
+            if ($exports -match 'NvOptimusEnablement|AmdPowerXpressRequestHighPerformance') {
+              throw "$exe exports a GPU preference"
+            }
+            Write-Host "$exe has no VC++ runtime imports and no GPU exports"
           }
-          Write-Host "penflow-gui.exe asks for the dedicated GPU"
-          # The media worker must not ask for a GPU itself: Windows'
-          # per-app preference, set before it starts, decides.
-          $deps = & $dumpbin.FullName /nologo /dependents target/release/penflow-media.exe
-          if ($deps | Select-String -Pattern 'VCRUNTIME|MSVCP') { throw "penflow-media.exe needs the VC++ runtime" }
-          $exports = & $dumpbin.FullName /nologo /exports target/release/penflow-media.exe | Out-String
-          if ($exports -match 'NvOptimusEnablement|AmdPowerXpressRequestHighPerformance') {
-            throw "penflow-media.exe exports a GPU preference"
-          }
-          Write-Host "penflow-media.exe has no VC++ runtime imports and no GPU exports"
 
       - name: Locate MSI
         id: msi

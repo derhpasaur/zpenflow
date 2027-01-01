@@ -36,10 +36,8 @@ import {
 } from "../components/Controls.jsx";
 
 export function DisplayPage({ ctx }) {
-    const {
-        t, styles, status, settings, setSettings, monitors,
-        onSelectTopology, onToggleDisableTouch,
-    } = ctx;
+    const { t, styles, status, settings, setSettings, monitors, onSelectTopology, onToggleDisableTouch } =
+        ctx;
     const topology = settings.topology ?? "extend";
     const isExtend = topology === "extend";
     const isDuplicate = topology === "duplicate";
@@ -54,17 +52,17 @@ export function DisplayPage({ ctx }) {
     const resKey = customRes ? "custom" : matchedResKey;
     const resPreset = RESOLUTION_PRESETS.find((p) => p.key === resKey);
     const resLabel = resPreset ? presetLabel(resPreset, t) : t("custom");
-    const setRes = (next) =>
-        setSettings((prev) => (prev ? { ...prev, vdd_resolution: next } : prev));
+    const setRes = (next) => setSettings((prev) => (prev ? { ...prev, vdd_resolution: next } : prev));
 
     const [customDupRes, setCustomDupRes] = useState(() => matchedDupKey === "custom");
     const dupKey = customDupRes && dupRes.mode === "fixed" ? "custom" : matchedDupKey;
     const dupPreset = RESOLUTION_PRESETS.find((p) => p.key === dupKey);
-    const dupLabel = dupKey === "auto_match_extend"
-        ? t("dupResAutoMatchExtend")
-        : dupKey === "auto_native"
-            ? t("dupResAutoNative")
-            : dupPreset
+    const dupLabel =
+        dupKey === "auto_match_extend"
+            ? t("dupResAutoMatchExtend")
+            : dupKey === "auto_native"
+              ? t("dupResAutoNative")
+              : dupPreset
                 ? presetLabel(dupPreset, t)
                 : t("custom");
     const setDupRes = (next) =>
@@ -89,7 +87,9 @@ export function DisplayPage({ ctx }) {
     const matchedMonitor = findMonitorByDevice(settings.target_monitor, monitors);
     const hasDisconnectedMonitor = !!settings.target_monitor && !matchedMonitor;
     const selectedMonitorValue = settings.target_monitor
-        ? (matchedMonitor ? matchedMonitor.device_name : settings.target_monitor)
+        ? matchedMonitor
+            ? matchedMonitor.device_name
+            : settings.target_monitor
         : PRIMARY_MONITOR_SENTINEL;
     const selectedMonitorLabel = resolveSelectedMonitorLabel(settings.target_monitor, monitors, t);
 
@@ -110,24 +110,23 @@ export function DisplayPage({ ctx }) {
                     />
                 </Row>
                 {!isExtend && (
-                    <Row title={t("targetMonitor")} desc={isDuplicate ? t("duplicateNote") : undefined} styles={styles}>
+                    <Row
+                        title={t("targetMonitor")}
+                        desc={isDuplicate ? t("duplicateNote") : undefined}
+                        styles={styles}
+                    >
                         <Dropdown
                             aria-label={t("targetMonitor")}
                             className={styles.resDropdown}
                             value={selectedMonitorLabel}
                             selectedOptions={[selectedMonitorValue]}
                             onOptionSelect={(_, d) => {
-                                const next = d.optionValue === PRIMARY_MONITOR_SENTINEL
-                                    ? null
-                                    : d.optionValue;
-                                setSettings((prev) =>
-                                    prev ? { ...prev, target_monitor: next } : prev,
-                                );
+                                const next =
+                                    d.optionValue === PRIMARY_MONITOR_SENTINEL ? null : d.optionValue;
+                                setSettings((prev) => (prev ? { ...prev, target_monitor: next } : prev));
                             }}
                         >
-                            <Option value={PRIMARY_MONITOR_SENTINEL}>
-                                {t("primaryMonitorAuto")}
-                            </Option>
+                            <Option value={PRIMARY_MONITOR_SENTINEL}>{t("primaryMonitorAuto")}</Option>
                             {monitors.map((m) => (
                                 <Option key={m.device_name} value={m.device_name}>
                                     {formatMonitorChoice(m, t)}
@@ -239,9 +238,7 @@ export function DisplayPage({ ctx }) {
                             step={1}
                             unit="Hz"
                             presets={FPS_PRESETS}
-                            onChange={(fps) =>
-                                setSettings((prev) => (prev ? { ...prev, fps } : prev))
-                            }
+                            onChange={(fps) => setSettings((prev) => (prev ? { ...prev, fps } : prev))}
                             styles={styles}
                         />
                     </Row>

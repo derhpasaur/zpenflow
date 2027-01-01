@@ -229,6 +229,52 @@ pub(crate) fn compile_hlsl(
 }
 
 #[cfg(test)]
+pub(crate) fn selected_test_gpu(factory: &IDXGIFactory6) -> Option<crate::route::Gpu> {
+    let raw = std::env::var("PENFLOW_TEST_GPU").unwrap_or_default();
+    let want = raw.trim();
+    if want.is_empty() || want.eq_ignore_ascii_case("high_perf") {
+        return None;
+    }
+    let gpus = crate::route::hardware_gpus(factory).expect("hardware_gpus");
+    assert!(!gpus.is_empty(), "no hardware GPUs found");
+
+    let picked = if want.eq_ignore_ascii_case("igpu") || want.eq_ignore_ascii_case("low_power") {
+        gpus.iter().min_by_key(|g| g.dedicated_memory).unwrap()
+    } else {
+        let needle = want.to_ascii_lowercase();
+        gpus.iter()
+            .find(|g| {
+                g.name.to_ascii_lowercase().contains(&needle)
+                    || format!("{:04x}", g.vendor_id) == needle
+            })
+            .unwrap_or_else(|| panic!("no GPU matching PENFLOW_TEST_GPU={want:?}; found: {gpus:?}"))
+    };
+    Some(picked.clone())
+}
+
+#[cfg(test)]
+impl D3d11Context {
+    /// Build a D3D11 context for hardware tests, honoring `PENFLOW_TEST_GPU`.
+    /// Defaults to `create_high_perf()` when unset or `"high_perf"`.
+    pub(crate) fn create_for_test() -> Self {
+        let factory = create_dxgi_factory().expect("dxgi factory");
+        let ctx = match selected_test_gpu(&factory) {
+            None => Self::create_high_perf().expect("d3d11 high-perf ctx"),
+            Some(gpu) => {
+                let adapter =
+                    crate::route::adapter_by_luid(&factory, gpu.luid).expect("adapter_by_luid");
+                Self::create_on_adapter(adapter).expect("d3d11 ctx on selected adapter")
+            }
+        };
+        eprintln!(
+            "[test-gpu] using \"{}\" (VEN_{:04X}, luid 0x{:016x})",
+            ctx.adapter_name, ctx.adapter_vendor_id, ctx.adapter_luid
+        );
+        ctx
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

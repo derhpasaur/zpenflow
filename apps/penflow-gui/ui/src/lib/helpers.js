@@ -194,6 +194,41 @@ export function resolveMonitorShortName(targetMonitor, monitors, t) {
     return stripDevicePrefix(matched ? matched.device_name : targetMonitor);
 }
 
+export const AUTO_GPU_SENTINEL = "__auto__";
+
+export function normalizeGpuName(targetGpu) {
+    if (typeof targetGpu !== "string") return null;
+    const trimmed = targetGpu.trim();
+    if (!trimmed || trimmed.toLowerCase() === "default") return null;
+    return targetGpu;
+}
+
+export function findGpuByName(targetGpu, gpus) {
+    const normalized = normalizeGpuName(targetGpu);
+    if (!normalized || !Array.isArray(gpus)) return null;
+    const needle = normalized.trim().toLowerCase();
+    return (
+        gpus.find((g) => g.name === normalized) ??
+        gpus.find((g) => g.name.trim().toLowerCase() === needle) ??
+        null
+    );
+}
+
+export function formatGpuChoice(gpu, t) {
+    if (!gpu) return "";
+    if (gpu.kind === "integrated") return `${gpu.name} (${t("gpuIntegratedTag")})`;
+    if (gpu.kind === "discrete") return `${gpu.name} (${t("gpuDiscreteTag")})`;
+    return gpu.name;
+}
+
+export function resolveSelectedGpuLabel(targetGpu, gpus, t) {
+    const normalized = normalizeGpuName(targetGpu);
+    if (!normalized) return t("vddGpuAuto");
+    const matched = findGpuByName(normalized, gpus);
+    if (matched) return formatGpuChoice(matched, t);
+    return t("gpuDisconnected", { name: normalized });
+}
+
 // ---------- keyboard & shortcuts ----------
 
 export const MODIFIER_ITEMS = [
@@ -305,10 +340,30 @@ export const KEY_GROUPS = [
                 search: `numpad${i} num ${i}`,
             })),
             { token: "NumpadAdd", label: "NumpadAdd", desc: "Num +", search: "numpadadd num + plus add" },
-            { token: "NumpadSubtract", label: "NumpadSubtract", desc: "Num -", search: "numpadsubtract num - minus" },
-            { token: "NumpadMultiply", label: "NumpadMultiply", desc: "Num *", search: "numpadmultiply num * multiply" },
-            { token: "NumpadDivide", label: "NumpadDivide", desc: "Num /", search: "numpaddivide num / divide" },
-            { token: "NumpadDecimal", label: "NumpadDecimal", desc: "Num .", search: "numpaddecimal num . decimal" },
+            {
+                token: "NumpadSubtract",
+                label: "NumpadSubtract",
+                desc: "Num -",
+                search: "numpadsubtract num - minus",
+            },
+            {
+                token: "NumpadMultiply",
+                label: "NumpadMultiply",
+                desc: "Num *",
+                search: "numpadmultiply num * multiply",
+            },
+            {
+                token: "NumpadDivide",
+                label: "NumpadDivide",
+                desc: "Num /",
+                search: "numpaddivide num / divide",
+            },
+            {
+                token: "NumpadDecimal",
+                label: "NumpadDecimal",
+                desc: "Num .",
+                search: "numpaddecimal num . decimal",
+            },
         ],
     },
     {
@@ -318,7 +373,12 @@ export const KEY_GROUPS = [
             { token: "CapsLock", label: "CapsLock", desc: "Caps", search: "capslock caps" },
             { token: "NumLock", label: "NumLock", search: "numlock" },
             { token: "ScrollLock", label: "ScrollLock", search: "scrolllock scroll" },
-            { token: "PrintScreen", label: "PrintScreen", desc: "PrtSc", search: "printscreen prtsc snapshot" },
+            {
+                token: "PrintScreen",
+                label: "PrintScreen",
+                desc: "PrtSc",
+                search: "printscreen prtsc snapshot",
+            },
             { token: "Pause", label: "Pause", desc: "Break", search: "pause break" },
         ],
     },
@@ -390,7 +450,10 @@ export function eventToPenflowKey(e) {
 }
 
 export function splitKeySpecToKeys(spec) {
-    const parts = (spec || "").split("+").map((x) => x.trim()).filter(Boolean);
+    const parts = (spec || "")
+        .split("+")
+        .map((x) => x.trim())
+        .filter(Boolean);
     const mods = [];
     const rest = [];
     for (const p of parts) {
@@ -443,11 +506,12 @@ export function normalizeMacroStep(step) {
         case "key_tap":
         case "key_down":
         case "key_up": {
-            const keys = Array.isArray(step.keys) && step.keys.length > 0
-                ? step.keys.filter(Boolean)
-                : typeof step.key === "string" && step.key
-                    ? splitKeySpecToKeys(step.key)
-                    : [];
+            const keys =
+                Array.isArray(step.keys) && step.keys.length > 0
+                    ? step.keys.filter(Boolean)
+                    : typeof step.key === "string" && step.key
+                      ? splitKeySpecToKeys(step.key)
+                      : [];
             return { _uid, kind, keys };
         }
         case "mouse_tap":
@@ -611,9 +675,7 @@ export function stateToBinding(s) {
                 mode: s.mode === "tap" ? "tap" : "hold",
             };
         case "macro":
-            return s.macroId
-                ? { kind: "macro", macro_id: s.macroId }
-                : { kind: "macro" };
+            return s.macroId ? { kind: "macro", macro_id: s.macroId } : { kind: "macro" };
         default:
             return { kind: "none" };
     }
@@ -625,15 +687,36 @@ export function sessionParamsSignature(s) {
     if (!s) return "";
     const vr = s.vdd_resolution ?? DEFAULT_RESOLUTION;
     const dr = normalizeDuplicateResolution(s.duplicate_resolution);
+    const extendGpu = (s.topology ?? "extend") === "extend" ? normalizeGpuName(s.vdd_gpu) : null;
     return JSON.stringify([
-        vr.width, vr.height,
+        vr.width,
+        vr.height,
         dr.mode,
         dr.mode === "fixed" ? dr.width : null,
         dr.mode === "fixed" ? dr.height : null,
         s.target_monitor ?? null,
-        s.fps, s.codec, s.bitrate_bps,
+        extendGpu,
+        s.fps,
+        s.codec,
+        s.bitrate_bps,
         s.hud_enabled !== false,
     ]);
+}
+
+/**
+ * Re-evaluate only the Extend-scoped GPU slot of a serialized session signature
+ * when display topology changes live, without disturbing any other pending edits.
+ */
+export function rebaseSessionSigForTopology(sig, topology, vddGpu) {
+    if (!sig) return sig;
+    try {
+        const arr = JSON.parse(sig);
+        if (!Array.isArray(arr) || arr.length < 11) return sig;
+        arr[6] = (topology ?? "extend") === "extend" ? normalizeGpuName(vddGpu) : null;
+        return JSON.stringify(arr);
+    } catch {
+        return sig;
+    }
 }
 
 export function computeAutoSaveKey(s, slots) {

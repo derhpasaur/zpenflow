@@ -23,8 +23,18 @@ import { Segmented, Row, SwitchRow } from "../components/Controls.jsx";
 
 export function HomePage({ ctx }) {
     const {
-        t, styles, status, settings, monitors, lastError,
-        reconnecting, toggling, onToggle, onConnect, onSelectTopology, onToggleDisableTouch,
+        t,
+        styles,
+        status,
+        settings,
+        monitors,
+        lastError,
+        reconnecting,
+        toggling,
+        onToggle,
+        onConnect,
+        onSelectTopology,
+        onToggleDisableTouch,
     } = ctx;
     const ph = phase(status);
     const heroTitle = {
@@ -40,7 +50,9 @@ export function HomePage({ ctx }) {
             `${status.device_width}×${status.device_height}`,
             status.peer,
             status.pen && t("penVia", { pen: status.pen }),
-        ].filter(Boolean).join(" · "),
+        ]
+            .filter(Boolean)
+            .join(" · "),
         waiting: t("subWaiting"),
         preparing: t("subPreparing"),
         connecting: status.peer ?? "",
@@ -62,8 +74,8 @@ export function HomePage({ ctx }) {
     const videoSummary = isPenOnly
         ? t("penOnlyVideo")
         : topology === "duplicate"
-            ? `${monitorShortName} (${dupSummary}) · ${settings.fps} fps`
-            : `${vddRes.width}×${vddRes.height} · ${settings.fps} fps`;
+          ? `${monitorShortName} (${dupSummary}) · ${settings.fps} fps`
+          : `${vddRes.width}×${vddRes.height} · ${settings.fps} fps`;
     const codecSummary = isPenOnly
         ? "—"
         : `${settings.codec === "hevc" ? "HEVC" : "H.264"} · ${bpsToMbps(settings.bitrate_bps)} Mbps`;
@@ -77,13 +89,17 @@ export function HomePage({ ctx }) {
                     className={styles.heroIcon}
                     style={{ backgroundColor: iconColors[0], color: iconColors[1] }}
                 >
-                    {ph === "preparing" || ph === "connecting"
-                        ? <Spinner size="small" />
-                        : <TabletIcon size={24} />}
+                    {ph === "preparing" || ph === "connecting" ? (
+                        <Spinner size="small" />
+                    ) : (
+                        <TabletIcon size={24} />
+                    )}
                 </div>
                 <div className={styles.heroText}>
                     <div className={styles.heroTitle}>{heroTitle}</div>
-                    <div className={styles.heroSub} title={heroSub}>{heroSub}</div>
+                    <div className={styles.heroSub} title={heroSub}>
+                        {heroSub}
+                    </div>
                 </div>
                 {ph === "connected" && (
                     <Tooltip content={t("reconnectTip")} relationship="description" withArrow>
@@ -124,7 +140,9 @@ export function HomePage({ ctx }) {
                 </div>
                 <div className={styles.tile}>
                     <div className={styles.tileLabel}>{t("tileVideo")}</div>
-                    <div className={styles.tileValue} title={videoSummary}>{videoSummary}</div>
+                    <div className={styles.tileValue} title={videoSummary}>
+                        {videoSummary}
+                    </div>
                 </div>
                 <div className={styles.tile}>
                     <div className={styles.tileLabel}>{t("tileCodec")}</div>

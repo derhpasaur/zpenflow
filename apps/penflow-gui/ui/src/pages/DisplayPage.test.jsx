@@ -52,9 +52,7 @@ describe("DisplayPage", () => {
         });
 
         expect(screen.queryByRole("combobox", { name: tEn("targetMonitor") })).not.toBeInTheDocument();
-        expect(
-            screen.queryByRole("combobox", { name: tEn("duplicateResolution") }),
-        ).not.toBeInTheDocument();
+        expect(screen.queryByRole("combobox", { name: tEn("duplicateResolution") })).not.toBeInTheDocument();
 
         const resDropdown = screen.getByRole("combobox", { name: tEn("resolution") });
         await user.click(resDropdown);
@@ -88,9 +86,7 @@ describe("DisplayPage", () => {
         expect(screen.queryByRole("combobox", { name: tEn("resolution") })).not.toBeInTheDocument();
 
         const monitorDropdown = screen.getByRole("combobox", { name: tEn("targetMonitor") });
-        expect(monitorDropdown).toHaveTextContent(
-            tEn("monitorDisconnected", { name: "DISPLAY9" }),
-        );
+        expect(monitorDropdown).toHaveTextContent(tEn("monitorDisconnected", { name: "DISPLAY9" }));
 
         await user.click(monitorDropdown);
         await user.click(screen.getByRole("option", { name: /DISPLAY2 · 1920×1080/ }));
@@ -122,9 +118,7 @@ describe("DisplayPage", () => {
 
         expect(screen.getByRole("combobox", { name: tEn("targetMonitor") })).toBeInTheDocument();
         expect(screen.queryByRole("combobox", { name: tEn("resolution") })).not.toBeInTheDocument();
-        expect(
-            screen.queryByRole("combobox", { name: tEn("duplicateResolution") }),
-        ).not.toBeInTheDocument();
+        expect(screen.queryByRole("combobox", { name: tEn("duplicateResolution") })).not.toBeInTheDocument();
         expect(screen.queryByRole("combobox", { name: tEn("fps") })).not.toBeInTheDocument();
         expect(screen.queryByRole("radiogroup", { name: tEn("codec") })).not.toBeInTheDocument();
         expect(screen.queryByRole("combobox", { name: tEn("bitrate") })).not.toBeInTheDocument();

@@ -10,20 +10,19 @@ export default defineConfig([
     {
         files: ["**/*.{js,mjs,cjs,jsx}"],
         plugins: { js },
-        extends: [
-            "js/recommended",
-            eslintReact.configs.recommended,
-            reactHooks.configs.flat.recommended,
-        ],
+        extends: ["js/recommended", eslintReact.configs.recommended, reactHooks.configs.flat.recommended],
         languageOptions: {
             globals: globals.browser,
         },
         rules: {
-            "no-unused-vars": ["error", {
-                argsIgnorePattern: "^_",
-                varsIgnorePattern: "^_",
-                caughtErrorsIgnorePattern: "^_",
-            }],
+            "no-unused-vars": [
+                "error",
+                {
+                    argsIgnorePattern: "^_",
+                    varsIgnorePattern: "^_",
+                    caughtErrorsIgnorePattern: "^_",
+                },
+            ],
         },
     },
     {

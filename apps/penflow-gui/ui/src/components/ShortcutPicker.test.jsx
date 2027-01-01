@@ -7,12 +7,7 @@ import { renderWithFluent, mockStyles, tEn } from "../test/testUtils.jsx";
 describe("ShortcutPickerButton", () => {
     it("normalizes legacy modifiers and deduplicates repeated keys", () => {
         renderWithFluent(
-            <ShortcutPickerButton
-                keys={["Ctrl", "A", "A"]}
-                onChange={vi.fn()}
-                t={tEn}
-                styles={mockStyles}
-            />,
+            <ShortcutPickerButton keys={["Ctrl", "A", "A"]} onChange={vi.fn()} t={tEn} styles={mockStyles} />,
         );
 
         expect(screen.getByRole("button", { name: "LCtrl + A" })).toBeInTheDocument();
@@ -22,14 +17,7 @@ describe("ShortcutPickerButton", () => {
         const user = userEvent.setup();
         const onChange = vi.fn();
 
-        renderWithFluent(
-            <ShortcutPickerButton
-                keys={[]}
-                onChange={onChange}
-                t={tEn}
-                styles={mockStyles}
-            />,
-        );
+        renderWithFluent(<ShortcutPickerButton keys={[]} onChange={onChange} t={tEn} styles={mockStyles} />);
 
         await user.click(screen.getByRole("button", { name: tEn("setKey") }));
 

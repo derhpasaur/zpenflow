@@ -10,6 +10,10 @@ import {
     numericSpinValue,
     clampEven,
     evenSpinValue,
+    findGpuByName,
+    formatGpuChoice,
+    resolveSelectedGpuLabel,
+    rebaseSessionSigForTopology,
     resolutionKey,
     normalizeDuplicateResolution,
     duplicateResolutionKey,
@@ -133,6 +137,31 @@ describe("display, video & numeric helpers", () => {
         expect(resolveMonitorShortName(null, monitors, t)).toBe(t("primaryMonitor"));
         expect(resolveMonitorShortName("\\\\.\\DISPLAY2", monitors, t)).toBe("DISPLAY2");
     });
+
+    it("matches and formats GPU adapters", () => {
+        const gpus = [
+            { name: "Intel(R) UHD Graphics", kind: "integrated" },
+            { name: "NVIDIA GeForce RTX 4060 Laptop GPU", kind: "discrete" },
+            { name: "Custom Display Adapter", kind: "unknown" },
+        ];
+
+        expect(findGpuByName("intel(r) uhd graphics", gpus)).toEqual(gpus[0]);
+        expect(findGpuByName("default", gpus)).toBeNull();
+        expect(formatGpuChoice(gpus[0], t)).toBe(`Intel(R) UHD Graphics (${t("gpuIntegratedTag")})`);
+        expect(formatGpuChoice(gpus[1], t)).toBe(
+            `NVIDIA GeForce RTX 4060 Laptop GPU (${t("gpuDiscreteTag")})`,
+        );
+        expect(formatGpuChoice(gpus[2], t)).toBe("Custom Display Adapter");
+
+        expect(resolveSelectedGpuLabel(null, gpus, t)).toBe(t("vddGpuAuto"));
+        expect(resolveSelectedGpuLabel("default", gpus, t)).toBe(t("vddGpuAuto"));
+        expect(resolveSelectedGpuLabel("Intel(R) UHD Graphics", gpus, t)).toBe(
+            `Intel(R) UHD Graphics (${t("gpuIntegratedTag")})`,
+        );
+        expect(resolveSelectedGpuLabel("AMD Radeon RX 7900 XTX", gpus, t)).toBe(
+            t("gpuDisconnected", { name: "AMD Radeon RX 7900 XTX" }),
+        );
+    });
 });
 
 describe("keyboard & shortcut helpers", () => {
@@ -237,16 +266,16 @@ describe("sessionParamsSignature & computeAutoSaveKey", () => {
         codec: "hevc",
         bitrate_bps: 50_000_000,
         hud_enabled: true,
-        macros: [{ id: "m1", name: "Undo", steps: [{ _uid: "step_1", kind: "key_tap", keys: ["LCtrl", "Z"] }] }],
+        macros: [
+            { id: "m1", name: "Undo", steps: [{ _uid: "step_1", kind: "key_tap", keys: ["LCtrl", "Z"] }] },
+        ],
     };
 
     it("tracks session parameters while ignoring non-session fields", () => {
         expect(sessionParamsSignature(base)).toBe(
             sessionParamsSignature({ ...base, topology: "duplicate", macros: [] }),
         );
-        expect(sessionParamsSignature(base)).not.toBe(
-            sessionParamsSignature({ ...base, fps: 60 }),
-        );
+        expect(sessionParamsSignature(base)).not.toBe(sessionParamsSignature({ ...base, fps: 60 }));
     });
 
     it("ignores topology and step _uid in computeAutoSaveKey", () => {
@@ -254,11 +283,42 @@ describe("sessionParamsSignature & computeAutoSaveKey", () => {
         const same = {
             ...base,
             topology: "pen_only",
-            macros: [{ id: "m1", name: "Undo", steps: [{ _uid: "step_999", kind: "key_tap", keys: ["LCtrl", "Z"] }] }],
+            macros: [
+                {
+                    id: "m1",
+                    name: "Undo",
+                    steps: [{ _uid: "step_999", kind: "key_tap", keys: ["LCtrl", "Z"] }],
+                },
+            ],
         };
         expect(computeAutoSaveKey(base, slots)).toBe(computeAutoSaveKey(same, slots));
-        expect(computeAutoSaveKey(base, slots)).not.toBe(
-            computeAutoSaveKey({ ...base, fps: 90 }, slots),
+        expect(computeAutoSaveKey(base, slots)).not.toBe(computeAutoSaveKey({ ...base, fps: 90 }, slots));
+    });
+
+    it("scopes vdd_gpu in sessionParamsSignature to extend mode and rebases on topology switch", () => {
+        const extAuto = { ...base, topology: "extend", vdd_gpu: null };
+        const extIntel = { ...base, topology: "extend", vdd_gpu: "Intel(R) UHD Graphics" };
+        const dupAuto = { ...base, topology: "duplicate", vdd_gpu: null };
+        const dupIntel = { ...base, topology: "duplicate", vdd_gpu: "Intel(R) UHD Graphics" };
+
+        expect(sessionParamsSignature(extAuto)).not.toBe(sessionParamsSignature(extIntel));
+        expect(sessionParamsSignature(dupAuto)).toBe(sessionParamsSignature(dupIntel));
+
+        const rebased = rebaseSessionSigForTopology(
+            sessionParamsSignature(extIntel),
+            "duplicate",
+            "Intel(R) UHD Graphics",
         );
+        expect(rebased).toBe(sessionParamsSignature(dupIntel));
+
+        // Preserves non-GPU edits across topology rebasing.
+        const fpsEdited = { ...extIntel, fps: 60 };
+        expect(
+            rebaseSessionSigForTopology(
+                sessionParamsSignature(extIntel),
+                "duplicate",
+                "Intel(R) UHD Graphics",
+            ),
+        ).not.toBe(sessionParamsSignature({ ...fpsEdited, topology: "duplicate" }));
     });
 });

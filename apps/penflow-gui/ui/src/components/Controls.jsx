@@ -195,14 +195,18 @@ export function ResolutionDropdown({
             {autoOptions && (
                 <OptionGroup label={t("resGroupAuto")}>
                     {autoOptions.map((o) => (
-                        <Option key={o.value} value={o.value}>{o.label}</Option>
+                        <Option key={o.value} value={o.value}>
+                            {o.label}
+                        </Option>
                     ))}
                 </OptionGroup>
             )}
             {RESOLUTION_GROUPS.map((g) => (
                 <OptionGroup key={g.key} label={t(g.labelKey)}>
                     {g.presets.map((p) => (
-                        <Option key={p.key} value={p.key}>{presetLabel(p, t)}</Option>
+                        <Option key={p.key} value={p.key}>
+                            {presetLabel(p, t)}
+                        </Option>
                     ))}
                 </OptionGroup>
             ))}

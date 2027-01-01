@@ -10,12 +10,13 @@ import { SystemPage } from "./SystemPage.jsx";
 import { translator } from "../lib/i18n.js";
 import { useStyles } from "../styles/appStyles.js";
 import { renderWithFluent } from "../test/testUtils.jsx";
-import { makeSettings } from "../test/fixtures.js";
+import { makeGpuAdapters, makeSettings } from "../test/fixtures.js";
 
 const tEn = translator("en");
 
 function renderSystem({ settings = makeSettings(), elevated = false } = {}) {
     const updateSystemSetting = vi.fn();
+    const gpuAdapters = makeGpuAdapters();
 
     function Harness() {
         const styles = useStyles();
@@ -26,6 +27,7 @@ function renderSystem({ settings = makeSettings(), elevated = false } = {}) {
                     styles,
                     settings,
                     updateSystemSetting,
+                    gpuAdapters,
                     elevated,
                 }}
             />
@@ -42,6 +44,35 @@ describe("SystemPage", () => {
         invoke.mockResolvedValue(undefined);
     });
 
+    it("selects an Extend display GPU and resets back to Automatic", async () => {
+        const user = userEvent.setup();
+        const { updateSystemSetting } = renderSystem({
+            settings: makeSettings({ vdd_gpu: null }),
+        });
+
+        await user.click(screen.getByRole("combobox", { name: tEn("vddGpu") }));
+        await user.click(
+            screen.getByRole("option", {
+                name: `Intel(R) UHD Graphics (${tEn("gpuIntegratedTag")})`,
+            }),
+        );
+        expect(updateSystemSetting).toHaveBeenCalledWith("vdd_gpu", "Intel(R) UHD Graphics");
+    });
+
+    it("renders a disconnected option when saved vdd_gpu is absent and allows switching to Automatic", async () => {
+        const user = userEvent.setup();
+        const { updateSystemSetting } = renderSystem({
+            settings: makeSettings({ vdd_gpu: "External RTX 4090" }),
+        });
+
+        const combo = screen.getByRole("combobox", { name: tEn("vddGpu") });
+        expect(combo).toHaveTextContent(tEn("gpuDisconnected", { name: "External RTX 4090" }));
+
+        await user.click(combo);
+        await user.click(screen.getByRole("option", { name: tEn("vddGpuAuto") }));
+        expect(updateSystemSetting).toHaveBeenCalledWith("vdd_gpu", null);
+    });
+
     it("toggles autostart, run_as_admin, and hud_enabled via updateSystemSetting", async () => {
         const user = userEvent.setup();
         const { updateSystemSetting } = renderSystem({
@@ -53,9 +84,7 @@ describe("SystemPage", () => {
             elevated: false,
         });
 
-        expect(
-            screen.getByText(tEn("runAsAdminDesc", { now: tEn("unelevatedNow") })),
-        ).toBeInTheDocument();
+        expect(screen.getByText(tEn("runAsAdminDesc", { now: tEn("unelevatedNow") }))).toBeInTheDocument();
 
         await user.click(screen.getByRole("switch", { name: tEn("autostart") }));
         await user.click(screen.getByRole("switch", { name: tEn("runAsAdmin") }));
@@ -73,9 +102,7 @@ describe("SystemPage", () => {
             elevated: true,
         });
 
-        expect(
-            screen.getByText(tEn("runAsAdminDesc", { now: tEn("elevatedNow") })),
-        ).toBeInTheDocument();
+        expect(screen.getByText(tEn("runAsAdminDesc", { now: tEn("elevatedNow") }))).toBeInTheDocument();
 
         await user.click(screen.getByRole("combobox", { name: tEn("language") }));
         await user.click(screen.getByRole("option", { name: "简体中文" }));

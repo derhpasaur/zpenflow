@@ -11,21 +11,20 @@ export const DEFAULT_PRESSURE_CURVE = {
 
 export const CURVE_PRESETS = [
     { key: "linear", labelKey: "curveLinear", x1: 0.25, y1: 0.25, x2: 0.75, y2: 0.75 },
-    { key: "soft",   labelKey: "curveSoft",   x1: 0.15, y1: 0.45, x2: 0.45, y2: 0.85 },
-    { key: "firm",   labelKey: "curveFirm",   x1: 0.55, y1: 0.15, x2: 0.85, y2: 0.55 },
+    { key: "soft", labelKey: "curveSoft", x1: 0.15, y1: 0.45, x2: 0.45, y2: 0.85 },
+    { key: "firm", labelKey: "curveFirm", x1: 0.55, y1: 0.15, x2: 0.85, y2: 0.55 },
 ];
 
 export function normalizeCurve(c) {
     if (!c) return { ...DEFAULT_PRESSURE_CURVE };
-    const clamp01 = (v, fb) => (typeof v === "number" && Number.isFinite(v) ? Math.min(1, Math.max(0, v)) : fb);
+    const clamp01 = (v, fb) =>
+        typeof v === "number" && Number.isFinite(v) ? Math.min(1, Math.max(0, v)) : fb;
     const input_min = Math.min(0.99, clamp01(c.input_min, 0.0));
     const rawInMax = clamp01(c.input_max, 1.0);
     // Tolerance avoids bumping valid 0.01-gap pairs like (0.05, 0.06) or (0.14, 0.15)
     // due to IEEE 754 representation of decimal tenths/hundredths.
     const input_max =
-        rawInMax < input_min + 0.01 - 1e-6
-            ? Math.min(1.0, Number((input_min + 0.01).toFixed(2)))
-            : rawInMax;
+        rawInMax < input_min + 0.01 - 1e-6 ? Math.min(1.0, Number((input_min + 0.01).toFixed(2))) : rawInMax;
     const output_min = clamp01(c.output_min, 0.0);
     const output_max = Math.max(output_min, clamp01(c.output_max, 1.0));
     return {

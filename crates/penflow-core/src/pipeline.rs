@@ -918,17 +918,19 @@ fn log_format_change_once(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::capture::dxgi::is_unsupported_here;
     use crate::color::ColorConverter;
     use crate::d3d11::D3d11Context;
     use crate::encoder::{mf::MfBackend, Codec, EncoderBackend, PixelFormat, SessionConfig};
     use crate::monitors;
+    use crate::route::{CaptureMethod, Facts};
 
     /// End-to-end: spin the pipeline against the desktop for a few hundred ms,
     /// expect at least a couple of packets and at least one keyframe.
     #[test]
     #[ignore = "requires real D3D11 + NVENC pipeline; GitHub windows-latest VM has no GPU"]
     fn pipeline_emits_packets_and_keyframe() {
-        let _g = crate::test_lock::DDA_LOCK.lock().unwrap();
+        let _g = crate::test_lock::lock_dda();
         let factory = crate::d3d11::create_dxgi_factory().expect("factory");
         let mons = monitors::enumerate(&factory).expect("monitors");
         let mon = mons
@@ -936,13 +938,36 @@ mod tests {
             .find(|m| m.attached_to_desktop && !m.adapter_is_software)
             .expect("attached output")
             .clone();
-        let adapter = mon.open_adapter(&factory).expect("adapter");
-        let ctx = D3d11Context::create_on_adapter(adapter).expect("d3d11");
-        // Same device for capture and encode, exactly like `Engine::start`
-        // (`ctx.clone()`). A second device made the pipeline use DDA textures
-        // across devices: undefined behaviour that crashed this test with an
-        // access violation on HDR desktops.
-        let capturer = Capturer::new(&ctx, mon).expect("capturer");
+        let ctx = if crate::d3d11::selected_test_gpu(&factory).is_some() {
+            D3d11Context::create_for_test()
+        } else {
+            let adapter = mon.open_adapter(&factory).expect("adapter");
+            D3d11Context::create_on_adapter(adapter).expect("d3d11")
+        };
+        let setup_key = Facts::gather(&factory, &mon).setup_key();
+        // Same device for capture and encode, exactly like `Engine::start`.
+        // Only try DDA when `ctx` matches the adapter DXGI lists the monitor
+        // under, and fall back to WGC if Optimus refuses DuplicateOutput
+        // (`DXGI_ERROR_UNSUPPORTED`).
+        let capturer = if ctx.adapter_luid == mon.adapter_luid {
+            match Capturer::open(&ctx, mon.clone(), CaptureMethod::Dda, setup_key.clone()) {
+                Ok(cap) => cap,
+                Err(e) if is_unsupported_here(&e) => {
+                    eprintln!(
+                        "[pipeline-test] DDA unsupported on \"{}\" ({e}); falling back to WGC",
+                        ctx.adapter_name
+                    );
+                    Capturer::open(&ctx, mon, CaptureMethod::Wgc, setup_key).expect("wgc capturer")
+                }
+                Err(e) => panic!("capturer: {e}"),
+            }
+        } else {
+            eprintln!(
+                "[pipeline-test] test GPU (0x{:016x}) != monitor adapter (0x{:016x}); using WGC",
+                ctx.adapter_luid, mon.adapter_luid
+            );
+            Capturer::open(&ctx, mon, CaptureMethod::Wgc, setup_key).expect("wgc capturer")
+        };
         // Sized by the captured frames, like `Engine::start`. (This used to
         // crop to 1920x1080, which only "worked" because copying a frame of
         // another size silently did nothing; the pipeline now rejects it.)

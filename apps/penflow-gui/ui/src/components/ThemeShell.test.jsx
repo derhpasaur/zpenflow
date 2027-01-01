@@ -28,9 +28,15 @@ vi.mock("../App.jsx", () => ({
     default: function MockApp({ onThemeChange }) {
         return (
             <div>
-                <button type="button" onClick={() => onThemeChange("light")}>Set Light</button>
-                <button type="button" onClick={() => onThemeChange("dark")}>Set Dark</button>
-                <button type="button" onClick={() => onThemeChange("system")}>Set System</button>
+                <button type="button" onClick={() => onThemeChange("light")}>
+                    Set Light
+                </button>
+                <button type="button" onClick={() => onThemeChange("dark")}>
+                    Set Dark
+                </button>
+                <button type="button" onClick={() => onThemeChange("system")}>
+                    Set System
+                </button>
             </div>
         );
     },

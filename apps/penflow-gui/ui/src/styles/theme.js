@@ -1,9 +1,4 @@
-import {
-    createDarkTheme,
-    createLightTheme,
-    webDarkTheme,
-    webLightTheme,
-} from "@fluentui/react-components";
+import { createDarkTheme, createLightTheme, webDarkTheme, webLightTheme } from "@fluentui/react-components";
 
 function parseHexColor(hex) {
     if (typeof hex !== "string") return null;
@@ -18,7 +13,10 @@ function parseHexColor(hex) {
 }
 
 function toHex(r, g, b) {
-    const c = (v) => Math.max(0, Math.min(255, Math.round(v))).toString(16).padStart(2, "0");
+    const c = (v) =>
+        Math.max(0, Math.min(255, Math.round(v)))
+            .toString(16)
+            .padStart(2, "0");
     return `#${c(r)}${c(g)}${c(b)}`;
 }
 
@@ -47,7 +45,7 @@ export function buildBrandRamp(accentHex) {
         10: mixRgb(base, black, 0.85),
         20: mixRgb(base, black, 0.74),
         30: mixRgb(base, black, 0.62),
-        40: mixRgb(base, black, 0.50),
+        40: mixRgb(base, black, 0.5),
         50: mixRgb(base, black, 0.37),
         60: mixRgb(base, black, 0.24),
         70: mixRgb(base, black, 0.12),
@@ -56,8 +54,8 @@ export function buildBrandRamp(accentHex) {
         100: mixRgb(base, white, 0.28),
         110: mixRgb(base, white, 0.42),
         120: mixRgb(base, white, 0.56),
-        130: mixRgb(base, white, 0.70),
-        140: mixRgb(base, white, 0.80),
+        130: mixRgb(base, white, 0.7),
+        140: mixRgb(base, white, 0.8),
         150: mixRgb(base, white, 0.88),
         160: mixRgb(base, white, 0.94),
     };

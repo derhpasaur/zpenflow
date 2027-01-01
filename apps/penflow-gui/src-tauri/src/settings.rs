@@ -71,6 +71,15 @@ pub struct Settings {
     /// `Duplicate` and `PenOnly` modes. `None` defaults to the primary monitor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_monitor: Option<String>,
+    /// Optional exact DXGI adapter description (`DXGI_ADAPTER_DESC1::Description`)
+    /// to pin the Virtual Display Driver (`MttVDD`) onto in Extend mode.
+    /// `None` writes `default` to `vdd_settings.xml` (system default).
+    #[serde(
+        default,
+        deserialize_with = "deserialize_vdd_gpu",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub vdd_gpu: Option<String>,
     /// Drop incoming touch/hand-gesture events server-side.
     /// Lets users palm-rest on the tablet without the OS
     /// interpreting fingers as taps. Pen samples are unaffected.
@@ -94,63 +103,6 @@ fn default_tilt_sensitivity() -> f32 {
     1.0
 }
 
-/// Duplicate-mode GPU downscale target.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
-#[serde(tag = "mode", rename_all = "snake_case")]
-pub enum DuplicateResolution {
-    /// Follow `Settings::vdd_resolution` (default).
-    #[default]
-    MatchExtend,
-    /// Match the connected Android device's native display resolution.
-    Native,
-    /// Explicit aspect-fit cap (preset or custom dimensions).
-    Fixed { width: u32, height: u32 },
-}
-
-impl DuplicateResolution {
-    pub fn validate(self) -> Result<(), String> {
-        match self {
-            Self::MatchExtend | Self::Native => Ok(()),
-            Self::Fixed { width, height } => DisplayResolution { width, height }.validate(),
-        }
-    }
-}
-
-impl<'de> Deserialize<'de> for DuplicateResolution {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        #[serde(tag = "mode", rename_all = "snake_case")]
-        enum Tagged {
-            MatchExtend,
-            Native,
-            Fixed { width: u32, height: u32 },
-        }
-
-        // Strict legacy `{ "width": ..., "height": ... }` (no defaults, no extra fields)
-        // so unknown `{ "mode": "..." }` values are still rejected cleanly by parse_lenient.
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct LegacyFixed {
-            width: u32,
-            height: u32,
-        }
-
-        #[derive(Deserialize)]
-        #[serde(untagged)]
-        enum Wire {
-            Tagged(Tagged),
-            Legacy(LegacyFixed),
-        }
-
-        match Wire::deserialize(deserializer)? {
-            Wire::Tagged(Tagged::MatchExtend) => Ok(Self::MatchExtend),
-            Wire::Tagged(Tagged::Native) => Ok(Self::Native),
-            Wire::Tagged(Tagged::Fixed { width, height }) => Ok(Self::Fixed { width, height }),
-            Wire::Legacy(LegacyFixed { width, height }) => Ok(Self::Fixed { width, height }),
-        }
-    }
-}
-
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -169,6 +121,7 @@ impl Default for Settings {
             duplicate_resolution: DuplicateResolution::default(),
             target_monitor: None,
             disable_touch: false,
+            vdd_gpu: None,
             language: Language::default(),
             theme: ThemePreference::default(),
         }
@@ -298,6 +251,131 @@ impl DisplayResolution {
     }
 }
 
+/// Duplicate-mode GPU downscale target.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum DuplicateResolution {
+    /// Follow `Settings::vdd_resolution` (default).
+    #[default]
+    MatchExtend,
+    /// Match the connected Android device's native display resolution.
+    Native,
+    /// Explicit aspect-fit cap (preset or custom dimensions).
+    Fixed { width: u32, height: u32 },
+}
+
+impl DuplicateResolution {
+    pub fn validate(self) -> Result<(), String> {
+        match self {
+            Self::MatchExtend | Self::Native => Ok(()),
+            Self::Fixed { width, height } => DisplayResolution { width, height }.validate(),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for DuplicateResolution {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(tag = "mode", rename_all = "snake_case")]
+        enum Tagged {
+            MatchExtend,
+            Native,
+            Fixed { width: u32, height: u32 },
+        }
+
+        // Strict legacy `{ "width": ..., "height": ... }` (no defaults, no extra fields)
+        // so unknown `{ "mode": "..." }` values are still rejected cleanly by parse_lenient.
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct LegacyFixed {
+            width: u32,
+            height: u32,
+        }
+
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Wire {
+            Tagged(Tagged),
+            Legacy(LegacyFixed),
+        }
+
+        match Wire::deserialize(deserializer)? {
+            Wire::Tagged(Tagged::MatchExtend) => Ok(Self::MatchExtend),
+            Wire::Tagged(Tagged::Native) => Ok(Self::Native),
+            Wire::Tagged(Tagged::Fixed { width, height }) => Ok(Self::Fixed { width, height }),
+            Wire::Legacy(LegacyFixed { width, height }) => Ok(Self::Fixed { width, height }),
+        }
+    }
+}
+
+/// Normalize empty/whitespace strings and case-insensitive `"default"` to `None`,
+/// preserving non-default adapter descriptions verbatim for exact DXGI matching.
+pub fn normalize_vdd_gpu(raw: Option<String>) -> Option<String> {
+    let s = raw?;
+    let trimmed = s.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default") {
+        None
+    } else {
+        Some(s)
+    }
+}
+
+fn deserialize_vdd_gpu<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    let raw = Option::<String>::deserialize(deserializer)?;
+    Ok(normalize_vdd_gpu(raw))
+}
+
+#[cfg(windows)]
+pub fn resolve_vdd_gpu_against(
+    preferred: Option<&str>,
+    adapters: &[penflow_core::GpuAdapterInfo],
+) -> Option<String> {
+    let want = preferred?;
+    let trimmed = want.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default") {
+        return None;
+    }
+    if let Some(exact) = adapters.iter().find(|a| a.name == want) {
+        return Some(exact.name.clone());
+    }
+    if let Some(ci) = adapters
+        .iter()
+        .find(|a| a.name.trim().eq_ignore_ascii_case(trimmed))
+    {
+        return Some(ci.name.clone());
+    }
+    eprintln!(
+        "[vdd] saved GPU '{want}' is not present among current adapters; falling back to default"
+    );
+    None
+}
+
+/// Resolve `Settings::vdd_gpu` against currently enumerated DXGI adapters.
+/// Returns the matched adapter's exact DXGI name, or `None` (write `default`)
+/// if unset or currently absent.
+#[cfg(windows)]
+pub fn resolve_installed_vdd_gpu(preferred: Option<&str>) -> Option<String> {
+    let want = preferred?;
+    let trimmed = want.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default") {
+        return None;
+    }
+    match penflow_core::Engine::list_gpu_adapters() {
+        Ok(adapters) => resolve_vdd_gpu_against(Some(want), &adapters),
+        Err(e) => {
+            eprintln!("[vdd] failed to enumerate GPU adapters ({e}); falling back to default");
+            None
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn resolve_installed_vdd_gpu(_preferred: Option<&str>) -> Option<String> {
+    None
+}
+
 /// Serializable shadow of `penflow_core::inject::pressure::PressureCurve`.
 /// Keeps `serde` out of `penflow-core` while round-tripping cleanly in
 /// `settings.json` and Tauri IPC commands.
@@ -407,6 +485,14 @@ pub fn validate(s: &Settings) -> Result<(), String> {
     if let Some(ref dev) = s.target_monitor {
         if dev.trim().is_empty() {
             return Err("target_monitor must not be empty".into());
+        }
+    }
+    if let Some(ref gpu) = s.vdd_gpu {
+        if gpu.trim().is_empty() {
+            return Err("vdd_gpu must not be empty".into());
+        }
+        if gpu.chars().any(|c| c == '\0' || c == '\r' || c == '\n') {
+            return Err("vdd_gpu must not contain control characters".into());
         }
     }
     s.pressure_curve.validate()?;
@@ -892,13 +978,14 @@ pub fn installed_vdd_settings_path() -> PathBuf {
     PathBuf::from(r"C:\VirtualDisplayDriver\vdd_settings.xml")
 }
 
-pub fn write_installed_vdd_settings(s: &Settings) -> std::io::Result<()> {
-    write_vdd_settings_file(&installed_vdd_settings_path(), s, true)
+pub fn write_installed_vdd_settings(s: &Settings, gpu_name: Option<&str>) -> std::io::Result<()> {
+    write_vdd_settings_file(&installed_vdd_settings_path(), s, gpu_name, true)
 }
 
 pub fn write_vdd_settings_file(
     path: &std::path::Path,
     s: &Settings,
+    gpu_name: Option<&str>,
     create_parent: bool,
 ) -> std::io::Result<()> {
     validate(s).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
@@ -907,7 +994,7 @@ pub fn write_vdd_settings_file(
             std::fs::create_dir_all(parent)?;
         }
     }
-    let xml = render_vdd_settings_xml(s.vdd_resolution, s.fps);
+    let xml = render_vdd_settings_xml(s.vdd_resolution, s.fps, gpu_name);
     refuse_reparse_points(path)?;
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create(true).truncate(true);
@@ -919,6 +1006,21 @@ pub fn write_vdd_settings_file(
     }
     let mut f = opts.open(path)?;
     std::io::Write::write_all(&mut f, xml.as_bytes())
+}
+
+fn xml_escape_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 /// `C:\VirtualDisplayDriver` is created by the VDD driver under the
@@ -953,7 +1055,11 @@ fn refuse_reparse_points(path: &std::path::Path) -> std::io::Result<()> {
     Ok(())
 }
 
-fn render_vdd_settings_xml(resolution: DisplayResolution, fps: u32) -> String {
+fn render_vdd_settings_xml(
+    resolution: DisplayResolution,
+    fps: u32,
+    gpu_name: Option<&str>,
+) -> String {
     let preferred_hz = if fps > 0 { fps } else { DEFAULT_FPS };
     let mut rates = vec![60u32, 90, 120];
     if !rates.contains(&preferred_hz) {
@@ -966,6 +1072,14 @@ fn render_vdd_settings_xml(resolution: DisplayResolution, fps: u32) -> String {
         .collect::<Vec<_>>()
         .join("\n");
 
+    let friendly_gpu = gpu_name
+        .filter(|g| {
+            let trimmed = g.trim();
+            !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("default")
+        })
+        .map(xml_escape_text)
+        .unwrap_or_else(|| "default".to_string());
+
     format!(
         r#"<?xml version='1.0' encoding='utf-8'?>
 <vdd_settings>
@@ -973,7 +1087,7 @@ fn render_vdd_settings_xml(resolution: DisplayResolution, fps: u32) -> String {
         <count>1</count>
     </monitors>
     <gpu>
-        <friendlyname>default</friendlyname>
+        <friendlyname>{friendly_gpu}</friendlyname>
     </gpu>
     <global>
 {global_rates}
@@ -1043,7 +1157,12 @@ mod tests {
             .success();
         assert!(ok, "mklink /J failed");
 
-        let r = write_vdd_settings_file(&link.join("vdd_settings.xml"), &Settings::default(), true);
+        let r = write_vdd_settings_file(
+            &link.join("vdd_settings.xml"),
+            &Settings::default(),
+            None,
+            true,
+        );
         let leaked = target.join("vdd_settings.xml").exists();
         let _ = std::fs::remove_dir(&link);
         let _ = std::fs::remove_dir_all(&root);
@@ -1052,8 +1171,13 @@ mod tests {
 
         // A plain folder still works.
         let plain = std::env::temp_dir().join(format!("penflow-plain-{}", std::process::id()));
-        write_vdd_settings_file(&plain.join("vdd_settings.xml"), &Settings::default(), true)
-            .unwrap();
+        write_vdd_settings_file(
+            &plain.join("vdd_settings.xml"),
+            &Settings::default(),
+            None,
+            true,
+        )
+        .unwrap();
         let _ = std::fs::remove_dir_all(&plain);
     }
 
@@ -1065,6 +1189,7 @@ mod tests {
                 height: 1200,
             },
             120,
+            None,
         );
         assert!(xml.contains("<width>1920</width>"));
         assert!(xml.contains("<height>1200</height>"));
@@ -1090,6 +1215,7 @@ mod tests {
                 height: 1800,
             },
             75,
+            None,
         );
         assert!(xml.contains("<g_refresh_rate>75</g_refresh_rate>"));
         assert!(xml.contains("<refresh_rate>75</refresh_rate>"));
@@ -1100,6 +1226,7 @@ mod tests {
                 height: 1800,
             },
             90,
+            None,
         );
         assert!(xml_preset.contains("<refresh_rate>90</refresh_rate>"));
         assert_eq!(
@@ -1107,6 +1234,108 @@ mod tests {
                 .matches("<g_refresh_rate>90</g_refresh_rate>")
                 .count(),
             1
+        );
+    }
+
+    #[test]
+    fn vdd_gpu_normalizes_empty_and_default_and_round_trips() {
+        for raw in [
+            br#"{"fps": 120}"#.as_slice(),
+            br#"{"vdd_gpu": null}"#,
+            br#"{"vdd_gpu": ""}"#,
+            br#"{"vdd_gpu": "   "}"#,
+            br#"{"vdd_gpu": "default"}"#,
+            br#"{"vdd_gpu": "DEFAULT"}"#,
+        ] {
+            let p = parse_lenient(raw);
+            assert!(
+                p.clean,
+                "expected clean parse for {}",
+                String::from_utf8_lossy(raw)
+            );
+            assert_eq!(p.settings.vdd_gpu, None);
+        }
+
+        let s = Settings {
+            vdd_gpu: Some("Intel(R) UHD Graphics".into()),
+            ..Default::default()
+        };
+        validate(&s).expect("valid vdd_gpu");
+        let bytes = serde_json::to_vec(&s).unwrap();
+        let parsed = parse_lenient(&bytes);
+        assert!(parsed.clean);
+        assert_eq!(
+            parsed.settings.vdd_gpu.as_deref(),
+            Some("Intel(R) UHD Graphics")
+        );
+
+        // Invalid JSON type resets only vdd_gpu leniently.
+        let bad = parse_lenient(br#"{"fps": 90, "vdd_gpu": 42}"#);
+        assert!(!bad.clean);
+        assert_eq!(bad.reset, vec!["vdd_gpu".to_string()]);
+        assert_eq!(bad.settings.fps, 90);
+        assert_eq!(bad.settings.vdd_gpu, None);
+    }
+
+    #[test]
+    fn vdd_gpu_validation_rejects_whitespace_and_control_chars() {
+        for bad in ["   ", "Intel\nUHD", "Intel\rUHD", "Intel\0UHD"] {
+            let s = Settings {
+                vdd_gpu: Some(bad.into()),
+                ..Default::default()
+            };
+            assert!(validate(&s).is_err(), "expected {bad:?} to fail validation");
+        }
+    }
+
+    #[test]
+    fn vdd_xml_populates_and_escapes_friendlyname() {
+        let xml_default = render_vdd_settings_xml(DisplayResolution::default(), 120, None);
+        assert!(xml_default.contains("<friendlyname>default</friendlyname>"));
+
+        let xml_gpu = render_vdd_settings_xml(
+            DisplayResolution::default(),
+            120,
+            Some("Intel(R) UHD & Iris <Xe> \"Pro\" '1'"),
+        );
+        assert!(xml_gpu.contains(
+            "<friendlyname>Intel(R) UHD &amp; Iris &lt;Xe&gt; &quot;Pro&quot; &apos;1&apos;</friendlyname>"
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resolve_vdd_gpu_against_matches_or_falls_back() {
+        let adapters = [
+            penflow_core::GpuAdapterInfo {
+                name: "Intel(R) UHD Graphics".into(),
+                vendor_id: 0x8086,
+                device_id: 0x46a6,
+                dedicated_vram_bytes: 128 << 20,
+                kind: penflow_core::GpuKind::Integrated,
+            },
+            penflow_core::GpuAdapterInfo {
+                name: "NVIDIA GeForce RTX 4060 Laptop GPU".into(),
+                vendor_id: 0x10de,
+                device_id: 0x28e0,
+                dedicated_vram_bytes: 8 << 30,
+                kind: penflow_core::GpuKind::Discrete,
+            },
+        ];
+
+        assert_eq!(resolve_vdd_gpu_against(None, &adapters), None);
+        assert_eq!(resolve_vdd_gpu_against(Some("default"), &adapters), None);
+        assert_eq!(
+            resolve_vdd_gpu_against(Some("Intel(R) UHD Graphics"), &adapters).as_deref(),
+            Some("Intel(R) UHD Graphics")
+        );
+        assert_eq!(
+            resolve_vdd_gpu_against(Some("intel(r) uhd graphics"), &adapters).as_deref(),
+            Some("Intel(R) UHD Graphics")
+        );
+        assert_eq!(
+            resolve_vdd_gpu_against(Some("AMD Radeon RX 7900 XTX"), &adapters),
+            None
         );
     }
 

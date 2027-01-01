@@ -313,13 +313,14 @@ pub fn clear_bgra_texture_to_black(
 mod tests {
     use super::*;
 
-    /// Smoke: build a converter against the high-perf adapter and convert one
-    /// black BGRA frame into the cached NV12 texture. Verifies the API path
-    /// compiles and the device supports the video pipeline.
+    /// Smoke: build a converter against the selected test GPU (or high-perf
+    /// adapter by default) and convert one black BGRA frame into the cached
+    /// NV12 texture. Verifies the API path compiles and the device supports
+    /// the video pipeline.
     #[test]
     #[ignore = "requires real D3D11 video device; GitHub windows-latest VM has no GPU"]
     fn converter_processes_one_frame() {
-        let ctx = D3d11Context::create_high_perf().expect("d3d11 ctx");
+        let ctx = D3d11Context::create_for_test();
         let conv = ColorConverter::new(&ctx, 256, 144, 60).expect("color converter");
         let input = create_bgra_keepalive_texture(&ctx.device, 256, 144).expect("bgra texture");
         conv.convert(&input).expect("convert");

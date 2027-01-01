@@ -1,12 +1,5 @@
 import { useMemo, useState } from "react";
-import {
-    Button,
-    Input,
-    Dropdown,
-    Option,
-    SpinButton,
-    mergeClasses,
-} from "@fluentui/react-components";
+import { Button, Input, Dropdown, Option, SpinButton, mergeClasses } from "@fluentui/react-components";
 import {
     BUTTON_SLOTS,
     MAX_MACRO_STEPS,
@@ -24,23 +17,24 @@ import { ShortcutPickerButton } from "../components/ShortcutPicker.jsx";
 
 export function MacrosPage({ ctx }) {
     const {
-        t, styles, macros, draftMacros, setDraftMacros,
-        slots, selectedMacroId, setSelectedMacroId, commitMacros,
+        t,
+        styles,
+        macros,
+        draftMacros,
+        setDraftMacros,
+        slots,
+        selectedMacroId,
+        setSelectedMacroId,
+        commitMacros,
     } = ctx;
     const [openShortcut, setOpenShortcut] = useState(null);
 
     const savedList = macros;
-    const savedById = useMemo(
-        () => new Map(savedList.map((m) => [m.id, m])),
-        [savedList],
-    );
+    const savedById = useMemo(() => new Map(savedList.map((m) => [m.id, m])), [savedList]);
     const workingList = draftMacros ?? savedList;
     const isListDirty = draftMacros !== null && !macroListsEqual(draftMacros, savedList);
 
-    const workingIds = useMemo(
-        () => new Set(workingList.map((m) => m.id)),
-        [workingList],
-    );
+    const workingIds = useMemo(() => new Set(workingList.map((m) => m.id)), [workingList]);
     const deletedSavedMacros = useMemo(
         () => savedList.filter((m) => !workingIds.has(m.id)),
         [savedList, workingIds],
@@ -81,9 +75,7 @@ export function MacrosPage({ ctx }) {
     const updateSelectedMacro = (updater) => {
         if (!selectedMacro) return;
         const targetId = selectedMacro.id;
-        mutateDraftList((list) =>
-            list.map((m) => (m.id === targetId ? updater(m) : m)),
-        );
+        mutateDraftList((list) => list.map((m) => (m.id === targetId ? updater(m) : m)));
     };
 
     const handleCreateMacro = () => {
@@ -174,11 +166,12 @@ export function MacrosPage({ ctx }) {
                     cur?.kind === "mouse_down" || cur?.kind === "mouse_up" ? cur.kind : "mouse_tap";
                 nextStep = { _uid, kind: nextKind, button: cur?.button ?? "left" };
             } else {
-                const nextKind =
-                    cur?.kind === "key_down" || cur?.kind === "key_up" ? cur.kind : "key_tap";
+                const nextKind = cur?.kind === "key_down" || cur?.kind === "key_up" ? cur.kind : "key_tap";
                 const keys = Array.isArray(cur?.keys)
                     ? cur.keys
-                    : cur?.key ? splitKeySpecToKeys(cur.key) : [];
+                    : cur?.key
+                      ? splitKeySpecToKeys(cur.key)
+                      : [];
                 nextStep = { _uid, kind: nextKind, keys };
             }
             return { ...m, steps: m.steps.map((st, i) => (i === idx ? nextStep : st)) };
@@ -212,9 +205,7 @@ export function MacrosPage({ ctx }) {
             m.steps.length >= MAX_MACRO_STEPS ? m : { ...m, steps: [...m.steps, nextStep] },
         );
         if (nextStep.kind.startsWith("key_")) {
-            requestAnimationFrame(() =>
-                setOpenShortcut({ macroId: targetMacroId, stepId: nextStep._uid }),
-            );
+            requestAnimationFrame(() => setOpenShortcut({ macroId: targetMacroId, stepId: nextStep._uid }));
         }
     };
 
@@ -243,7 +234,10 @@ export function MacrosPage({ ctx }) {
                             return (
                                 <div
                                     key={m.id}
-                                    className={mergeClasses(styles.macroListRow, isSelected && styles.macroListRowOn)}
+                                    className={mergeClasses(
+                                        styles.macroListRow,
+                                        isSelected && styles.macroListRowOn,
+                                    )}
                                     onClick={() => selectMacro(m.id)}
                                 >
                                     <button
@@ -255,27 +249,51 @@ export function MacrosPage({ ctx }) {
                                             selectMacro(m.id);
                                         }}
                                     >
-                                        <span className={styles.macroListName}>{m.name.trim() || t("macroUntitled")}</span>
-                                        <span className={styles.macroBadge}>{t("macroStepsCount", { count: m.steps.length })}</span>
+                                        <span className={styles.macroListName}>
+                                            {m.name.trim() || t("macroUntitled")}
+                                        </span>
+                                        <span className={styles.macroBadge}>
+                                            {t("macroStepsCount", { count: m.steps.length })}
+                                        </span>
                                         {isNew && (
-                                            <span className={mergeClasses(styles.macroBadge, styles.macroBadgeNew)}>
+                                            <span
+                                                className={mergeClasses(
+                                                    styles.macroBadge,
+                                                    styles.macroBadgeNew,
+                                                )}
+                                            >
                                                 {t("macroNewBadge")}
                                             </span>
                                         )}
                                         {isModified && (
-                                            <span className={mergeClasses(styles.macroBadge, styles.macroBadgeDirty)}>
+                                            <span
+                                                className={mergeClasses(
+                                                    styles.macroBadge,
+                                                    styles.macroBadgeDirty,
+                                                )}
+                                            >
                                                 {t("macroUnsaved")}
                                             </span>
                                         )}
                                         {assigned.length > 0 && (
-                                            <span className={styles.rowDesc}>{t("macroAssignedTo", { buttons: assigned.join(", ") })}</span>
+                                            <span className={styles.rowDesc}>
+                                                {t("macroAssignedTo", { buttons: assigned.join(", ") })}
+                                            </span>
                                         )}
                                     </button>
                                     <div className={styles.rowControl} onClick={(e) => e.stopPropagation()}>
-                                        <button type="button" className={styles.modBtn} onClick={() => handleDuplicateMacro(m)}>
+                                        <button
+                                            type="button"
+                                            className={styles.modBtn}
+                                            onClick={() => handleDuplicateMacro(m)}
+                                        >
                                             {t("macroDuplicate")}
                                         </button>
-                                        <button type="button" className={styles.modBtn} onClick={() => handleDeleteMacro(m.id)}>
+                                        <button
+                                            type="button"
+                                            className={styles.modBtn}
+                                            onClick={() => handleDeleteMacro(m.id)}
+                                        >
                                             {t("macroDelete")}
                                         </button>
                                     </div>
@@ -290,10 +308,20 @@ export function MacrosPage({ ctx }) {
                                     className={mergeClasses(styles.macroListRow, styles.macroListRowDeleted)}
                                 >
                                     <div className={styles.macroListMain}>
-                                        <span className={mergeClasses(styles.macroListName, styles.macroListNameDeleted)}>
+                                        <span
+                                            className={mergeClasses(
+                                                styles.macroListName,
+                                                styles.macroListNameDeleted,
+                                            )}
+                                        >
                                             {m.name.trim() || t("macroUntitled")}
                                         </span>
-                                        <span className={mergeClasses(styles.macroBadge, styles.macroBadgeDelete)}>
+                                        <span
+                                            className={mergeClasses(
+                                                styles.macroBadge,
+                                                styles.macroBadgeDelete,
+                                            )}
+                                        >
                                             {t("macroPendingDelete")}
                                         </span>
                                         {assigned.length > 0 && (
@@ -303,7 +331,11 @@ export function MacrosPage({ ctx }) {
                                         )}
                                     </div>
                                     <div className={styles.rowControl}>
-                                        <button type="button" className={styles.modBtn} onClick={() => handleRestoreMacro(m)}>
+                                        <button
+                                            type="button"
+                                            className={styles.modBtn}
+                                            onClick={() => handleRestoreMacro(m)}
+                                        >
                                             {t("macroRestore")}
                                         </button>
                                     </div>
@@ -335,18 +367,32 @@ export function MacrosPage({ ctx }) {
                             steps.map((step, idx) => {
                                 const isMouse = step.kind.startsWith("mouse_");
                                 const isDelay = step.kind === "delay_ms";
-                                const opValue = isDelay ? "delay_ms" : isMouse ? "mouse_action" : "key_shortcut";
+                                const opValue = isDelay
+                                    ? "delay_ms"
+                                    : isMouse
+                                      ? "mouse_action"
+                                      : "key_shortcut";
                                 const opLabel = (macroOps.find(([op]) => op === opValue) ?? macroOps[0])[1];
-                                const stepMouseLabel = (mouseButtons.find(([b]) => b === step.button) ?? mouseButtons[0])[1];
-                                const stepPickerOpen = !isDelay
-                                    && !isMouse
-                                    && openShortcut?.macroId === activeId
-                                    && openShortcut?.stepId === step._uid;
-                                const stepKeys = Array.isArray(step.keys) ? step.keys : (step.key ? splitKeySpecToKeys(step.key) : []);
+                                const stepMouseLabel = (mouseButtons.find(([b]) => b === step.button) ??
+                                    mouseButtons[0])[1];
+                                const stepPickerOpen =
+                                    !isDelay &&
+                                    !isMouse &&
+                                    openShortcut?.macroId === activeId &&
+                                    openShortcut?.stepId === step._uid;
+                                const stepKeys = Array.isArray(step.keys)
+                                    ? step.keys
+                                    : step.key
+                                      ? splitKeySpecToKeys(step.key)
+                                      : [];
                                 const mouseActionValue =
-                                    step.kind === "mouse_down" || step.kind === "mouse_up" ? step.kind : "mouse_tap";
+                                    step.kind === "mouse_down" || step.kind === "mouse_up"
+                                        ? step.kind
+                                        : "mouse_tap";
                                 const keyActionValue =
-                                    step.kind === "key_down" || step.kind === "key_up" ? step.kind : "key_tap";
+                                    step.kind === "key_down" || step.kind === "key_up"
+                                        ? step.kind
+                                        : "key_tap";
                                 return (
                                     <div key={step._uid} className={styles.macroStepRow}>
                                         <span className={styles.macroStepIdx}>{idx + 1}.</span>
@@ -358,7 +404,9 @@ export function MacrosPage({ ctx }) {
                                             onOptionSelect={(_, d) => changeStepOp(idx, d.optionValue)}
                                         >
                                             {macroOps.map(([op, l]) => (
-                                                <Option key={op} value={op}>{l}</Option>
+                                                <Option key={op} value={op}>
+                                                    {l}
+                                                </Option>
                                             ))}
                                         </Dropdown>
                                         {isDelay ? (
@@ -371,7 +419,10 @@ export function MacrosPage({ ctx }) {
                                                 step={10}
                                                 onChange={(_, d) => {
                                                     const v = numericSpinValue(d);
-                                                    if (v !== null) updateStep(idx, { ms: Math.max(0, Math.min(5000, v)) });
+                                                    if (v !== null)
+                                                        updateStep(idx, {
+                                                            ms: Math.max(0, Math.min(5000, v)),
+                                                        });
                                                 }}
                                             />
                                         ) : isMouse ? (
@@ -380,10 +431,14 @@ export function MacrosPage({ ctx }) {
                                                 className={styles.dropdownCompact}
                                                 value={stepMouseLabel}
                                                 selectedOptions={[step.button ?? "left"]}
-                                                onOptionSelect={(_, d) => updateStep(idx, { button: d.optionValue })}
+                                                onOptionSelect={(_, d) =>
+                                                    updateStep(idx, { button: d.optionValue })
+                                                }
                                             >
                                                 {mouseButtons.map(([b, l]) => (
-                                                    <Option key={b} value={b}>{l}</Option>
+                                                    <Option key={b} value={b}>
+                                                        {l}
+                                                    </Option>
                                                 ))}
                                             </Dropdown>
                                         ) : (
@@ -394,7 +449,10 @@ export function MacrosPage({ ctx }) {
                                                     setOpenShortcut((prev) =>
                                                         nextOpen
                                                             ? { macroId: activeId, stepId: step._uid }
-                                                            : (prev?.macroId === activeId && prev?.stepId === step._uid ? null : prev),
+                                                            : prev?.macroId === activeId &&
+                                                                prev?.stepId === step._uid
+                                                              ? null
+                                                              : prev,
                                                     )
                                                 }
                                                 onChange={(nextKeys) => updateStep(idx, { keys: nextKeys })}
@@ -413,7 +471,10 @@ export function MacrosPage({ ctx }) {
                                                         { value: "mouse_up", label: t("macroActionUp") },
                                                     ]}
                                                     onChange={(nextKind) =>
-                                                        updateStep(idx, { kind: nextKind, button: step.button ?? "left" })
+                                                        updateStep(idx, {
+                                                            kind: nextKind,
+                                                            button: step.button ?? "left",
+                                                        })
                                                     }
                                                     compact
                                                     styles={styles}

@@ -12,11 +12,7 @@ import {
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { resolveLanguage, translator } from "./lib/i18n.js";
-import {
-    DEFAULT_PRESSURE_CURVE,
-    normalizeCurve,
-    curvesEqual,
-} from "./lib/pressureCurve.js";
+import { DEFAULT_PRESSURE_CURVE, normalizeCurve, curvesEqual } from "./lib/pressureCurve.js";
 import { useStyles } from "./styles/appStyles.js";
 import {
     TabletIcon,
@@ -31,6 +27,8 @@ import {
 import {
     PHASE_COLOR,
     phase,
+    normalizeGpuName,
+    rebaseSessionSigForTopology,
     DEFAULT_SLOTS,
     MAX_MACRO_STEPS,
     normalizeMacroStep,
@@ -68,12 +66,10 @@ export default function App({ onThemeChange }) {
     const [settings, setSettings] = useState(null);
     const [loadError, setLoadError] = useState("");
     const [loadAttempt, setLoadAttempt] = useState(0);
-    const [systemChinese, setSystemChinese] = useState(
-        () => (navigator.language || "").toLowerCase().startsWith("zh"),
+    const [systemChinese, setSystemChinese] = useState(() =>
+        (navigator.language || "").toLowerCase().startsWith("zh"),
     );
-    const [slots, setSlots] = useState(() =>
-        DEFAULT_SLOTS.map((s) => ({ ...s, keys: [...s.keys] })),
-    );
+    const [slots, setSlots] = useState(() => DEFAULT_SLOTS.map((s) => ({ ...s, keys: [...s.keys] })));
     const [selectedMacroId, setSelectedMacroId] = useState(null);
     const [draftMacros, setDraftMacros] = useState(null);
     const [draftCurve, setDraftCurve] = useState(() => ({ ...DEFAULT_PRESSURE_CURVE }));
@@ -92,6 +88,7 @@ export default function App({ onThemeChange }) {
     const [vmultiOther, setVmultiOther] = useState("");
     const [monitors, setMonitors] = useState([]);
     const [appliedSessionSig, setAppliedSessionSig] = useState("");
+    const [gpuAdapters, setGpuAdapters] = useState([]);
 
     // Persistence & concurrency refs.
     const lastSavedAutoSaveKeyRef = useRef(null);
@@ -99,6 +96,8 @@ export default function App({ onThemeChange }) {
     const saveSeqRef = useRef(0);
     const lastCommittedSeqRef = useRef(0);
     const lastPersistedSessionSigRef = useRef("");
+    const lastPersistedVddGpuRef = useRef(null);
+    const appliedVddGpuRef = useRef(null);
     const confirmedTopologyRef = useRef(null);
     const reconnectingRef = useRef(false);
     const togglingRef = useRef(false);
@@ -142,6 +141,7 @@ export default function App({ onThemeChange }) {
             // Stamp from the last persisted signature (not unsaved edits in latestRef)
             // so edits made within the 400 ms debounce window still show the dirty bar.
             const persistedSig = lastPersistedSessionSigRef.current;
+            appliedVddGpuRef.current = lastPersistedVddGpuRef.current;
             if (persistedSig) {
                 setAppliedSessionSig(persistedSig);
             }
@@ -160,6 +160,14 @@ export default function App({ onThemeChange }) {
             if (!incoming) return;
             if (incoming.topology) {
                 confirmedTopologyRef.current = incoming.topology;
+                lastPersistedSessionSigRef.current = rebaseSessionSigForTopology(
+                    lastPersistedSessionSigRef.current,
+                    incoming.topology,
+                    lastPersistedVddGpuRef.current,
+                );
+                setAppliedSessionSig((prev) =>
+                    rebaseSessionSigForTopology(prev, incoming.topology, appliedVddGpuRef.current),
+                );
             }
             setSettings((prev) => {
                 // Ignore events arriving before get_settings normalizes state.
@@ -182,7 +190,9 @@ export default function App({ onThemeChange }) {
             try {
                 const isZh = await invoke("system_language_is_chinese");
                 if (alive) setSystemChinese(isZh);
-            } catch { /* ignore */ }
+            } catch {
+                /* ignore */
+            }
 
             let s;
             try {
@@ -219,8 +229,11 @@ export default function App({ onThemeChange }) {
                 return bindingToState(b);
             });
             const loadedSettings = { ...s, macros: loadedMacros };
+            const loadedGpu = normalizeGpuName(loadedSettings.vdd_gpu);
             const loadedSig = sessionParamsSignature(loadedSettings);
             lastSavedAutoSaveKeyRef.current = computeAutoSaveKey(loadedSettings, loadedSlots);
+            lastPersistedVddGpuRef.current = loadedGpu;
+            appliedVddGpuRef.current = loadedGpu;
             lastPersistedSessionSigRef.current = loadedSig;
             confirmedTopologyRef.current = loadedSettings.topology ?? "extend";
             setLoadError("");
@@ -231,11 +244,36 @@ export default function App({ onThemeChange }) {
             setDraftMacros(null);
             setDraftCurve(normalizeCurve(s.pressure_curve));
 
-            try { const v = await invoke("is_elevated"); if (alive) setElevated(v); } catch { /* ignore */ }
-            try { const v = await invoke("get_status"); if (alive) applyStatus(v); } catch { /* ignore */ }
-            try { const v = await invoke("is_vdd_installed"); if (alive) setVddInstalled(v); } catch { /* ignore */ }
-            try { const v = await invoke("is_vmulti_installed"); if (alive) setVmultiInstalled(v); } catch { /* ignore */ }
-            try { const v = await invoke("vmulti_other_driver"); if (alive) setVmultiOther(v ?? ""); } catch { /* ignore */ }
+            try {
+                const v = await invoke("is_elevated");
+                if (alive) setElevated(v);
+            } catch {
+                /* ignore */
+            }
+            try {
+                const v = await invoke("get_status");
+                if (alive) applyStatus(v);
+            } catch {
+                /* ignore */
+            }
+            try {
+                const v = await invoke("is_vdd_installed");
+                if (alive) setVddInstalled(v);
+            } catch {
+                /* ignore */
+            }
+            try {
+                const v = await invoke("is_vmulti_installed");
+                if (alive) setVmultiInstalled(v);
+            } catch {
+                /* ignore */
+            }
+            try {
+                const v = await invoke("vmulti_other_driver");
+                if (alive) setVmultiOther(v ?? "");
+            } catch {
+                /* ignore */
+            }
         })();
         return () => {
             alive = false;
@@ -254,6 +292,19 @@ export default function App({ onThemeChange }) {
             active = false;
         };
     }, [page, status.state]);
+
+    useEffect(() => {
+        if (page !== "system") return;
+        let active = true;
+        invoke("list_gpu_adapters")
+            .then((list) => {
+                if (active && Array.isArray(list)) setGpuAdapters(list);
+            })
+            .catch(() => {});
+        return () => {
+            active = false;
+        };
+    }, [page]);
 
     const installDriver = useCallback(async (command, check, setBusy, setErr, setOk) => {
         setBusy(true);
@@ -299,8 +350,11 @@ export default function App({ onThemeChange }) {
                 lastCommittedSeqRef.current = seq;
                 lastSavedAutoSaveKeyRef.current = savedKey;
                 const persistedSig = sessionParamsSignature(next);
+                const persistedGpu = normalizeGpuName(next.vdd_gpu);
                 lastPersistedSessionSigRef.current = persistedSig;
+                lastPersistedVddGpuRef.current = persistedGpu;
                 if (prevPhaseRef.current !== "connected") {
+                    appliedVddGpuRef.current = persistedGpu;
                     setAppliedSessionSig(persistedSig);
                 }
             }
@@ -340,30 +394,33 @@ export default function App({ onThemeChange }) {
 
     // Persist discrete setting toggles immediately and roll back the field if
     // save_settings fails (e.g. a declined UAC prompt or failed OS sync).
-    const updateSystemSetting = useCallback(async (key, value) => {
-        const cur = latestRef.current.settings;
-        if (!cur || cur[key] === value) return;
-        const prevValue = cur[key];
-        const next = { ...cur, [key]: value };
-        const attemptedKey = computeAutoSaveKey(next, latestRef.current.slots);
-        setSettings((prev) => (prev ? { ...prev, [key]: value } : prev));
-        const ok = await persistSettings(next);
-        if (!ok) {
-            setSettings((prev) => {
-                if (!prev || prev[key] !== value) return prev;
-                const reverted = { ...prev, [key]: prevValue };
-                // Only advance the ref if nothing else changed mid-flight;
-                // otherwise let the auto-save effect flush those edits.
-                if (computeAutoSaveKey(prev, latestRef.current.slots) === attemptedKey) {
-                    lastSavedAutoSaveKeyRef.current = computeAutoSaveKey(
-                        reverted,
-                        latestRef.current.slots,
-                    );
-                }
-                return reverted;
-            });
-        }
-    }, [persistSettings]);
+    const updateSystemSetting = useCallback(
+        async (key, value) => {
+            const cur = latestRef.current.settings;
+            if (!cur || cur[key] === value) return;
+            const prevValue = cur[key];
+            const next = { ...cur, [key]: value };
+            const attemptedKey = computeAutoSaveKey(next, latestRef.current.slots);
+            setSettings((prev) => (prev ? { ...prev, [key]: value } : prev));
+            const ok = await persistSettings(next);
+            if (!ok) {
+                setSettings((prev) => {
+                    if (!prev || prev[key] !== value) return prev;
+                    const reverted = { ...prev, [key]: prevValue };
+                    // Only advance the ref if nothing else changed mid-flight;
+                    // otherwise let the auto-save effect flush those edits.
+                    if (computeAutoSaveKey(prev, latestRef.current.slots) === attemptedKey) {
+                        lastSavedAutoSaveKeyRef.current = computeAutoSaveKey(
+                            reverted,
+                            latestRef.current.slots,
+                        );
+                    }
+                    return reverted;
+                });
+            }
+        },
+        [persistSettings],
+    );
 
     // Switch Extend / Duplicate / Pen only live via the dedicated command so
     // topology changes never collide with debounced settings writes or Win+P sync.
@@ -374,14 +431,21 @@ export default function App({ onThemeChange }) {
         const prevMode = confirmedTopologyRef.current ?? cur.topology;
         const seq = ++saveSeqRef.current;
         setSettings((prev) => (prev && prev.topology !== mode ? { ...prev, topology: mode } : prev));
+        setAppliedSessionSig((prev) => rebaseSessionSigForTopology(prev, mode, appliedVddGpuRef.current));
         setSaveMsg({ key: "saving" });
         try {
             await invoke("set_topology", { mode });
             confirmedTopologyRef.current = mode;
+            lastPersistedSessionSigRef.current = rebaseSessionSigForTopology(
+                lastPersistedSessionSigRef.current,
+                mode,
+                lastPersistedVddGpuRef.current,
+            );
             if (seq === saveSeqRef.current) setSaveMsg({ key: "saved" });
         } catch (e) {
-            setSettings((prev) =>
-                prev && prev.topology === mode ? { ...prev, topology: prevMode } : prev,
+            setSettings((prev) => (prev && prev.topology === mode ? { ...prev, topology: prevMode } : prev));
+            setAppliedSessionSig((prev) =>
+                rebaseSessionSigForTopology(prev, prevMode, appliedVddGpuRef.current),
             );
             if (seq === saveSeqRef.current) {
                 setSaveMsg({ key: "saveFailed", error: String(e) });
@@ -409,37 +473,43 @@ export default function App({ onThemeChange }) {
     }, []);
 
     // Explicit "Apply" in PenPage flushes immediately instead of waiting 400 ms.
-    const commitPressureCurve = useCallback((nextCurve) => {
-        const cur = latestRef.current.settings;
-        if (!cur) return;
-        previewPressureCurve(nextCurve);
-        setDraftCurve(nextCurve);
-        const nextSettings = { ...cur, pressure_curve: nextCurve };
-        setSettings((prev) => (prev ? { ...prev, pressure_curve: nextCurve } : prev));
-        persistSettings(nextSettings);
-    }, [persistSettings, previewPressureCurve]);
+    const commitPressureCurve = useCallback(
+        (nextCurve) => {
+            const cur = latestRef.current.settings;
+            if (!cur) return;
+            previewPressureCurve(nextCurve);
+            setDraftCurve(nextCurve);
+            const nextSettings = { ...cur, pressure_curve: nextCurve };
+            setSettings((prev) => (prev ? { ...prev, pressure_curve: nextCurve } : prev));
+            persistSettings(nextSettings);
+        },
+        [persistSettings, previewPressureCurve],
+    );
 
     // Explicit "Save" in MacrosPage updates macros + unassigns deleted macro
     // bindings atomically and flushes immediately.
-    const commitMacros = useCallback((workingList) => {
-        const curSettings = latestRef.current.settings;
-        const curSlots = latestRef.current.slots;
-        if (!curSettings) return;
-        const committed = workingList.map(cloneMacroDef);
-        const committedIds = new Set(committed.map((m) => m.id));
-        const nextSlots = curSlots.map((sl) =>
-            sl.kind === "macro" && sl.macroId && !committedIds.has(sl.macroId)
-                ? { ...sl, kind: "none", macroId: "" }
-                : sl,
-        );
-        const slotsChanged = nextSlots.some((sl, i) => sl !== curSlots[i]);
-        const finalSlots = slotsChanged ? nextSlots : curSlots;
-        const nextSettings = { ...curSettings, macros: committed };
-        setSettings((prev) => (prev ? { ...prev, macros: committed } : prev));
-        if (slotsChanged) setSlots(finalSlots);
-        setDraftMacros(null);
-        persistSettings(nextSettings, finalSlots);
-    }, [persistSettings]);
+    const commitMacros = useCallback(
+        (workingList) => {
+            const curSettings = latestRef.current.settings;
+            const curSlots = latestRef.current.slots;
+            if (!curSettings) return;
+            const committed = workingList.map(cloneMacroDef);
+            const committedIds = new Set(committed.map((m) => m.id));
+            const nextSlots = curSlots.map((sl) =>
+                sl.kind === "macro" && sl.macroId && !committedIds.has(sl.macroId)
+                    ? { ...sl, kind: "none", macroId: "" }
+                    : sl,
+            );
+            const slotsChanged = nextSlots.some((sl, i) => sl !== curSlots[i]);
+            const finalSlots = slotsChanged ? nextSlots : curSlots;
+            const nextSettings = { ...curSettings, macros: committed };
+            setSettings((prev) => (prev ? { ...prev, macros: committed } : prev));
+            if (slotsChanged) setSlots(finalSlots);
+            setDraftMacros(null);
+            persistSettings(nextSettings, finalSlots);
+        },
+        [persistSettings],
+    );
 
     useEffect(() => {
         if (!autoSaveKey) return;
@@ -507,13 +577,13 @@ export default function App({ onThemeChange }) {
             const curSettings = latestRef.current.settings;
             const curSlots = latestRef.current.slots;
             if (!curSettings) return;
-            const needsSave =
-                computeAutoSaveKey(curSettings, curSlots) !== lastSavedAutoSaveKeyRef.current;
+            const needsSave = computeAutoSaveKey(curSettings, curSlots) !== lastSavedAutoSaveKeyRef.current;
             if (needsSave && !(await persistSettings())) return;
             const targetSig = sessionParamsSignature(latestRef.current.settings);
             const cur = await invoke("get_status");
             if (cur.state !== "stopped") await invoke("stop_service");
             await invoke("start_service");
+            appliedVddGpuRef.current = normalizeGpuName(latestRef.current.settings?.vdd_gpu);
             if (targetSig) {
                 setAppliedSessionSig(targetSig);
             }
@@ -532,9 +602,7 @@ export default function App({ onThemeChange }) {
                     <MessageBar intent="error">
                         <MessageBarBody>
                             <MessageBarTitle>{t("errorTitle")}</MessageBarTitle>
-                            <span className={styles.wrap}>
-                                {t("loadFailed", { error: loadError })}
-                            </span>
+                            <span className={styles.wrap}>{t("loadFailed", { error: loadError })}</span>
                         </MessageBarBody>
                         <MessageBarActions>
                             <Button
@@ -556,8 +624,7 @@ export default function App({ onThemeChange }) {
     }
 
     const ph = phase(status);
-    const sessionDirty = ph === "connected"
-        && sessionParamsSignature(settings) !== appliedSessionSig;
+    const sessionDirty = ph === "connected" && sessionParamsSignature(settings) !== appliedSessionSig;
     const shortState = {
         connected: t("stateConnected"),
         waiting: t("stateWaiting"),
@@ -572,7 +639,9 @@ export default function App({ onThemeChange }) {
             {!vddInstalled && (
                 <MessageBar intent={vddInstallError ? "error" : "warning"}>
                     <MessageBarBody>
-                        <MessageBarTitle>{vddInstallError ? t("vddFailed") : t("vddMissing")}</MessageBarTitle>
+                        <MessageBarTitle>
+                            {vddInstallError ? t("vddFailed") : t("vddMissing")}
+                        </MessageBarTitle>
                         <span className={styles.wrap}>{vddInstallError || t("vddMissingBody")}</span>
                     </MessageBarBody>
                     <MessageBarActions>
@@ -601,11 +670,15 @@ export default function App({ onThemeChange }) {
                 <MessageBar intent={vmultiInstallError ? "error" : "warning"}>
                     <MessageBarBody>
                         <MessageBarTitle>
-                            {vmultiInstallError ? t("penFailed") : vmultiOther ? t("penOther") : t("penMissing")}
+                            {vmultiInstallError
+                                ? t("penFailed")
+                                : vmultiOther
+                                  ? t("penOther")
+                                  : t("penMissing")}
                         </MessageBarTitle>
                         <span className={styles.wrap}>
-                            {vmultiInstallError
-                                || (vmultiOther ? t("penOtherBody", { id: vmultiOther }) : t("penMissingBody"))}
+                            {vmultiInstallError ||
+                                (vmultiOther ? t("penOtherBody", { id: vmultiOther }) : t("penMissingBody"))}
                         </span>
                     </MessageBarBody>
                     <MessageBarActions>
@@ -640,21 +713,44 @@ export default function App({ onThemeChange }) {
     };
 
     const ctx = {
-        t, styles, status, settings, setSettings, monitors, slots, setSlots,
-        macros, draftMacros, setDraftMacros, selectedMacroId, setSelectedMacroId,
-        openMacrosPage, draftCurve, setDraftCurve, commitPressureCurve, commitMacros,
-        lastError, elevated, reconnecting, toggling, onToggle, onConnect,
-        onSelectTopology, onToggleDisableTouch, updateSystemSetting,
-        previewPressureCurve, previewTiltSensitivity, banners,
+        t,
+        styles,
+        status,
+        settings,
+        setSettings,
+        monitors,
+        gpuAdapters,
+        slots,
+        setSlots,
+        macros,
+        draftMacros,
+        setDraftMacros,
+        selectedMacroId,
+        setSelectedMacroId,
+        openMacrosPage,
+        draftCurve,
+        setDraftCurve,
+        commitPressureCurve,
+        commitMacros,
+        lastError,
+        elevated,
+        reconnecting,
+        toggling,
+        onToggle,
+        onConnect,
+        onSelectTopology,
+        onToggleDisableTouch,
+        updateSystemSetting,
+        previewPressureCurve,
+        previewTiltSensitivity,
+        banners,
     };
     const current = PAGES.find((p) => p.id === page) ?? PAGES[0];
 
-    const showDirtyBar =
-        sessionDirty && (page === "home" || page === "display" || page === "system");
+    const showDirtyBar = sessionDirty && (page === "home" || page === "display" || page === "system");
     const isTransientSave = saveMsg?.key === "saving" || saveMsg?.key === "saved";
-    const livePenFallback = ph === "connected"
-        && !!status.pen
-        && !status.pen.toLowerCase().includes("vmulti");
+    const livePenFallback =
+        ph === "connected" && !!status.pen && !status.pen.toLowerCase().includes("vmulti");
 
     return (
         <div className={styles.shell}>
@@ -680,7 +776,9 @@ export default function App({ onThemeChange }) {
                     </div>
                     {vddInstalled && (
                         <div className={styles.railStatusRow} title={t("vddOk")}>
-                            <span className={styles.railStatusIcon}><CheckIcon /></span>
+                            <span className={styles.railStatusIcon}>
+                                <CheckIcon />
+                            </span>
                             <span className={styles.railStatusText}>{t("vddOk")}</span>
                         </div>
                     )}
@@ -707,7 +805,10 @@ export default function App({ onThemeChange }) {
                 </div>
             </nav>
             <div className={styles.mainWrap}>
-                <main ref={mainRef} className={mergeClasses(styles.main, showDirtyBar && styles.mainWithDirtyBar)}>
+                <main
+                    ref={mainRef}
+                    className={mergeClasses(styles.main, showDirtyBar && styles.mainWithDirtyBar)}
+                >
                     <div className={styles.pageHeader}>
                         <h1 className={styles.pageTitle}>{t(current.label)}</h1>
                         {isTransientSave && (

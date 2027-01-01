@@ -6,7 +6,7 @@
 //! order, and keeps the first one that delivers an encoded frame
 //! (`EngineBuilder::start`). Every try is logged on one line.
 //!
-//! The facts that matter:
+//! The facts we need:
 //! - the adapter DXGI lists the display under, in this process. Desktop
 //!   duplication only works on that adapter;
 //! - the adapter that really drives the display, from the display
@@ -16,7 +16,11 @@
 //!   this process, so desktop duplication in the media worker on the driving
 //!   GPU is tried first (preserving DDA's lower latency and DWM touch
 //!   indicators), with Windows.Graphics.Capture on the driving GPU and
-//!   duplication on the listed adapter kept as fallbacks;
+//!   duplication on the listed adapter kept as fallbacks. Likewise, when
+//!   a virtual display (or a display directly driven by another GPU) is
+//!   listed under a GPU other than this process's, duplication runs in the
+//!   media worker on that adapter first so the GUI can stay on the
+//!   integrated GPU and only wake the discrete GPU during a session;
 //! - the GPU this process renders on, for the log.
 //!
 //! A route that fails while streaming (desktop duplication that keeps
@@ -29,7 +33,10 @@ use std::collections::HashMap;
 use std::fmt;
 use std::sync::Mutex;
 
-use windows::Win32::Graphics::Dxgi::{IDXGIAdapter1, IDXGIFactory6, DXGI_ERROR_NOT_FOUND};
+use windows::Win32::Graphics::Dxgi::{
+    IDXGIAdapter1, IDXGIFactory6, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_ERROR_NOT_FOUND,
+    DXGI_GPU_PREFERENCE, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, DXGI_GPU_PREFERENCE_MINIMUM_POWER,
+};
 
 use crate::error::{EngineError, EngineResult};
 use crate::monitors::MonitorInfo;
@@ -69,6 +76,135 @@ impl Gpu {
     fn id(&self) -> String {
         format!("{:04x}:{:04x}", self.vendor_id, self.device_id)
     }
+}
+
+/// Hardware adapter class inferred from DXGI metadata without creating a D3D
+/// device (so enumerating GPUs never wakes a sleeping discrete GPU).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GpuKind {
+    Integrated,
+    Discrete,
+    Unknown,
+}
+
+/// Hardware GPU adapter metadata exposed to the GUI for VDD GPU affinity.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GpuAdapterInfo {
+    /// Exact `DXGI_ADAPTER_DESC1::Description` string expected by MttVDD's
+    /// `<gpu><friendlyname>` setting.
+    pub name: String,
+    pub vendor_id: u32,
+    pub device_id: u32,
+    pub dedicated_vram_bytes: u64,
+    pub kind: GpuKind,
+}
+
+const MICROSOFT_VENDOR_ID: u32 = 0x1414;
+const INTEGRATED_VRAM_MAX_BYTES: u64 = 512 * 1024 * 1024;
+const DISCRETE_VRAM_MIN_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+fn is_software_adapter(desc: &windows::Win32::Graphics::Dxgi::DXGI_ADAPTER_DESC1) -> bool {
+    let sw_flag = DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32;
+    (desc.Flags & sw_flag) != 0 || desc.VendorId == MICROSOFT_VENDOR_ID
+}
+
+fn first_hardware_luid_for_preference(
+    factory: &IDXGIFactory6,
+    preference: DXGI_GPU_PREFERENCE,
+) -> Option<i64> {
+    for i in 0.. {
+        let adapter: IDXGIAdapter1 =
+            match unsafe { factory.EnumAdapterByGpuPreference(i, preference) } {
+                Ok(a) => a,
+                Err(_) => break,
+            };
+        let Ok(desc) = (unsafe { adapter.GetDesc1() }) else {
+            continue;
+        };
+        if is_software_adapter(&desc) {
+            continue;
+        }
+        return Some(crate::display_config::luid_to_i64(desc.AdapterLuid));
+    }
+    None
+}
+
+fn classify_gpu_kind(
+    luid: i64,
+    dedicated_vram_bytes: u64,
+    min_power_first: Option<i64>,
+    high_perf_first: Option<i64>,
+) -> GpuKind {
+    // When Windows distinguishes minimum-power vs high-performance adapters,
+    // trust that directly (handles APUs with large BIOS UMA carveouts).
+    if let (Some(min_luid), Some(high_luid)) = (min_power_first, high_perf_first) {
+        if min_luid != high_luid {
+            if luid == min_luid {
+                return GpuKind::Integrated;
+            }
+            if luid == high_luid {
+                return GpuKind::Discrete;
+            }
+        }
+    }
+
+    // Fallback for single-GPU systems or processes pinned to the dGPU by
+    // Windows graphics settings.
+    if dedicated_vram_bytes <= INTEGRATED_VRAM_MAX_BYTES {
+        GpuKind::Integrated
+    } else if dedicated_vram_bytes >= DISCRETE_VRAM_MIN_BYTES {
+        GpuKind::Discrete
+    } else {
+        GpuKind::Unknown
+    }
+}
+
+/// Enumerate hardware GPU adapters without creating any D3D device.
+/// Filters out software adapters (including Microsoft Basic Render Driver)
+/// and deduplicates by adapter LUID.
+pub fn list_gpu_adapters() -> EngineResult<Vec<GpuAdapterInfo>> {
+    let factory = crate::d3d11::create_dxgi_factory()?;
+    list_gpu_adapters_with_factory(&factory)
+}
+
+pub(crate) fn list_gpu_adapters_with_factory(
+    factory: &IDXGIFactory6,
+) -> EngineResult<Vec<GpuAdapterInfo>> {
+    let min_power_first =
+        first_hardware_luid_for_preference(factory, DXGI_GPU_PREFERENCE_MINIMUM_POWER);
+    let high_perf_first =
+        first_hardware_luid_for_preference(factory, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE);
+
+    let mut seen_luids = Vec::new();
+    let mut out = Vec::new();
+
+    for (_, desc) in adapters(factory)? {
+        if is_software_adapter(&desc) {
+            continue;
+        }
+        let luid = crate::display_config::luid_to_i64(desc.AdapterLuid);
+        if seen_luids.contains(&luid) {
+            continue;
+        }
+        seen_luids.push(luid);
+
+        let n = desc.Description.iter().position(|&c| c == 0).unwrap_or(128);
+        let name = String::from_utf16_lossy(&desc.Description[..n]);
+        if name.trim().is_empty() {
+            continue;
+        }
+        let dedicated_vram_bytes = desc.DedicatedVideoMemory as u64;
+        let kind = classify_gpu_kind(luid, dedicated_vram_bytes, min_power_first, high_perf_first);
+        out.push(GpuAdapterInfo {
+            name,
+            vendor_id: desc.VendorId,
+            device_id: desc.DeviceId,
+            dedicated_vram_bytes,
+            kind,
+        });
+    }
+
+    Ok(out)
 }
 
 /// Hardware (non-software) adapters in DXGI order. The first is the one
@@ -235,8 +371,9 @@ impl fmt::Display for Candidate {
 }
 
 /// The routes to try, best first:
-/// 1. when no other GPU drives the display (single-GPU, MUX-wired, or a
-///    virtual display): desktop duplication on the listed adapter;
+/// 1. when no other GPU drives the display and it is on this process's GPU
+///    (single-GPU, MUX-wired, or a virtual display on the same GPU): desktop
+///    duplication on the listed adapter;
 /// 2. when another GPU drives the display (hybrid laptop):
 ///    a. desktop duplication in the media worker, started on the driving
 ///    GPU (and, in case Windows placed it elsewhere, with the other
@@ -245,9 +382,17 @@ impl fmt::Display for Candidate {
 ///    skipped with `with_worker` false (in the worker itself);
 ///    b. Windows.Graphics.Capture on the driving GPU (no copy between GPUs),
 ///    with desktop duplication on the listed adapter as fallback;
-/// 3. if `PENFLOW_PLACEMENT=worker` is set on a single-GPU / VDD setup,
-///    desktop duplication in the media worker on the listed adapter;
-/// 4. Windows.Graphics.Capture on the listed adapter (DWM copies each
+/// 3. when the display (virtual or directly wired) is listed on a GPU
+///    other than the one this process renders on (e.g. MttVDD or an external
+///    monitor on the dGPU while `penflow-gui` stays on the iGPU):
+///    a. desktop duplication in the media worker on the listed GPU (so
+///    hardware encoder MFTs like NVENC run natively on that GPU and release
+///    it as soon as the session stops); skipped with `with_worker` false;
+///    b. in-process desktop duplication on the listed adapter as fallback;
+/// 4. when the display is on this process's own GPU (single-GPU, laptop
+///    panel on iGPU, or VDD on the same GPU): desktop duplication on the
+///    listed adapter (or worker-only if `PENFLOW_PLACEMENT=worker` is set);
+/// 5. Windows.Graphics.Capture on the listed adapter (DWM copies each
 ///    frame across GPUs if it doesn't drive the display).
 ///
 /// `forced` keeps only one method (`PENFLOW_CAPTURE`, for testing);
@@ -267,6 +412,10 @@ pub fn candidates(
         .driving
         .as_ref()
         .filter(|d| d.luid != facts.listed.luid);
+    let other_process_gpu = facts
+        .process
+        .as_ref()
+        .is_some_and(|p| p.luid != facts.listed.luid);
     let worker_only = with_worker && worker_forced();
     let push_workers = |list: &mut Vec<Candidate>, target: &Gpu| {
         // Asking Windows which GPU "power saving" means doesn't work from
@@ -296,6 +445,17 @@ pub fn candidates(
             push_workers(&mut list, d);
         }
         list.push(here(CaptureMethod::Wgc, d));
+        list.push(here(CaptureMethod::Dda, &facts.listed));
+    } else if other_process_gpu {
+        // Virtual display or directly-wired monitor listed on a different GPU
+        // than this process (e.g. VDD/monitor on the dGPU while the GUI stays
+        // on the iGPU so the dGPU can sleep when idle). Run DDA + encode in a
+        // short-lived media worker on the listed GPU so hardware encoder MFTs
+        // (e.g. NVENC, which fails with 0x8000FFFF from an iGPU process) run
+        // natively and release the dGPU as soon as the session stops.
+        if with_worker {
+            push_workers(&mut list, &facts.listed);
+        }
         list.push(here(CaptureMethod::Dda, &facts.listed));
     } else {
         // Single-GPU, MUX-wired output, or VDD on our own GPU: DDA is fastest.
@@ -387,6 +547,15 @@ mod tests {
         }
     }
 
+    fn facts_on_process(display: &str, process: Gpu, listed: Gpu, driving: Option<Gpu>) -> Facts {
+        Facts {
+            display: display.into(),
+            process: Some(process),
+            listed,
+            driving,
+        }
+    }
+
     fn methods(list: &[Candidate]) -> Vec<(CaptureMethod, i64)> {
         list.iter()
             .filter(|c| c.placement == Placement::InProcess)
@@ -401,6 +570,36 @@ mod tests {
                 Placement::InProcess => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn classify_gpu_kind_prefers_distinct_dxgi_preferences_over_vram() {
+        // E.g. Ryzen APU with 2 GiB BIOS UMA carveout + 8 GiB dGPU.
+        assert_eq!(
+            classify_gpu_kind(1, 2 << 30, Some(1), Some(2)),
+            GpuKind::Integrated
+        );
+        assert_eq!(
+            classify_gpu_kind(2, 8 << 30, Some(1), Some(2)),
+            GpuKind::Discrete
+        );
+    }
+
+    #[test]
+    fn classify_gpu_kind_falls_back_to_vram_when_preferences_match() {
+        // Optimus pinned process or single-GPU host: both preferences point to LUID 2.
+        assert_eq!(
+            classify_gpu_kind(1, 128 << 20, Some(2), Some(2)),
+            GpuKind::Integrated
+        );
+        assert_eq!(
+            classify_gpu_kind(2, 8 << 30, Some(2), Some(2)),
+            GpuKind::Discrete
+        );
+        assert_eq!(
+            classify_gpu_kind(3, 1 << 30, Some(2), Some(2)),
+            GpuKind::Unknown
+        );
     }
 
     #[test]
@@ -498,6 +697,85 @@ mod tests {
             [(CaptureMethod::Dda, 1), (CaptureMethod::Wgc, 1)]
         );
         assert!(workers(&list).is_empty());
+    }
+
+    #[test]
+    fn virtual_display_on_dgpu_from_igpu_process_prefers_high_perf_worker() {
+        let vdd = facts_on_process("\\\\.\\DISPLAY_K", gpu(2, "iGPU"), gpu(1, "dGPU"), None);
+        let list = candidates(&vdd, None, true);
+        let summary: Vec<_> = list
+            .iter()
+            .map(|c| (c.placement, c.method, c.gpu.luid))
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                (
+                    Placement::Worker(GpuPreference::HighPerformance),
+                    CaptureMethod::Dda,
+                    1
+                ),
+                (
+                    Placement::Worker(GpuPreference::PowerSaving),
+                    CaptureMethod::Dda,
+                    1
+                ),
+                (Placement::InProcess, CaptureMethod::Dda, 1),
+                (Placement::InProcess, CaptureMethod::Wgc, 1),
+            ]
+        );
+        // Inside the worker itself, never spawn nested workers.
+        let in_worker = candidates(&vdd, None, false);
+        assert!(workers(&in_worker).is_empty());
+        assert_eq!(
+            methods(&in_worker),
+            [(CaptureMethod::Dda, 1), (CaptureMethod::Wgc, 1)]
+        );
+    }
+
+    #[test]
+    fn virtual_display_on_igpu_from_dgpu_process_prefers_power_saving_worker() {
+        let vdd = facts_on_process("\\\\.\\DISPLAY_L", gpu(1, "dGPU"), gpu(2, "iGPU"), None);
+        let list = candidates(&vdd, None, true);
+        assert_eq!(
+            workers(&list),
+            [GpuPreference::PowerSaving, GpuPreference::HighPerformance]
+        );
+        assert!(list.iter().all(|c| c.gpu.luid == 2));
+        assert_eq!(
+            methods(&list),
+            [(CaptureMethod::Dda, 2), (CaptureMethod::Wgc, 2)]
+        );
+    }
+
+    #[test]
+    fn direct_dgpu_monitor_from_igpu_process_prefers_high_perf_worker() {
+        let ext = facts_on_process(
+            "\\\\.\\DISPLAY_M",
+            gpu(2, "iGPU"),
+            gpu(1, "dGPU"),
+            Some(gpu(1, "dGPU")),
+        );
+        let list = candidates(&ext, None, true);
+        assert_eq!(
+            workers(&list),
+            [GpuPreference::HighPerformance, GpuPreference::PowerSaving]
+        );
+        assert_eq!(
+            methods(&list),
+            [(CaptureMethod::Dda, 1), (CaptureMethod::Wgc, 1)]
+        );
+    }
+
+    #[test]
+    fn virtual_display_on_same_igpu_as_process_runs_in_process() {
+        let vdd = facts_on_process("\\\\.\\DISPLAY_N", gpu(2, "iGPU"), gpu(2, "iGPU"), None);
+        let list = candidates(&vdd, None, true);
+        assert!(workers(&list).is_empty());
+        assert_eq!(
+            methods(&list),
+            [(CaptureMethod::Dda, 2), (CaptureMethod::Wgc, 2)]
+        );
     }
 
     #[test]

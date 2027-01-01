@@ -257,8 +257,9 @@ pub struct SessionConfig {
     /// resolution under `SDC_VIRTUAL_MODE_AWARE`. Never invoked on cloned
     /// physical monitors. `None` skips the override.
     pub vdd_target_resolution: Option<(u32, u32)>,
-    /// Optional callback that writes `vdd_settings.xml` with the final
-    /// resolved `(width, height)` right before the VDD PnP device is enabled.
+    /// Optional callback that writes `vdd_settings.xml` (resolved `(width, height)`
+    /// and configured GPU `friendlyname`) after any stale-enabled VDD is disabled
+    /// and right before the VDD PnP device is enabled.
     pub vdd_prepare_settings: Option<VddSettingsWriter>,
     /// Whether the Android HUD overlay should be enabled. Forwarded to
     /// the client via `MSG_CLIENT_CONFIG` immediately after the handshake.
@@ -320,7 +321,8 @@ impl std::fmt::Debug for InjectorFactory {
     }
 }
 
-/// Writes `vdd_settings.xml` for the resolved `(width, height)` before enabling the VDD.
+/// Writes `vdd_settings.xml` (resolved `(width, height)` and GPU `friendlyname`)
+/// after any stale VDD is disabled and before enabling the VDD.
 #[derive(Clone)]
 pub struct VddSettingsWriter(
     /// The writer callback.
@@ -714,32 +716,15 @@ impl Session {
         let cancel = vdd_cancel.clone();
         let (res_tx, res_rx) = tokio::sync::oneshot::channel();
         let handle = tokio::task::spawn_blocking(move || {
-            if cancel.load(Ordering::Acquire) {
-                return v;
+            if let Some(result) = prepare_and_enable_vdd(
+                &mut v,
+                &cancel,
+                prepare,
+                vdd_target_res,
+                snapshot_attached_monitor_keys,
+            ) {
+                let _ = res_tx.send(result);
             }
-            if let (Some(prepare), Some((w, h))) = (prepare, vdd_target_res) {
-                if let Err(e) = (prepare.0)(w, h) {
-                    let _ = res_tx.send(Err(SessionError::Io(std::io::Error::other(format!(
-                        "VDD settings update failed for {w}x{h}: {e}"
-                    )))));
-                    return v;
-                }
-            }
-            if cancel.load(Ordering::Acquire) {
-                return v;
-            }
-            if matches!(v.is_disabled(), Ok(false)) {
-                eprintln!(
-                    "[session] VDD '{}' ({}) is already enabled; running Disable-before-Enable cycle so updated vdd_settings.xml takes effect",
-                    v.friendly_name(),
-                    v.instance_id()
-                );
-            }
-            let enabled = snapshot_attached_monitor_keys().and_then(|baseline| {
-                v.enable()?;
-                Ok(baseline)
-            });
-            let _ = res_tx.send(enabled.map_err(SessionError::from));
             v
         });
         *vdd_in_flight = Some(handle);
@@ -2186,6 +2171,97 @@ impl Mapping {
     }
 }
 
+/// Minimal lifecycle surface over [`VddController`] so the disable → write XML
+/// → snapshot → enable reload sequence is directly unit-testable.
+trait VddLifecycle {
+    fn friendly_name(&self) -> &str;
+    fn instance_id(&self) -> &str;
+    fn is_disabled(&self) -> Result<bool, VddError>;
+    fn disable(&mut self) -> Result<(), VddError>;
+    fn enable(&mut self) -> Result<(), VddError>;
+}
+
+impl VddLifecycle for VddController {
+    fn friendly_name(&self) -> &str {
+        VddController::friendly_name(self)
+    }
+
+    fn instance_id(&self) -> &str {
+        VddController::instance_id(self)
+    }
+
+    fn is_disabled(&self) -> Result<bool, VddError> {
+        VddController::is_disabled(self)
+    }
+
+    fn disable(&mut self) -> Result<(), VddError> {
+        VddController::disable(self)
+    }
+
+    fn enable(&mut self) -> Result<(), VddError> {
+        VddController::enable(self)
+    }
+}
+
+/// Disable any stale-enabled VDD **before** rewriting `vdd_settings.xml`, then
+/// snapshot attached monitors and enable the device so MttVDD always reloads
+/// resolution and `<gpu><friendlyname>` cleanly on startup.
+///
+/// Returns `None` if `cancel` was signalled before completion.
+fn prepare_and_enable_vdd<V, Snapshot>(
+    v: &mut V,
+    cancel: &AtomicBool,
+    prepare: Option<VddSettingsWriter>,
+    vdd_target_res: Option<(u32, u32)>,
+    snapshot: Snapshot,
+) -> Option<Result<Vec<String>, SessionError>>
+where
+    V: VddLifecycle,
+    Snapshot: FnOnce() -> Result<Vec<String>, VddError>,
+{
+    if cancel.load(Ordering::Acquire) {
+        return None;
+    }
+    match v.is_disabled() {
+        Ok(false) => {
+            eprintln!(
+                "[session] VDD '{}' ({}) is already enabled; disabling before rewriting vdd_settings.xml so MttVDD reloads resolution and GPU friendlyname",
+                v.friendly_name(),
+                v.instance_id()
+            );
+            if let Err(e) = v.disable() {
+                return Some(Err(SessionError::from(e)));
+            }
+        }
+        Ok(true) => {}
+        Err(e) => {
+            eprintln!(
+                "[session] could not query VDD '{}' ({}) enabled state ({e}); proceeding with settings write and enable",
+                v.friendly_name(),
+                v.instance_id()
+            );
+        }
+    }
+    if cancel.load(Ordering::Acquire) {
+        return None;
+    }
+    if let (Some(prepare), Some((w, h))) = (prepare, vdd_target_res) {
+        if let Err(e) = (prepare.0)(w, h) {
+            return Some(Err(SessionError::Io(std::io::Error::other(format!(
+                "VDD settings update failed for {w}x{h}: {e}"
+            )))));
+        }
+    }
+    if cancel.load(Ordering::Acquire) {
+        return None;
+    }
+    let enabled = snapshot().and_then(|baseline| {
+        v.enable()?;
+        Ok(baseline)
+    });
+    Some(enabled.map_err(SessionError::from))
+}
+
 struct AbortOnDrop(tokio::task::JoinHandle<()>);
 
 impl Drop for AbortOnDrop {
@@ -3320,6 +3396,153 @@ mod tests {
         // Empty stub fallback must still resolve to the real primary monitor.
         let picked_stub = pick_target_physical_monitor(&[real], None, &stub);
         assert_eq!(picked_stub.device_name, r"\\.\DISPLAY1");
+    }
+
+    struct MockVdd {
+        disabled: bool,
+        events: Arc<StdMutex<Vec<&'static str>>>,
+        cancel_on_disable: Option<Arc<AtomicBool>>,
+    }
+
+    impl VddLifecycle for MockVdd {
+        fn friendly_name(&self) -> &str {
+            "Mock Virtual Display"
+        }
+
+        fn instance_id(&self) -> &str {
+            r"ROOT\DISPLAY\0000"
+        }
+
+        fn is_disabled(&self) -> Result<bool, VddError> {
+            self.events.lock().unwrap().push("is_disabled");
+            Ok(self.disabled)
+        }
+
+        fn disable(&mut self) -> Result<(), VddError> {
+            self.events.lock().unwrap().push("disable");
+            self.disabled = true;
+            if let Some(flag) = &self.cancel_on_disable {
+                flag.store(true, Ordering::Release);
+            }
+            Ok(())
+        }
+
+        fn enable(&mut self) -> Result<(), VddError> {
+            self.events.lock().unwrap().push("enable");
+            self.disabled = false;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn prepare_and_enable_vdd_disables_stale_vdd_before_rewriting_xml() {
+        let events = Arc::new(StdMutex::new(Vec::new()));
+        let mut vdd = MockVdd {
+            disabled: false,
+            events: events.clone(),
+            cancel_on_disable: None,
+        };
+        let cancel = AtomicBool::new(false);
+        let events_prepare = events.clone();
+        let prepare = Some(VddSettingsWriter(Arc::new(move |w, h| {
+            assert_eq!((w, h), (2880, 1800));
+            events_prepare.lock().unwrap().push("prepare");
+            Ok(())
+        })));
+        let events_snap = events.clone();
+        let res =
+            prepare_and_enable_vdd(&mut vdd, &cancel, prepare, Some((2880, 1800)), move || {
+                events_snap.lock().unwrap().push("snapshot");
+                Ok(vec![r"\\.\DISPLAY1".into()])
+            });
+        assert_eq!(res.unwrap().unwrap(), vec![r"\\.\DISPLAY1".to_string()]);
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec!["is_disabled", "disable", "prepare", "snapshot", "enable"]
+        );
+    }
+
+    #[test]
+    fn prepare_and_enable_vdd_skips_disable_when_already_disabled() {
+        let events = Arc::new(StdMutex::new(Vec::new()));
+        let mut vdd = MockVdd {
+            disabled: true,
+            events: events.clone(),
+            cancel_on_disable: None,
+        };
+        let cancel = AtomicBool::new(false);
+        let events_prepare = events.clone();
+        let prepare = Some(VddSettingsWriter(Arc::new(move |_, _| {
+            events_prepare.lock().unwrap().push("prepare");
+            Ok(())
+        })));
+        let events_snap = events.clone();
+        let res =
+            prepare_and_enable_vdd(&mut vdd, &cancel, prepare, Some((1920, 1200)), move || {
+                events_snap.lock().unwrap().push("snapshot");
+                Ok(Vec::new())
+            });
+        assert!(res.unwrap().is_ok());
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec!["is_disabled", "prepare", "snapshot", "enable"]
+        );
+    }
+
+    #[test]
+    fn prepare_and_enable_vdd_aborts_before_enable_when_prepare_fails() {
+        let events = Arc::new(StdMutex::new(Vec::new()));
+        let mut vdd = MockVdd {
+            disabled: false,
+            events: events.clone(),
+            cancel_on_disable: None,
+        };
+        let cancel = AtomicBool::new(false);
+        let events_prepare = events.clone();
+        let prepare = Some(VddSettingsWriter(Arc::new(move |_, _| {
+            events_prepare.lock().unwrap().push("prepare");
+            Err("disk full".into())
+        })));
+        let events_snap = events.clone();
+        let res =
+            prepare_and_enable_vdd(&mut vdd, &cancel, prepare, Some((2880, 1800)), move || {
+                events_snap.lock().unwrap().push("snapshot");
+                Ok(Vec::new())
+            });
+        assert!(matches!(res, Some(Err(SessionError::Io(_)))));
+        assert!(
+            vdd.disabled,
+            "stale VDD should remain disabled on XML error"
+        );
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec!["is_disabled", "disable", "prepare"]
+        );
+    }
+
+    #[test]
+    fn prepare_and_enable_vdd_stops_after_disable_if_cancelled() {
+        let events = Arc::new(StdMutex::new(Vec::new()));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut vdd = MockVdd {
+            disabled: false,
+            events: events.clone(),
+            cancel_on_disable: Some(cancel.clone()),
+        };
+        let events_prepare = events.clone();
+        let prepare = Some(VddSettingsWriter(Arc::new(move |_, _| {
+            events_prepare.lock().unwrap().push("prepare");
+            Ok(())
+        })));
+        let events_snap = events.clone();
+        let res =
+            prepare_and_enable_vdd(&mut vdd, &cancel, prepare, Some((2880, 1800)), move || {
+                events_snap.lock().unwrap().push("snapshot");
+                Ok(Vec::new())
+            });
+        assert!(res.is_none());
+        assert!(vdd.disabled);
+        assert_eq!(*events.lock().unwrap(), vec!["is_disabled", "disable"]);
     }
 
     /// A closed packet queue (engine stopped or died) must end the video

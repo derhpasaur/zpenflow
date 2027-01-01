@@ -87,7 +87,9 @@
     --pf-slider-rail-bg: #c4c4c4;
 }
 
-html, body, #root {
+html,
+body,
+#root {
     margin: 0;
     padding: 0;
     background: var(--pf-window-bg);
@@ -95,9 +97,7 @@ html, body, #root {
     height: 100%;
     overflow: hidden;
     user-select: none;
-    font-family:
-        "Segoe UI Variable Display", "Segoe UI Variable", "Segoe UI",
-        system-ui, sans-serif;
+    font-family: "Segoe UI Variable Display", "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
 }
 
 /* Scope brand-tinted macro row states to FluentProvider where

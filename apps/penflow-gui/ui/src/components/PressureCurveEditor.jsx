@@ -23,10 +23,7 @@ export default function PressureCurveEditor({ curve, onChange, onPreview, t }) {
     const spanY = Math.max(0, curve.output_max - curve.output_min);
 
     const hasDeadzone =
-        curve.input_min > 0 ||
-        curve.input_max < 1 ||
-        curve.output_min > 0 ||
-        curve.output_max < 1;
+        curve.input_min > 0 || curve.input_max < 1 || curve.output_min > 0 || curve.output_max < 1;
 
     const deadzonePath = useMemo(() => {
         if (!hasDeadzone) return "";
@@ -116,9 +113,7 @@ export default function PressureCurveEditor({ curve, onChange, onPreview, t }) {
             }
 
             const nx = Math.min(1, Math.max(0, (graphX - curve.input_min) / spanX));
-            const ny = spanY > 0.001
-                ? Math.min(1, Math.max(0, (graphY - curve.output_min) / spanY))
-                : 0;
+            const ny = spanY > 0.001 ? Math.min(1, Math.max(0, (graphY - curve.output_min) / spanY)) : 0;
             const next =
                 target === "h1"
                     ? { ...curve, x1: Number(nx.toFixed(3)), y1: Number(ny.toFixed(3)) }
@@ -142,7 +137,10 @@ export default function PressureCurveEditor({ curve, onChange, onPreview, t }) {
         if (target === "p0") {
             const maxInMin = Math.max(0, Number((curve.input_max - 0.01).toFixed(2)));
             const input_min = Math.min(maxInMin, Math.max(0, Number((curve.input_min + dx).toFixed(2))));
-            const output_min = Math.min(curve.output_max, Math.max(0, Number((curve.output_min + dy).toFixed(2))));
+            const output_min = Math.min(
+                curve.output_max,
+                Math.max(0, Number((curve.output_min + dy).toFixed(2))),
+            );
             commitCurve({ ...curve, input_min, output_min });
             return;
         }
@@ -150,7 +148,10 @@ export default function PressureCurveEditor({ curve, onChange, onPreview, t }) {
         if (target === "p3") {
             const minInMax = Math.min(1, Number((curve.input_min + 0.01).toFixed(2)));
             const input_max = Math.min(1, Math.max(minInMax, Number((curve.input_max + dx).toFixed(2))));
-            const output_max = Math.min(1, Math.max(curve.output_min, Number((curve.output_max + dy).toFixed(2))));
+            const output_max = Math.min(
+                1,
+                Math.max(curve.output_min, Number((curve.output_max + dy).toFixed(2))),
+            );
             commitCurve({ ...curve, input_max, output_max });
             return;
         }
@@ -168,7 +169,9 @@ export default function PressureCurveEditor({ curve, onChange, onPreview, t }) {
     const pct = (v) => `${Math.round(v * 100)}%`;
 
     return (
-        <div style={{ display: "flex", flexDirection: "column", alignItems: "center", padding: "12px 0 10px" }}>
+        <div
+            style={{ display: "flex", flexDirection: "column", alignItems: "center", padding: "12px 0 10px" }}
+        >
             <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
                 <div
                     style={{
@@ -227,11 +230,7 @@ export default function PressureCurveEditor({ curve, onChange, onPreview, t }) {
                     <g clipPath={`url(#${innerClipId})`}>
                         {/* Deadzone shaded region (single evenodd path prevents corner double-shading) */}
                         {hasDeadzone && (
-                            <path
-                                d={deadzonePath}
-                                fill="var(--pf-curve-deadzone)"
-                                fillRule="evenodd"
-                            />
+                            <path d={deadzonePath} fill="var(--pf-curve-deadzone)" fillRule="evenodd" />
                         )}
                         {/* 4x4 grid */}
                         {[0.25, 0.5, 0.75].map((g) => (
@@ -347,14 +346,46 @@ export default function PressureCurveEditor({ curve, onChange, onPreview, t }) {
                         />
                     )}
                     {/* Tangent lines */}
-                    <line x1={p0.x} y1={p0.y} x2={h1.x} y2={h1.y} stroke="var(--pf-curve-tangent)" strokeWidth="1.2" />
-                    <line x1={p3.x} y1={p3.y} x2={h2.x} y2={h2.y} stroke="var(--pf-curve-tangent)" strokeWidth="1.2" />
+                    <line
+                        x1={p0.x}
+                        y1={p0.y}
+                        x2={h1.x}
+                        y2={h1.y}
+                        stroke="var(--pf-curve-tangent)"
+                        strokeWidth="1.2"
+                    />
+                    <line
+                        x1={p3.x}
+                        y1={p3.y}
+                        x2={h2.x}
+                        y2={h2.y}
+                        stroke="var(--pf-curve-tangent)"
+                        strokeWidth="1.2"
+                    />
                     {/* Active Bézier response curve */}
-                    <path d={activePath} fill="none" stroke={tokens.colorBrandStroke1} strokeWidth="2.5" strokeLinecap="round" />
+                    <path
+                        d={activePath}
+                        fill="none"
+                        stroke={tokens.colorBrandStroke1}
+                        strokeWidth="2.5"
+                        strokeLinecap="round"
+                    />
                     {/* Draggable endpoint handles (input deadzone / saturation & output min / max) */}
                     {[
-                        { id: "p0", pt: p0, nx: curve.input_min, ny: curve.output_min, label: t("curveStartPoint") },
-                        { id: "p3", pt: p3, nx: curve.input_max, ny: curve.output_max, label: t("curveEndPoint") },
+                        {
+                            id: "p0",
+                            pt: p0,
+                            nx: curve.input_min,
+                            ny: curve.output_min,
+                            label: t("curveStartPoint"),
+                        },
+                        {
+                            id: "p3",
+                            pt: p3,
+                            nx: curve.input_max,
+                            ny: curve.output_max,
+                            label: t("curveEndPoint"),
+                        },
                     ].map(({ id, pt, nx, ny, label }) => (
                         <circle
                             key={id}
@@ -431,7 +462,9 @@ export default function PressureCurveEditor({ curve, onChange, onPreview, t }) {
                 }}
             >
                 <span>{t("curveInputRange", { min: pct(curve.input_min), max: pct(curve.input_max) })}</span>
-                <span>{t("curveOutputRange", { min: pct(curve.output_min), max: pct(curve.output_max) })}</span>
+                <span>
+                    {t("curveOutputRange", { min: pct(curve.output_min), max: pct(curve.output_max) })}
+                </span>
             </div>
         </div>
     );

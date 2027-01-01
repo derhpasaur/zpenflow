@@ -61,9 +61,7 @@ describe("HomePage", () => {
 
         expect(screen.getByText(tEn("heroConnected"))).toBeInTheDocument();
         expect(
-            screen.getByText(
-                `2880×1800 · 192.168.1.25:5000 · ${tEn("penVia", { pen: "VMulti" })}`,
-            ),
+            screen.getByText(`2880×1800 · 192.168.1.25:5000 · ${tEn("penVia", { pen: "VMulti" })}`),
         ).toBeInTheDocument();
         expect(screen.getByText("2560×1600 · 120 fps")).toBeInTheDocument();
         expect(screen.getByText("HEVC · 30 Mbps")).toBeInTheDocument();
@@ -75,9 +73,7 @@ describe("HomePage", () => {
     });
 
     it("renders Resume when stopped, hides action buttons while preparing, and disables actions while busy", () => {
-        const { unmount } = renderWithFluent(
-            <HomeHarnessWrapper status={{ state: "stopped" }} />,
-        );
+        const { unmount } = renderWithFluent(<HomeHarnessWrapper status={{ state: "stopped" }} />);
         expect(screen.getByRole("button", { name: tEn("resume") })).toBeEnabled();
         expect(screen.queryByRole("button", { name: tEn("reconnect") })).not.toBeInTheDocument();
         unmount();

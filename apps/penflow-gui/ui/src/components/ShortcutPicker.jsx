@@ -18,14 +18,7 @@ import {
     eventToPenflowKey,
 } from "../lib/helpers.js";
 
-function ShortcutRecordButton({
-    onCapture,
-    onCapturingChange,
-    onLiveKeysChange,
-    onEscapeCancel,
-    t,
-    styles,
-}) {
+function ShortcutRecordButton({ onCapture, onCapturingChange, onLiveKeysChange, onEscapeCancel, t, styles }) {
     const [capturing, setCapturing] = useState(false);
     const pressedCodesRef = useRef(new Set());
     const heldModsRef = useRef(new Set());
@@ -45,10 +38,13 @@ function ShortcutRecordButton({
         setCapturingState(false);
     }, [onLiveKeysChange, setCapturingState]);
 
-    useEffect(() => () => {
-        onLiveKeysChange?.([]);
-        onCapturingChange?.(false);
-    }, [onCapturingChange, onLiveKeysChange]);
+    useEffect(
+        () => () => {
+            onLiveKeysChange?.([]);
+            onCapturingChange?.(false);
+        },
+        [onCapturingChange, onLiveKeysChange],
+    );
 
     const start = () => {
         pressedCodesRef.current.clear();
@@ -57,8 +53,7 @@ function ShortcutRecordButton({
         setCapturingState(true);
     };
 
-    const orderedHeldMods = (modSet) =>
-        MODIFIER_TOKENS.filter((tok) => modSet.has(tok));
+    const orderedHeldMods = (modSet) => MODIFIER_TOKENS.filter((tok) => modSet.has(tok));
 
     const onKeyDown = (e) => {
         e.preventDefault();
@@ -158,8 +153,7 @@ function ShortcutPickerDialogContent({
         ],
         [t],
     );
-    const activeCatLabel =
-        (categoryOptions.find((c) => c.id === activeCat) ?? categoryOptions[0]).label;
+    const activeCatLabel = (categoryOptions.find((c) => c.id === activeCat) ?? categoryOptions[0]).label;
 
     const filteredGroups = useMemo(() => {
         const q = query.trim().toLowerCase();
@@ -168,12 +162,12 @@ function ShortcutPickerDialogContent({
                 ...g,
                 items: q
                     ? g.items.filter(
-                        (item) =>
-                            item.token.toLowerCase().includes(q) ||
-                            item.label.toLowerCase().includes(q) ||
-                            (item.desc && item.desc.toLowerCase().includes(q)) ||
-                            (item.search && item.search.toLowerCase().includes(q)),
-                    )
+                          (item) =>
+                              item.token.toLowerCase().includes(q) ||
+                              item.label.toLowerCase().includes(q) ||
+                              (item.desc && item.desc.toLowerCase().includes(q)) ||
+                              (item.search && item.search.toLowerCase().includes(q)),
+                      )
                     : g.items,
             }))
             .filter((g) => g.items.length > 0);
@@ -185,9 +179,7 @@ function ShortcutPickerDialogContent({
                 {liveKeys.map((tok, i) => (
                     <React.Fragment key={tok}>
                         {i > 0 && <span className={styles.shortcutPlaceholder}>+</span>}
-                        <span className={mergeClasses(styles.keycap, styles.keycapLive)}>
-                            {tok}
-                        </span>
+                        <span className={mergeClasses(styles.keycap, styles.keycapLive)}>{tok}</span>
                     </React.Fragment>
                 ))}
                 <span className={styles.shortcutPlaceholder}>+ …</span>
@@ -282,7 +274,9 @@ function ShortcutPickerDialogContent({
                             onOptionSelect={(_, d) => setActiveCat(d.optionValue)}
                         >
                             {categoryOptions.map((c) => (
-                                <Option key={c.id} value={c.id}>{c.label}</Option>
+                                <Option key={c.id} value={c.id}>
+                                    {c.label}
+                                </Option>
                             ))}
                         </Dropdown>
                     </div>
@@ -310,9 +304,13 @@ function ShortcutPickerDialogContent({
                                                     )}
                                                     onClick={() => toggleKey(item.token)}
                                                 >
-                                                    <span className={styles.keyOptionToken}>{item.label}</span>
+                                                    <span className={styles.keyOptionToken}>
+                                                        {item.label}
+                                                    </span>
                                                     {item.desc && (
-                                                        <span className={styles.keyOptionDesc}>{item.desc}</span>
+                                                        <span className={styles.keyOptionDesc}>
+                                                            {item.desc}
+                                                        </span>
                                                     )}
                                                 </button>
                                             );
@@ -335,10 +333,7 @@ function ShortcutPickerDialogContent({
                                     type="button"
                                     aria-pressed={active}
                                     title={m.desc}
-                                    className={mergeClasses(
-                                        styles.modToggle,
-                                        active && styles.modToggleOn,
-                                    )}
+                                    className={mergeClasses(styles.modToggle, active && styles.modToggleOn)}
                                     onClick={() => toggleModifier(m.token)}
                                 >
                                     {m.label}
@@ -352,14 +347,7 @@ function ShortcutPickerDialogContent({
     );
 }
 
-export function ShortcutPickerButton({
-    keys = [],
-    onChange,
-    open,
-    onOpenChange,
-    t,
-    styles,
-}) {
+export function ShortcutPickerButton({ keys = [], onChange, open, onOpenChange, t, styles }) {
     const [internalOpen, setInternalOpen] = useState(false);
     const isRecordingRef = useRef(false);
     const escapeHandledRef = useRef(false);
@@ -368,12 +356,15 @@ export function ShortcutPickerButton({
     const isControlled = open !== undefined;
     const isOpen = isControlled ? open : internalOpen;
 
-    useEffect(() => () => {
-        if (escapeTimerRef.current !== null) {
-            clearTimeout(escapeTimerRef.current);
-            escapeTimerRef.current = null;
-        }
-    }, []);
+    useEffect(
+        () => () => {
+            if (escapeTimerRef.current !== null) {
+                clearTimeout(escapeTimerRef.current);
+                escapeTimerRef.current = null;
+            }
+        },
+        [],
+    );
 
     const setIsOpen = useCallback(
         (next) => {
@@ -441,25 +432,20 @@ export function ShortcutPickerButton({
         emitCombo(selectedMods, nextKeys);
     };
 
-    const orderedDisplayTokens = [
-        ...MODIFIER_TOKENS.filter((tok) => selectedMods.has(tok)),
-        ...selectedKeys,
-    ];
+    const orderedDisplayTokens = [...MODIFIER_TOKENS.filter((tok) => selectedMods.has(tok)), ...selectedKeys];
 
-    const triggerSummary = orderedDisplayTokens.length === 0 ? (
-        <span className={styles.shortcutPlaceholder}>{t("setKey")}</span>
-    ) : (
-        <span>{orderedDisplayTokens.join(" + ")}</span>
-    );
+    const triggerSummary =
+        orderedDisplayTokens.length === 0 ? (
+            <span className={styles.shortcutPlaceholder}>{t("setKey")}</span>
+        ) : (
+            <span>{orderedDisplayTokens.join(" + ")}</span>
+        );
 
     return (
         <div className={styles.shortcutInlineWrap}>
             <button
                 type="button"
-                className={mergeClasses(
-                    styles.shortcutTriggerBtn,
-                    isOpen && styles.keyCaptureActive,
-                )}
+                className={mergeClasses(styles.shortcutTriggerBtn, isOpen && styles.keyCaptureActive)}
                 onClick={() => setIsOpen(true)}
             >
                 {triggerSummary}

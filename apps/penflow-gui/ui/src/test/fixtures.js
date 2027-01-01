@@ -4,6 +4,7 @@ export function makeSettings(overrides = {}) {
     return {
         topology: "extend",
         target_monitor: null,
+        vdd_gpu: null,
         vdd_resolution: { width: 2880, height: 1800 },
         duplicate_resolution: { mode: "match_extend" },
         fps: 60,
@@ -25,6 +26,25 @@ export function makeSettings(overrides = {}) {
         },
         ...overrides,
     };
+}
+
+export function makeGpuAdapters() {
+    return [
+        {
+            name: "Intel(R) UHD Graphics",
+            vendor_id: 0x8086,
+            device_id: 0x46a6,
+            dedicated_vram_bytes: 128 * 1024 * 1024,
+            kind: "integrated",
+        },
+        {
+            name: "NVIDIA GeForce RTX 4060 Laptop GPU",
+            vendor_id: 0x10de,
+            device_id: 0x28e0,
+            dedicated_vram_bytes: 8 * 1024 * 1024 * 1024,
+            kind: "discrete",
+        },
+    ];
 }
 
 export function makeMonitors() {

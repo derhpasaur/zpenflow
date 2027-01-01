@@ -10,7 +10,7 @@ import { listen } from "@tauri-apps/api/event";
 import App from "./App.jsx";
 import { translator } from "./lib/i18n.js";
 import { renderWithFluent } from "./test/testUtils.jsx";
-import { makeSettings, makeMonitors, createDeferred } from "./test/fixtures.js";
+import { makeSettings, makeMonitors, makeGpuAdapters, createDeferred } from "./test/fixtures.js";
 
 const tEn = translator("en");
 
@@ -29,6 +29,7 @@ function setupTauriMock(options = {}) {
         is_vmulti_installed: () => vmultiInstalled,
         vmulti_other_driver: () => options.vmultiOther ?? "",
         list_monitors: () => options.monitors ?? makeMonitors(),
+        list_gpu_adapters: () => options.gpuAdapters ?? makeGpuAdapters(),
         save_settings: () => undefined,
         set_topology: () => undefined,
         start_service: () => undefined,
@@ -103,9 +104,7 @@ describe("App integration", () => {
         renderWithFluent(<App onThemeChange={onThemeChange} />);
 
         expect(await screen.findByText(tEn("errorTitle"))).toBeInTheDocument();
-        expect(
-            screen.getByText(tEn("loadFailed", { error: "Error: config corrupted" })),
-        ).toBeInTheDocument();
+        expect(screen.getByText(tEn("loadFailed", { error: "Error: config corrupted" }))).toBeInTheDocument();
 
         await user.click(screen.getByRole("button", { name: tEn("retry") }));
 
@@ -139,19 +138,13 @@ describe("App integration", () => {
         });
 
         expect(await screen.findByRole("heading", { name: tEn("navHome") })).toBeInTheDocument();
-        expect(screen.getByRole("radio", { name: tEn("extend") })).toHaveAttribute(
-            "aria-checked",
-            "true",
-        );
+        expect(screen.getByRole("radio", { name: tEn("extend") })).toHaveAttribute("aria-checked", "true");
 
         // Post-load event updates topology live without triggering save_settings.
         await act(async () => {
             tauri.emit("settings-changed", { topology: "pen_only" });
         });
-        expect(screen.getByRole("radio", { name: tEn("penOnly") })).toHaveAttribute(
-            "aria-checked",
-            "true",
-        );
+        expect(screen.getByRole("radio", { name: tEn("penOnly") })).toHaveAttribute("aria-checked", "true");
         expect(invokeCallsFor("save_settings")).toHaveLength(0);
     });
 
@@ -206,21 +199,13 @@ describe("App integration", () => {
 
         await user.click(screen.getByRole("radio", { name: tEn("duplicate") }));
         await waitFor(() => {
-            expect(invokeCallsFor("set_topology")).toEqual([
-                ["set_topology", { mode: "duplicate" }],
-            ]);
+            expect(invokeCallsFor("set_topology")).toEqual([["set_topology", { mode: "duplicate" }]]);
         });
-        expect(screen.getByRole("radio", { name: tEn("duplicate") })).toHaveAttribute(
-            "aria-checked",
-            "true",
-        );
+        expect(screen.getByRole("radio", { name: tEn("duplicate") })).toHaveAttribute("aria-checked", "true");
 
         await user.click(screen.getByRole("radio", { name: tEn("penOnly") }));
         expect(await screen.findByRole("alert")).toHaveTextContent("Win+P unavailable");
-        expect(screen.getByRole("radio", { name: tEn("duplicate") })).toHaveAttribute(
-            "aria-checked",
-            "true",
-        );
+        expect(screen.getByRole("radio", { name: tEn("duplicate") })).toHaveAttribute("aria-checked", "true");
         expect(invokeCallsFor("save_settings")).toHaveLength(0);
     });
 
@@ -314,6 +299,75 @@ describe("App integration", () => {
         });
 
         expect(screen.getByText(tEn("sessionDirtyBanner"))).toBeInTheDocument();
+    });
+
+    it("shows the dirty bar when changing Extend display GPU in Extend mode, but not in Duplicate mode", async () => {
+        const user = userEvent.setup();
+        const connectedStatus = {
+            state: "connected",
+            device_width: 2880,
+            device_height: 1800,
+            peer: "192.168.1.10:5000",
+            pen: "VMulti",
+        };
+
+        setupTauriMock({
+            status: connectedStatus,
+            settings: { topology: "extend", vdd_gpu: null },
+        });
+
+        renderWithFluent(<App />);
+        await screen.findByRole("heading", { name: tEn("navHome") });
+
+        await user.click(screen.getByRole("button", { name: tEn("navSystem") }));
+        await screen.findByRole("heading", { name: tEn("navSystem") });
+
+        await user.click(screen.getByRole("combobox", { name: tEn("vddGpu") }));
+        await user.click(
+            screen.getByRole("option", {
+                name: `Intel(R) UHD Graphics (${tEn("gpuIntegratedTag")})`,
+            }),
+        );
+
+        expect(await screen.findByText(tEn("sessionDirtyBanner"))).toBeInTheDocument();
+        expect(invokeCallsFor("save_settings")).toHaveLength(1);
+        expect(invokeCallsFor("save_settings")[0][1].new.vdd_gpu).toBe("Intel(R) UHD Graphics");
+    });
+
+    it("does not trigger a spurious dirty bar when switching between Extend and Duplicate with a saved GPU", async () => {
+        const user = userEvent.setup();
+        const connectedStatus = {
+            state: "connected",
+            device_width: 2880,
+            device_height: 1800,
+            peer: "192.168.1.10:5000",
+            pen: "VMulti",
+        };
+
+        setupTauriMock({
+            status: connectedStatus,
+            settings: { topology: "extend", vdd_gpu: "Intel(R) UHD Graphics" },
+        });
+
+        renderWithFluent(<App />);
+        await screen.findByRole("heading", { name: tEn("navHome") });
+
+        await user.click(screen.getByRole("radio", { name: tEn("duplicate") }));
+        await waitFor(() => {
+            expect(invokeCallsFor("set_topology")).toEqual([["set_topology", { mode: "duplicate" }]]);
+        });
+        expect(screen.queryByText(tEn("sessionDirtyBanner"))).not.toBeInTheDocument();
+
+        // Changing GPU while connected in Duplicate saves quietly with no dirty bar.
+        await user.click(screen.getByRole("button", { name: tEn("navSystem") }));
+        await screen.findByRole("heading", { name: tEn("navSystem") });
+        await user.click(screen.getByRole("combobox", { name: tEn("vddGpu") }));
+        await user.click(screen.getByRole("option", { name: tEn("vddGpuAuto") }));
+
+        await waitFor(() => {
+            expect(invokeCallsFor("save_settings")).toHaveLength(1);
+        });
+        expect(screen.queryByText(tEn("sessionDirtyBanner"))).not.toBeInTheDocument();
     });
 
     it("flushes pending unsaved edits before starting the service on Resume", async () => {

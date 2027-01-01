@@ -201,11 +201,13 @@ impl Service {
                 // A previous `stop()` cancelled/aborted the task, but it has not
                 // finished unwinding yet; refuse to spawn a duplicate loop.
                 drop(inner);
-                let msg =
-                    "previous session is still stopping; please wait a moment and try again"
-                        .to_string();
+                let msg = "previous session is still stopping; please wait a moment and try again"
+                    .to_string();
                 eprintln!("[service] start refused: {msg}");
-                self.emit(ServiceState::Error { message: msg.clone() }).await;
+                self.emit(ServiceState::Error {
+                    message: msg.clone(),
+                })
+                .await;
                 return Err(msg);
             }
             return Ok(());
@@ -263,7 +265,10 @@ impl Service {
                     let msg = "service stop timed out while previous session is still tearing down"
                         .to_string();
                     eprintln!("[service] {msg}");
-                    self.emit(ServiceState::Error { message: msg.clone() }).await;
+                    self.emit(ServiceState::Error {
+                        message: msg.clone(),
+                    })
+                    .await;
                     return Err(msg);
                 }
             }
@@ -495,7 +500,9 @@ impl Service {
             let mut failure: Option<String> = None;
             let mut session_task = tokio::spawn(async move {
                 let session = Session::new(cfg);
-                session.run(current, Some(tx), Some(session_finish_rx)).await
+                session
+                    .run(current, Some(tx), Some(session_finish_rx))
+                    .await
             });
             let session_result = tokio::select! {
                 r = &mut session_task => Some(r),
@@ -747,8 +754,14 @@ fn build_session_config(
             let mut adjusted = base.clone();
             adjusted.vdd_resolution.width = w;
             adjusted.vdd_resolution.height = h;
-            write_installed_vdd_settings(&adjusted)
-                .map(|()| eprintln!("[service] VDD settings updated: {w}x{h}"))
+            let resolved_gpu = settings::resolve_installed_vdd_gpu(adjusted.vdd_gpu.as_deref());
+            write_installed_vdd_settings(&adjusted, resolved_gpu.as_deref())
+                .map(|()| {
+                    eprintln!(
+                        "[service] VDD settings updated: {w}x{h} (gpu={})",
+                        resolved_gpu.as_deref().unwrap_or("default")
+                    );
+                })
                 .map_err(|e| e.to_string())
         }))
     });
@@ -1026,7 +1039,10 @@ mod tests {
             .await
             .expect_err("start must refuse while previous task is still tearing down");
         assert!(err.contains("still stopping"));
-        assert!(matches!(svc.current_state().await, ServiceState::Error { .. }));
+        assert!(matches!(
+            svc.current_state().await,
+            ServiceState::Error { .. }
+        ));
         let _ = release_tx.send(());
         svc.stop().await.expect("stop should finish after release");
     }

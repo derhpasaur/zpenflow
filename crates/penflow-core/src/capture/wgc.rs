@@ -330,7 +330,7 @@ mod tests {
     #[test]
     #[ignore = "requires a desktop session with a GPU; GitHub windows-latest VM has no GPU"]
     fn wgc_delivers_a_frame_of_the_display_size() {
-        let _g = crate::test_lock::DDA_LOCK.lock().unwrap();
+        let _g = crate::test_lock::lock_dda();
         assert!(WgcCapturer::is_supported());
         let factory = crate::d3d11::create_dxgi_factory().expect("factory");
         let mon = monitors::enumerate(&factory)
@@ -338,8 +338,12 @@ mod tests {
             .into_iter()
             .find(|m| m.attached_to_desktop && !m.adapter_is_software)
             .expect("attached output");
-        let adapter = mon.open_adapter(&factory).expect("adapter");
-        let ctx = D3d11Context::create_on_adapter(adapter).expect("d3d11");
+        let ctx = if crate::d3d11::selected_test_gpu(&factory).is_some() {
+            D3d11Context::create_for_test()
+        } else {
+            let adapter = mon.open_adapter(&factory).expect("adapter");
+            D3d11Context::create_on_adapter(adapter).expect("d3d11")
+        };
         let mut cap = WgcCapturer::new(&ctx, mon).expect("WGC capturer");
         let frame = cap
             .acquire_frame(Duration::from_secs(2))

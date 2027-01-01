@@ -9,18 +9,20 @@
   Not part of the build: Vite bundles index.html only.
 -->
 <html lang="en">
-<head>
-    <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Penflow preview</title>
-    <style>
-        /* Stands in for the dark Mica backdrop of the real window. */
-        html { background: #202020; }
-    </style>
-</head>
-<body>
-    <div id="root"></div>
-    <script type="module" src="/preview/mock.js"></script>
-    <script type="module" src="/src/main.jsx"></script>
-</body>
+    <head>
+        <meta charset="utf-8" />
+        <meta name="viewport" content="width=device-width, initial-scale=1" />
+        <title>Penflow preview</title>
+        <style>
+            /* Stands in for the dark Mica backdrop of the real window. */
+            html {
+                background: #202020;
+            }
+        </style>
+    </head>
+    <body>
+        <div id="root"></div>
+        <script type="module" src="/preview/mock.js"></script>
+        <script type="module" src="/src/main.jsx"></script>
+    </body>
 </html>

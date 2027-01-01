@@ -269,6 +269,7 @@ export const useStyles = makeStyles({
     dropdown: { minWidth: "160px" },
     dropdownCompact: { minWidth: "136px" },
     resDropdown: { minWidth: "200px" },
+    gpuDropdown: { minWidth: "240px", maxWidth: "340px" },
     spin: { width: "96px" },
     times: { color: tokens.colorNeutralForeground3 },
     slider: { width: "200px" },

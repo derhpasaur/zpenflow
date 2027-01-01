@@ -44,15 +44,19 @@ pub mod pipeline;
 
 pub use error::{EngineError, EngineResult};
 
+#[cfg(windows)]
+pub use route::{list_gpu_adapters, GpuAdapterInfo, GpuKind};
+
 #[doc(hidden)]
 #[cfg(test)]
 pub mod test_lock {
-    //! DXGI Output Duplication is a process-wide singleton (per output).
-    //! Tests that hold DDA (capture/dxgi, pipeline, lib::engine_round_trip)
-    //! must serialise on this mutex or they race and the second one to start
-    //! gets `E_INVALIDARG` from `DuplicateOutput1`.
-    use std::sync::Mutex;
+    use std::sync::{Mutex, MutexGuard};
     pub static DDA_LOCK: Mutex<()> = Mutex::new(());
+
+    /// Acquire `DDA_LOCK`, recovering if an earlier test panicked while holding it.
+    pub fn lock_dda() -> MutexGuard<'static, ()> {
+        DDA_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
 }
 
 #[cfg(windows)]
@@ -118,6 +122,11 @@ impl Engine {
     pub fn list_monitors() -> EngineResult<Vec<MonitorInfo>> {
         let factory = create_dxgi_factory()?;
         monitors::enumerate(&factory)
+    }
+
+    /// Enumerate hardware GPU adapters without waking a sleeping discrete GPU.
+    pub fn list_gpu_adapters() -> EngineResult<Vec<GpuAdapterInfo>> {
+        route::list_gpu_adapters()
     }
 
     /// Start an [`EngineBuilder`] for the chosen monitor. Build with
@@ -723,7 +732,7 @@ mod tests {
     #[ignore = "requires real D3D11 + NVENC; GitHub windows-latest VM has no GPU"]
     fn engine_round_trip() {
         use super::*;
-        let _g = crate::test_lock::DDA_LOCK.lock().unwrap();
+        let _g = crate::test_lock::lock_dda();
         let mons = Engine::list_monitors().expect("list_monitors");
         let mon = mons
             .into_iter()

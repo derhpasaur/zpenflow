@@ -621,6 +621,61 @@ mod tests {
     use super::*;
     use crate::d3d11::create_dxgi_factory;
 
+    fn open_test_dda_capturer() -> Option<DxgiCapturer> {
+        if std::env::var("PENFLOW_SKIP_DDA_TESTS").is_ok_and(|v| v == "1")
+            || crate::route::forced_method() == Some(crate::route::CaptureMethod::Wgc)
+        {
+            eprintln!("[dxgi-test] skipping DDA test (disabled by env)");
+            return None;
+        }
+
+        let factory = create_dxgi_factory().expect("factory");
+        let mons = monitors::enumerate(&factory).expect("enumerate");
+        let target_gpu = crate::d3d11::selected_test_gpu(&factory);
+
+        let mon = mons.into_iter().find(|m| {
+            m.attached_to_desktop
+                && !m.adapter_is_software
+                && target_gpu
+                    .as_ref()
+                    .map_or(true, |g| m.adapter_luid == g.luid)
+        });
+
+        let Some(mon) = mon else {
+            eprintln!(
+                "[dxgi-test] skipping: no attached display on selected GPU ({:?})",
+                target_gpu.map(|g| g.name)
+            );
+            return None;
+        };
+
+        let facts = crate::route::Facts::gather(&factory, &mon);
+        if facts
+            .driving
+            .as_ref()
+            .is_some_and(|d| d.luid != facts.listed.luid)
+        {
+            eprintln!(
+                "[dxgi-test] skipping: {} is listed under {} but driven by {} (hybrid GPU)",
+                mon.device_name,
+                facts.listed.name,
+                facts.driving.unwrap().name
+            );
+            return None;
+        }
+
+        let adapter = mon.open_adapter(&factory).expect("open adapter");
+        let ctx = D3d11Context::create_on_adapter(adapter).expect("d3d11 ctx");
+        match DxgiCapturer::new(ctx, mon) {
+            Ok(cap) => Some(cap),
+            Err(e) if is_unsupported_here(&e) => {
+                eprintln!("[dxgi-test] skipping: DDA unsupported in this session ({e})");
+                None
+            }
+            Err(e) => panic!("DxgiCapturer::new failed: {e:?}"),
+        }
+    }
+
     #[test]
     fn secure_desktop_failures_are_temporary() {
         use crate::error::ApiContext;
@@ -745,17 +800,10 @@ mod tests {
     #[test]
     #[ignore = "requires real D3D11 hardware (DXGI Desktop Duplication); GitHub windows-latest VM has no GPU"]
     fn display_request_does_not_outlive_the_capturer() {
-        let _g = crate::test_lock::DDA_LOCK.lock().unwrap();
-        let factory = create_dxgi_factory().expect("factory");
-        let mons = monitors::enumerate(&factory).expect("enumerate");
-        let mon = mons
-            .iter()
-            .find(|m| m.attached_to_desktop && !m.adapter_is_software)
-            .expect("at least one attached non-software output")
-            .clone();
-        let adapter = mon.open_adapter(&factory).expect("open adapter");
-        let ctx = D3d11Context::create_on_adapter(adapter).expect("d3d11 ctx");
-        let cap = DxgiCapturer::new(ctx, mon).expect("capturer");
+        let _g = crate::test_lock::lock_dda();
+        let Some(cap) = open_test_dda_capturer() else {
+            return;
+        };
         std::thread::spawn(move || {
             let mut cap = cap;
             for _ in 0..3 {
@@ -783,17 +831,10 @@ mod tests {
     #[test]
     #[ignore = "requires real D3D11 hardware (DXGI Desktop Duplication); GitHub windows-latest VM has no GPU"]
     fn capture_one_frame() {
-        let _g = crate::test_lock::DDA_LOCK.lock().unwrap();
-        let factory = create_dxgi_factory().expect("factory");
-        let mons = monitors::enumerate(&factory).expect("enumerate");
-        let mon = mons
-            .iter()
-            .find(|m| m.attached_to_desktop && !m.adapter_is_software)
-            .expect("at least one attached non-software output")
-            .clone();
-        let adapter = mon.open_adapter(&factory).expect("open adapter");
-        let ctx = D3d11Context::create_on_adapter(adapter).expect("d3d11 ctx");
-        let mut cap = DxgiCapturer::new(ctx, mon).expect("capturer");
+        let _g = crate::test_lock::lock_dda();
+        let Some(mut cap) = open_test_dda_capturer() else {
+            return;
+        };
         let (w, h) = cap.output_size();
         assert!(w > 0 && h > 0, "output size was zero");
 

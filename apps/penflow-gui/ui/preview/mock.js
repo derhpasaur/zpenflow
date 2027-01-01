@@ -3,7 +3,13 @@
 
 const q = new URLSearchParams(location.search);
 const STATES = {
-    connected: { state: "connected", device_width: 2880, device_height: 1800, peer: "adb:5LL21V5000084", pen: "VMulti" },
+    connected: {
+        state: "connected",
+        device_width: 2880,
+        device_height: 1800,
+        peer: "adb:5LL21V5000084",
+        pen: "VMulti",
+    },
     listening: { state: "listening" },
     connecting: { state: "connecting", peer: "adb:5LL21V5000084" },
     preparing: { state: "preparing" },
@@ -41,6 +47,7 @@ let settings = {
     autostart: true,
     run_as_admin: false,
     hud_enabled: true,
+    vdd_gpu: null,
     topology: q.get("mode") ?? "extend",
     duplicate_resolution: { mode: "match_extend" },
     target_monitor: null,
@@ -68,11 +75,38 @@ const handlers = {
         { device_name: "\\\\.\\DISPLAY1", width: 3840, height: 2400, is_primary: true },
         { device_name: "\\\\.\\DISPLAY2", width: 2560, height: 1440, is_primary: false },
     ],
-    preview_pressure_curve: ({ curve }) => { settings = { ...settings, pressure_curve: curve }; },
-    preview_tilt_sensitivity: ({ tiltSensitivity, tilt_sensitivity }) => { const v = tiltSensitivity ?? tilt_sensitivity; settings = { ...settings, tilt_sensitivity: v }; },
+    list_gpu_adapters: () => [
+        {
+            name: "Intel(R) UHD Graphics",
+            vendor_id: 0x8086,
+            device_id: 0x46a6,
+            dedicated_vram_bytes: 128 * 1024 * 1024,
+            kind: "integrated",
+        },
+        {
+            name: "NVIDIA GeForce RTX 4060 Laptop GPU",
+            vendor_id: 0x10de,
+            device_id: 0x28e0,
+            dedicated_vram_bytes: 8 * 1024 * 1024 * 1024,
+            kind: "discrete",
+        },
+    ],
+    preview_pressure_curve: ({ curve }) => {
+        settings = { ...settings, pressure_curve: curve };
+    },
+    preview_tilt_sensitivity: ({ tiltSensitivity, tilt_sensitivity }) => {
+        const v = tiltSensitivity ?? tilt_sensitivity;
+        settings = { ...settings, tilt_sensitivity: v };
+    },
     get_status: () => status,
-    start_service: () => { status = STATES.listening; emit("service-state", status); },
-    stop_service: () => { status = STATES.stopped; emit("service-state", status); },
+    start_service: () => {
+        status = STATES.listening;
+        emit("service-state", status);
+    },
+    stop_service: () => {
+        status = STATES.stopped;
+        emit("service-state", status);
+    },
     is_elevated: () => q.get("elevated") === "1",
     relaunch_as_admin: () => {},
     is_vdd_installed: () => q.get("vdd") !== "0",
@@ -88,7 +122,9 @@ const handlers = {
         listeners.set(id, { event, handler });
         return id;
     },
-    "plugin:event|unlisten": ({ eventId }) => { listeners.delete(eventId); },
+    "plugin:event|unlisten": ({ eventId }) => {
+        listeners.delete(eventId);
+    },
 };
 
 // DevTools helper to simulate external Win+P / Windows Display Settings sync.

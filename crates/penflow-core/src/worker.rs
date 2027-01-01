@@ -153,6 +153,82 @@ fn set_gpu_preference(exe: &Path, pref: GpuPreference) -> EngineResult<()> {
     })
 }
 
+/// Query the system-wide monotonic QPC counter (shared across processes).
+fn qpc_now() -> Option<i64> {
+    use windows::Win32::System::Performance::QueryPerformanceCounter;
+    let mut count = 0i64;
+    unsafe { QueryPerformanceCounter(&mut count) }
+        .ok()
+        .map(|()| count)
+}
+
+/// Query the fixed QPC frequency in ticks per second.
+fn qpc_frequency() -> Option<i64> {
+    use windows::Win32::System::Performance::QueryPerformanceFrequency;
+    let mut freq = 0i64;
+    unsafe { QueryPerformanceFrequency(&mut freq) }
+        .ok()
+        .and_then(|()| (freq > 0).then_some(freq))
+}
+
+/// Sample `(Instant::now(), QPC)` as tightly together as possible.
+/// Picks the narrowest bracket across 3 reads (~150 ns total) so an OS
+/// thread preemption between the two reads cannot skew the pair.
+fn sample_instant_and_qpc() -> (Instant, Option<i64>) {
+    let mut best: Option<(Instant, i64, i64)> = None;
+    for _ in 0..3 {
+        let Some(q0) = qpc_now() else {
+            return (Instant::now(), None);
+        };
+        let inst = Instant::now();
+        let Some(q1) = qpc_now() else {
+            return (inst, None);
+        };
+        let span = q1.saturating_sub(q0);
+        let mid = q0.saturating_add(span / 2);
+        if best.map_or(true, |(_, _, best_span)| span < best_span) {
+            best = Some((inst, mid, span));
+        }
+    }
+    match best {
+        Some((inst, mid, _)) => (inst, Some(mid)),
+        None => (Instant::now(), None),
+    }
+}
+
+/// Convert a non-negative QPC tick delta to a `Duration` without overflow,
+/// rounding to the nearest nanosecond.
+fn qpc_ticks_to_duration(ticks: u64, freq: u64) -> Duration {
+    debug_assert!(freq > 0);
+    let secs = ticks / freq;
+    let rem = ticks % freq;
+    let nanos =
+        ((u128::from(rem) * 1_000_000_000 + u128::from(freq / 2)) / u128::from(freq)) as u32;
+    Duration::new(secs, nanos)
+}
+
+/// Reconstruct the parent's `pts_epoch` as a local `Instant`, adding the
+/// exact QPC time elapsed between the parent sampling `since_epoch` and the
+/// worker sampling `worker_now`.
+fn reconstruct_epoch(
+    since_epoch: Duration,
+    sent_qpc: Option<i64>,
+    worker_now: Instant,
+    worker_qpc: Option<i64>,
+    qpc_freq: Option<i64>,
+) -> Instant {
+    let transit = match (sent_qpc, worker_qpc, qpc_freq) {
+        (Some(parent_qpc), Some(w_qpc), Some(freq)) if w_qpc >= parent_qpc && freq > 0 => {
+            qpc_ticks_to_duration(w_qpc.abs_diff(parent_qpc), freq as u64)
+        }
+        _ => Duration::ZERO,
+    };
+    let total_since_epoch = since_epoch.saturating_add(transit);
+    worker_now
+        .checked_sub(total_since_epoch)
+        .unwrap_or(worker_now)
+}
+
 // ----- framing ---------------------------------------------------------
 
 fn write_msg(w: &mut impl Write, kind: u8, payload: &[u8]) -> io::Result<()> {
@@ -204,6 +280,9 @@ impl Cursor<'_> {
     fn u64(&mut self) -> io::Result<u64> {
         Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
     }
+    fn i64(&mut self) -> io::Result<i64> {
+        Ok(i64::from_le_bytes(self.take(8)?.try_into().unwrap()))
+    }
     fn str(&mut self) -> io::Result<String> {
         let n = self.u32()? as usize;
         Ok(String::from_utf8_lossy(self.take(n)?).into_owned())
@@ -251,8 +330,7 @@ impl StartRequest {
         b
     }
 
-    fn decode(p: &[u8]) -> io::Result<Self> {
-        let mut c = Cursor(p);
+    fn decode_from(c: &mut Cursor<'_>) -> io::Result<Self> {
         let display = c.str()?;
         let n = c.u8()?;
         let codecs = (0..n)
@@ -291,6 +369,34 @@ impl StartRequest {
             pad_mod8,
         })
     }
+}
+
+fn encode_start(req: &StartRequest, sent_qpc: Option<i64>) -> Vec<u8> {
+    let mut b = req.encode();
+    match sent_qpc {
+        Some(qpc) => {
+            b.push(1);
+            b.extend_from_slice(&qpc.to_le_bytes());
+        }
+        None => b.push(0),
+    }
+    b
+}
+
+fn decode_start(p: &[u8]) -> io::Result<(StartRequest, Option<i64>)> {
+    let mut c = Cursor(p);
+    let req = StartRequest::decode_from(&mut c)?;
+    let sent_qpc = match c.u8()? {
+        0 => None,
+        1 => Some(c.i64()?),
+        other => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid sent_qpc tag {other}"),
+            ));
+        }
+    };
+    Ok((req, sent_qpc))
 }
 
 impl Started {
@@ -361,6 +467,9 @@ impl WorkerEngine {
         request: &StartRequest,
         queue_capacity: usize,
     ) -> EngineResult<(Self, Started)> {
+        // Sample QPC before registry write and child process creation so the
+        // worker can subtract the full spawn + startup + list_monitors delay.
+        let sent_qpc = qpc_now();
         set_gpu_preference(exe, pref)?;
         let mut cmd = Command::new(exe);
         cmd.stdin(Stdio::piped())
@@ -391,7 +500,7 @@ impl WorkerEngine {
             let _ = child.wait();
             EngineError::Worker(why)
         };
-        if let Err(e) = write_msg(&mut stdin, START, &request.encode()) {
+        if let Err(e) = write_msg(&mut stdin, START, &encode_start(request, sent_qpc)) {
             return Err(fail(&mut child, format!("sending START: {e}")));
         }
 
@@ -532,8 +641,8 @@ pub fn run_worker() -> i32 {
         let _ = write_msg(out, FAILED, why.as_bytes());
         1
     };
-    let request = match read_msg(&mut io::stdin().lock()) {
-        Ok(Some((START, p))) => match StartRequest::decode(&p) {
+    let (request, sent_qpc) = match read_msg(&mut io::stdin().lock()) {
+        Ok(Some((START, p))) => match decode_start(&p) {
             Ok(r) => r,
             Err(e) => {
                 let _ = fail(&mut out, format!("bad START message: {e}"));
@@ -561,9 +670,14 @@ pub fn run_worker() -> i32 {
     let Some(monitor) = monitor else {
         return fail(&mut out, format!("{} is not attached", request.display));
     };
-    let epoch = Instant::now()
-        .checked_sub(request.since_epoch)
-        .unwrap_or_else(Instant::now);
+    let (worker_now, worker_qpc) = sample_instant_and_qpc();
+    let epoch = reconstruct_epoch(
+        request.since_epoch,
+        sent_qpc,
+        worker_now,
+        worker_qpc,
+        qpc_frequency(),
+    );
     let engine = match crate::Engine::builder(monitor)
         .codecs(request.codecs.clone())
         .bitrate_bps(request.bitrate_bps)
@@ -648,7 +762,10 @@ mod tests {
             max_encode_size: Some((1920, 1200)),
             pad_mod8: true,
         };
-        assert_eq!(StartRequest::decode(&req.encode()).unwrap(), req);
+        assert_eq!(
+            StartRequest::decode_from(&mut Cursor(&req.encode())).unwrap(),
+            req
+        );
 
         let req_native = StartRequest {
             max_encode_size: None,
@@ -656,22 +773,22 @@ mod tests {
             ..req
         };
         assert_eq!(
-            StartRequest::decode(&req_native.encode()).unwrap(),
+            StartRequest::decode_from(&mut Cursor(&req_native.encode())).unwrap(),
             req_native
         );
 
         let mut bad_max_tag = req_native.encode();
         let tag_idx = bad_max_tag.len() - 2;
         bad_max_tag[tag_idx] = 2;
-        assert!(StartRequest::decode(&bad_max_tag).is_err());
+        assert!(StartRequest::decode_from(&mut Cursor(&bad_max_tag)).is_err());
 
         let mut bad_pad_flag = req_native.encode();
         *bad_pad_flag.last_mut().unwrap() = 2;
-        assert!(StartRequest::decode(&bad_pad_flag).is_err());
+        assert!(StartRequest::decode_from(&mut Cursor(&bad_pad_flag)).is_err());
 
         let mut truncated = req_native.encode();
         truncated[tag_idx] = 1;
-        assert!(StartRequest::decode(&truncated).is_err());
+        assert!(StartRequest::decode_from(&mut Cursor(&truncated)).is_err());
 
         let st = Started {
             frame_size: (2880, 1800),
@@ -704,5 +821,99 @@ mod tests {
         assert_eq!(read_msg(&mut r).unwrap(), Some((PACKET, b"abc".to_vec())));
         assert_eq!(read_msg(&mut r).unwrap(), Some((STOP, vec![])));
         assert_eq!(read_msg(&mut r).unwrap(), None);
+    }
+
+    #[test]
+    fn start_envelope_round_trips_and_validates() {
+        let req = StartRequest {
+            display: "\\\\.\\DISPLAY1".into(),
+            codecs: vec![Codec::Hevc],
+            bitrate_bps: 30_000_000,
+            fps: 60,
+            since_epoch: Duration::from_millis(500),
+            max_encode_size: None,
+            pad_mod8: false,
+        };
+
+        let with_qpc = encode_start(&req, Some(123_456_789_012));
+        assert_eq!(
+            decode_start(&with_qpc).unwrap(),
+            (req.clone(), Some(123_456_789_012))
+        );
+
+        let without_qpc = encode_start(&req, None);
+        assert_eq!(decode_start(&without_qpc).unwrap(), (req.clone(), None));
+
+        let mut bad_tag = without_qpc.clone();
+        *bad_tag.last_mut().unwrap() = 2;
+        assert!(decode_start(&bad_tag).is_err());
+
+        let mut truncated = with_qpc;
+        truncated.pop();
+        assert!(decode_start(&truncated).is_err());
+    }
+
+    #[test]
+    fn qpc_ticks_to_duration_converts_and_rounds() {
+        assert_eq!(qpc_ticks_to_duration(0, 10_000_000), Duration::ZERO);
+        assert_eq!(
+            qpc_ticks_to_duration(1, 10_000_000),
+            Duration::from_nanos(100)
+        );
+        assert_eq!(
+            qpc_ticks_to_duration(12_345_678, 10_000_000),
+            Duration::new(1, 234_567_800)
+        );
+        // Rounding near a whole second boundary carries cleanly into `secs`.
+        assert_eq!(
+            qpc_ticks_to_duration(2_999_999_999, 3_000_000_000),
+            Duration::from_secs(1)
+        );
+    }
+
+    #[test]
+    fn reconstruct_epoch_accounts_for_transit_and_fallbacks() {
+        let now = Instant::now();
+        let since = Duration::from_millis(50);
+        let freq = 10_000_000;
+
+        // +25 ms transit (250_000 ticks at 10 MHz) => 75 ms total since epoch.
+        let epoch = reconstruct_epoch(since, Some(1_000_000), now, Some(1_250_000), Some(freq));
+        assert_eq!(now.duration_since(epoch), Duration::from_millis(75));
+
+        // Missing QPC falls back cleanly to `since_epoch`.
+        let fallback = reconstruct_epoch(since, None, now, Some(1_250_000), Some(freq));
+        assert_eq!(now.duration_since(fallback), since);
+
+        // Non-monotonic QPC or invalid frequency ignores transit instead of wrapping.
+        let reversed = reconstruct_epoch(since, Some(2_000_000), now, Some(1_000_000), Some(freq));
+        assert_eq!(now.duration_since(reversed), since);
+        let zero_freq = reconstruct_epoch(since, Some(1_000_000), now, Some(1_250_000), Some(0));
+        assert_eq!(now.duration_since(zero_freq), since);
+    }
+
+    #[test]
+    fn live_qpc_reconstruct_matches_parent_epoch() {
+        let parent_epoch = Instant::now();
+        thread::sleep(Duration::from_millis(15));
+        let since_epoch = parent_epoch.elapsed();
+        let sent_qpc = qpc_now();
+        assert!(sent_qpc.is_some());
+
+        // Simulate worker spawn + startup + list_monitors() delay.
+        thread::sleep(Duration::from_millis(25));
+        let (worker_now, worker_qpc) = sample_instant_and_qpc();
+        let reconstructed = reconstruct_epoch(
+            since_epoch,
+            sent_qpc,
+            worker_now,
+            worker_qpc,
+            qpc_frequency(),
+        );
+        let diff = reconstructed
+            .checked_duration_since(parent_epoch)
+            .or_else(|| parent_epoch.checked_duration_since(reconstructed))
+            .unwrap();
+        assert!(diff < Duration::from_millis(1), "epoch drift was {diff:?}");
     }
 }

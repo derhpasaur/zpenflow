@@ -40,9 +40,10 @@ export function PenPage({ ctx }) {
         presetOptions.find((p) => p.key === presetKey) ?? presetOptions[presetOptions.length - 1]
     ).label;
 
-    const rawTilt = typeof settings.tilt_sensitivity === "number" && Number.isFinite(settings.tilt_sensitivity)
-        ? settings.tilt_sensitivity
-        : 1.0;
+    const rawTilt =
+        typeof settings.tilt_sensitivity === "number" && Number.isFinite(settings.tilt_sensitivity)
+            ? settings.tilt_sensitivity
+            : 1.0;
     const tilt = Math.min(2.0, Math.max(0, rawTilt));
 
     const applyTilt = (next) => {
@@ -138,11 +139,11 @@ export function PenPage({ ctx }) {
                         onOptionSelect={(_, d) => onSelectPreset(d.optionValue)}
                     >
                         {CURVE_PRESETS.map((p) => (
-                            <Option key={p.key} value={p.key}>{t(p.labelKey)}</Option>
+                            <Option key={p.key} value={p.key}>
+                                {t(p.labelKey)}
+                            </Option>
                         ))}
-                        {presetKey === "custom" && (
-                            <Option value="custom">{t("curveCustom")}</Option>
-                        )}
+                        {presetKey === "custom" && <Option value="custom">{t("curveCustom")}</Option>}
                     </Dropdown>
                     <Button onClick={() => previewAndSetDraft({ ...DEFAULT_PRESSURE_CURVE })}>
                         {t("resetCurve")}
@@ -156,10 +157,7 @@ export function PenPage({ ctx }) {
                         t={t}
                     />
                     <div className={styles.curveActions}>
-                        <Button
-                            disabled={!isCurveDirty}
-                            onClick={onRevertCurve}
-                        >
+                        <Button disabled={!isCurveDirty} onClick={onRevertCurve}>
                             {t("revertCurve")}
                         </Button>
                         <Button

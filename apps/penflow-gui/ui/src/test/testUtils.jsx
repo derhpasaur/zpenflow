@@ -12,8 +12,5 @@ export const mockStyles = new Proxy(
 );
 
 export function renderWithFluent(ui, options) {
-    return render(
-        <FluentProvider theme={webLightTheme}>{ui}</FluentProvider>,
-        options,
-    );
+    return render(<FluentProvider theme={webLightTheme}>{ui}</FluentProvider>, options);
 }

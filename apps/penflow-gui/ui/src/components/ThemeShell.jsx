@@ -12,7 +12,9 @@ export function readStoredTheme() {
     try {
         const v = window.localStorage.getItem(THEME_STORAGE_KEY);
         if (v === "system" || v === "light" || v === "dark") return v;
-    } catch { /* ignore */ }
+    } catch {
+        /* ignore */
+    }
     return "system";
 }
 
@@ -25,7 +27,9 @@ export function normalizeAccentHex(v) {
 export function readStoredAccent() {
     try {
         return normalizeAccentHex(window.localStorage.getItem(ACCENT_STORAGE_KEY));
-    } catch { /* ignore */ }
+    } catch {
+        /* ignore */
+    }
     return null;
 }
 
@@ -51,7 +55,9 @@ export default function ThemeShell() {
         setThemePref(normalized);
         try {
             window.localStorage.setItem(THEME_STORAGE_KEY, normalized);
-        } catch { /* ignore */ }
+        } catch {
+            /* ignore */
+        }
         if (normalized === "system") {
             invoke("system_theme_is_dark")
                 .then((isDark) => {
@@ -72,7 +78,9 @@ export default function ThemeShell() {
             } else {
                 window.localStorage.removeItem(ACCENT_STORAGE_KEY);
             }
-        } catch { /* ignore */ }
+        } catch {
+            /* ignore */
+        }
     }, []);
 
     useEffect(() => {

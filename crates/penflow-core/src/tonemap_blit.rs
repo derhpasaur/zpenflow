@@ -619,7 +619,8 @@ impl TonemapBlitter {
         } else {
             1.0
         };
-        self.scrgb_sdr_scale.store(scale.to_bits(), Ordering::Release);
+        self.scrgb_sdr_scale
+            .store(scale.to_bits(), Ordering::Release);
     }
 
     /// Enable or disable RGB ClearType anti-fringe suppression during

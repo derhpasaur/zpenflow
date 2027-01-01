@@ -44,7 +44,9 @@ export function BindingRow({ label, slot, onChange, macros, onEditMacros, t, sty
                         onOptionSelect={(_, d) => onChange({ ...slot, mouse: d.optionValue })}
                     >
                         {mouseButtons.map(([b, l]) => (
-                            <Option key={b} value={b}>{l}</Option>
+                            <Option key={b} value={b}>
+                                {l}
+                            </Option>
                         ))}
                     </Dropdown>
                 )}
@@ -67,8 +69,8 @@ export function BindingRow({ label, slot, onChange, macros, onEditMacros, t, sty
         const macroDisplayValue = selectedMacro
             ? `${selectedMacro.name.trim() || t("macroUntitled")} (${t("macroStepsCount", { count: selectedMacro.steps.length })})`
             : macros.length === 0
-                ? t("macroNoneCreated")
-                : t("macroSelectPrompt");
+              ? t("macroNoneCreated")
+              : t("macroSelectPrompt");
         detail = (
             <Dropdown
                 aria-label={t("kindMacro")}
@@ -121,7 +123,9 @@ export function BindingRow({ label, slot, onChange, macros, onEditMacros, t, sty
                         }}
                     >
                         {kinds.map(([k, l]) => (
-                            <Option key={k} value={k}>{l}</Option>
+                            <Option key={k} value={k}>
+                                {l}
+                            </Option>
                         ))}
                     </Dropdown>
                     {detail}
